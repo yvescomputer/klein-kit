@@ -226,20 +226,79 @@ if (truthy(env.DEBUG_CLAUDE_AGENT_SDK)) env.DEBUG = "1"; else delete env.DEBUG
 **[types]**. Authentication is resolved entirely by the spawned CLI, from its own credential
 store and from environment variables it inherits.
 
-Credential storage on this machine **[observed]**:
-- `~/.claude/.credentials.json` — **does not exist** on macOS.
-- macOS Keychain generic password, service **`Claude Code-credentials`**, account = username —
-  **exists** and holds the OAuth material. (Verified with
-  `security find-generic-password -s "Claude Code-credentials"`.)
-- On Linux the CLI uses `~/.claude/.credentials.json`. The SDK bundle contains a code path
-  reading `path.join(configDir, '.credentials.json')` guarded by
-  `if (!ANTHROPIC_API_KEY && !CLAUDE_CODE_OAUTH_TOKEN)` **[runtime]**.
+Credential storage, per platform **[docs, verbatim + observed]**:
+- **macOS** — *"credentials are stored in the encrypted macOS Keychain."* Verified on this
+  machine: generic-password service **`Claude Code-credentials`**, account = username, exists;
+  `~/.claude/.credentials.json` **does not** **[observed]**.
+- **Linux** — `~/.claude/.credentials.json`, file mode `0600`.
+- **Windows** — `%USERPROFILE%\.claude\.credentials.json`.
+- `CLAUDE_CONFIG_DIR` relocates this on Linux/Windows (macOS still uses the Keychain).
+- The SDK bundle reads `path.join(configDir, '.credentials.json')` guarded by
+  `if (!ANTHROPIC_API_KEY && !CLAUDE_CODE_OAUTH_TOKEN)` **[runtime]** — matching precedence
+  levels 3 and 5 above.
+
+**Login expiry matters for a long-lived wrapper.** Claude Code warns *"Your login expires in
+3 days · run /login to renew"*, and once expired every request fails with `Login expired ·
+Please run /login`. The warning appears **only** when a claude.ai/Console login is the active
+credential — not for API keys or cloud providers — so it doubles as another subscription-auth
+signal. The docs note a background session that outlives its login *"stops making progress…
+and can't recover until you sign in again"* **[docs]**. Surface this in the adapter rather than
+letting sessions silently stall.
+
+> **Distribution policy — worth raising with whoever owns this product.** The Agent SDK
+> quickstart states: *"Unless previously approved, Anthropic does not allow third party
+> developers to offer claude.ai login or rate limits for their products, including agents built
+> on the Claude Agent SDK. Please use the API key authentication methods described in this
+> document instead."*
+> **[docs, [quickstart.md](https://code.claude.com/docs/en/agent-sdk/quickstart)]**
+>
+> Using **your own** local login in a personal/internal tool is a different situation from
+> **shipping a product** that offers claude.ai login to other people. This research brief was
+> scoped to "use the user's existing local login", which is the former. If klein-kit is ever
+> distributed to third parties as a claude.ai-login-powered product, that needs approval first.
+> Flagging because it is a licensing constraint, not a technical one, and it is easy to miss.
 
 The bundle contains this auth-env precedence list **[runtime]**:
 ```js
 ["ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_OAUTH_TOKEN",
  "AWS_BEARER_TOKEN_BEDROCK","ANTHROPIC_FOUNDRY_API_KEY","ANTHROPIC_FOUNDRY_AUTH_TOKEN", ...]
 ```
+
+#### The authoritative precedence order
+
+The SDK has **no auth resolver of its own** — it spawns the `claude` CLI, so **CLI auth
+precedence *is* SDK auth precedence**. The docs confirm this applies to the SDK explicitly:
+*"`apiKeyHelper`, `ANTHROPIC_API_KEY`, and `ANTHROPIC_AUTH_TOKEN` apply to the CLI and the
+surfaces that wrap it, including the VS Code extension, **the Agent SDK**, and GitHub Actions."*
+**[docs, [authentication.md](https://code.claude.com/docs/en/authentication)]**
+
+Order, highest priority first **[docs, verbatim]**:
+
+1. **Cloud provider credentials** — when `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+   or `CLAUDE_CODE_USE_FOUNDRY` is set.
+2. **`ANTHROPIC_AUTH_TOKEN`** — sent as an `Authorization: Bearer` header.
+3. **`ANTHROPIC_API_KEY`** — sent as `X-Api-Key`. *"In non-interactive mode (`-p`), the key is
+   always used when present."* → **in SDK context this always wins.**
+4. **`apiKeyHelper`** script output (a `settings.json` setting, not an env var).
+5. **`CLAUDE_CODE_OAUTH_TOKEN`** — a long-lived token from `claude setup-token`. Note it
+   *"takes precedence over keychain-stored credentials"*, so it is **not** the local login.
+6. **Subscription OAuth credentials from `/login`** — *"the default for Claude Pro, Max, Team,
+   and Enterprise users."* ← **this is the one you want.**
+
+(A signed-in Claude apps gateway session outranks even #1.) The docs state the failure mode
+plainly: *"If you have an active Claude subscription but also have `ANTHROPIC_API_KEY` set in
+your environment, the API key takes precedence once approved… Run `unset ANTHROPIC_API_KEY` to
+fall back to your subscription."*
+
+**So the wrapper's job is simply to ensure none of levels 1–5 are reachable.** That means
+scrubbing the env vars *and* never passing a settings file containing `apiKeyHelper`, and
+leaving `ANTHROPIC_BASE_URL` unset.
+
+> ⚠️ **Bare/simple mode destroys subscription auth.** `CLAUDE_CODE_SIMPLE=1` (equivalently
+> `--bare`) runs a minimal harness where, verbatim, *"**OAuth tokens and keychain credentials
+> are not read**, so Anthropic authentication must come from `ANTHROPIC_API_KEY` or an
+> `apiKeyHelper`."* A subscription-only wrapper must **never** enable it.
+> **[docs, [env-vars.md](https://code.claude.com/docs/en/env-vars)]**
 
 #### The rule your adapter must implement
 
@@ -601,6 +660,25 @@ post_tokens?, duration_ms? }` — the marker that history was compacted **[types
 
 ## 3. Permissions
 
+### 3.0 Evaluation order — `canUseTool` runs *last*
+
+The CLI evaluates a tool call through six stages, in this order
+**[docs, [permissions.md](https://code.claude.com/docs/en/agent-sdk/permissions)]**:
+
+```
+1. Hooks (PreToolUse)      →  2. deny rules   →  3. ask rules
+4. permission mode         →  5. allow rules  →  6. canUseTool
+```
+
+**This single fact explains most of the surprising behaviour in this section.** `canUseTool` is
+the *last* stage, so anything resolved earlier never reaches it: allow rules auto-approve
+(§3.4), deny rules and mode-based denials short-circuit into an event instead (§3.5), and
+PreToolUse hooks pre-empt it entirely (§3.6).
+
+The TypeScript SDK will even tell you when your callback is unreachable — it emits a Node
+process warning coded **`CLAUDE_SDK_CAN_USE_TOOL_SHADOWED`** **[docs]**. Listen for it in
+development; it is a direct signal that your permission UI is being bypassed by a rule.
+
 ### 3.1 `canUseTool` — the real signature
 
 **This is the type the docs page gets wrong.** Ground truth, `sdk.d.ts:206` **[types]**:
@@ -812,6 +890,30 @@ is filtered restrictive-only **[types]**. `resolveSettings()` is exported and re
 `{ effective, provenance }` so you can show the user *where* a setting came from
 (`ResolvedSettingSource = SettingSource | 'managed' | 'flag'`).
 
+#### What `settingSources` does *not* control
+
+`settingSources: []` is **not** full isolation. These are read regardless
+**[docs, [claude-code-features.md](https://code.claude.com/docs/en/agent-sdk/claude-code-features)]**:
+
+- **Managed policy settings** (enterprise/MDM tier).
+- **`~/.claude.json` global config** — *"Always read"*; relocate with `CLAUDE_CONFIG_DIR`.
+- **Auto memory** at `~/.claude/projects/<project>/memory/` — disable with
+  `autoMemoryEnabled: false` or `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
+- **claude.ai MCP connectors** — loaded whenever the session authenticates with a claude.ai
+  login (i.e. **exactly the auth mode this adapter targets**), though *not* when
+  `CLAUDE_CODE_OAUTH_TOKEN` is used. Critically: *"Passing `mcpServers: {}` does not suppress
+  the connectors."* Disable via `strictMcpConfig: true`, `disableClaudeAiConnectors: true`, or
+  `ENABLE_CLAUDEAI_MCP_SERVERS=false`.
+
+**This is a real cost and reproducibility hazard for a subscription-backed wrapper** — it is
+very likely the mechanism behind the 49 827 tokens of unexpected MCP tools I measured in §9.3.
+If you want a hermetic session, set `settingSources: []` **and** `strictMcpConfig: true`.
+
+Enterprise note: managed settings can pin `forceLoginMethod` + `forceLoginOrgUUID`, which
+*"block sessions authenticated by `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or
+`apiKeyHelper`"* and apply to Agent SDK logins **[docs]** — helpful if you *want* to enforce
+subscription-only at the org level.
+
 ---
 
 ## 4. Plans and todos
@@ -875,11 +977,32 @@ interface TaskGetOutput {
 ```
 **[types]** — `sdk-tools.d.ts`.
 
+**Verified live** — a full create → update → list cycle, captured exactly as the types predict
+**[observed]**:
+
+```
+TOOL_USE TaskCreate {"subject":"write tests","description":"write tests"}
+   tool_use_result = {"task":{"id":"1","subject":"write tests"}}
+TOOL_USE TaskCreate {"subject":"run CI","description":"run CI"}
+   tool_use_result = {"task":{"id":"2","subject":"run CI"}}
+TOOL_USE TaskUpdate {"taskId":"1","status":"in_progress"}
+   tool_use_result = {"success":true,"taskId":"1","updatedFields":["status"],
+                      "statusChange":{"from":"pending","to":"in_progress"}}
+TOOL_USE TaskList {}
+   tool_use_result = {"tasks":[
+       {"id":"1","subject":"write tests","status":"in_progress","blockedBy":[]},
+       {"id":"2","subject":"run CI","status":"pending","blockedBy":[]}]}
+```
+
+Note task ids are short incrementing **strings** (`"1"`, `"2"`), scoped to the session — not
+UUIDs. Don't assume global uniqueness across sessions.
+
 **How the adapter observes task state:** exactly as for any tool — watch `assistant` messages
 for `tool_use` blocks named `TaskCreate` / `TaskUpdate` / `TaskGet` / `TaskList`, and read the
 typed structured payload from the following `user` message's `tool_use_result`. Unlike
 `TodoWrite`, these are **incremental**: `TaskCreate` returns the new id and `TaskUpdate` returns
 a `statusChange` delta, so maintain a task map keyed by id rather than replacing a whole list.
+`TaskList` gives you a full reconciliation snapshot whenever you need to resync.
 
 There are also matching **hook events** — `TaskCreated` and `TaskCompleted`, each carrying
 `task_id`, `task_subject`, `task_description?`, `teammate_name?` **[types]** — which is a
@@ -899,6 +1022,10 @@ interface TodoWriteOutput {
 Its `tool_use_result` gives both old and new lists, so a diff needs no local state. **[inference]**
 Support it defensively — a session resumed from an interactive CLI transcript, or a future
 behaviour change, could still produce it — but do not build your primary UI on it.
+
+**Escape hatch:** set `CLAUDE_CODE_ENABLE_TASKS=0` in the subprocess env to restore `TodoWrite`
+behaviour **[docs]**. Useful if you want one code path across both the SDK and interactive
+transcripts, at the cost of losing task ids and dependencies.
 
 ### 4.2 Plan mode
 
@@ -957,9 +1084,15 @@ Every message carries `session_id`, so you can capture it from the very first `s
 
 ### 5.2 Where transcripts live
 
-`~/.claude/projects/<slugified-cwd>/` — the cwd with `/` replaced by `-`. Verified on this
-machine **[observed]**: 29 project directories, e.g.
+`~/.claude/projects/<encoded-cwd>/*.jsonl`, where the encoding is the absolute working
+directory with **every non-alphanumeric character replaced by `-`** (so `/Users/me/proj`
+becomes `-Users-me-proj`) **[docs, verbatim]**. Under `$CLAUDE_CONFIG_DIR/projects/…` when that
+variable is set. Verified on this machine **[observed]**: 29 project directories, e.g.
 `~/.claude/projects/-Users-choki-Dev-Personal-playground-mensa`.
+
+Note the encoding is **lossy and not reversible** — dots, underscores, and slashes all collapse
+to `-`, so distinct paths can collide. **[inference]** Don't try to derive the cwd back from a
+directory name; use `SDKSessionInfo.cwd`, which carries the real path.
 
 Subagent transcripts are nested **[types]**:
 ```
@@ -1112,8 +1245,13 @@ result/success
 
 **The correlation model** (this is the key thing to get right):
 
-- The tool is named **`Agent`** (with `Task` as a related/legacy name); `input.subagent_type`
-  names the agent.
+- The tool is named **`Agent`** — renamed from `Task` in Claude Code **v2.1.63**. ⚠️ **Match
+  both names.** The old name `Task` still appears in the `system/init` `tools` list and in
+  `result.permission_denials[].tool_name` **[docs]**, so a wrapper keying only on `Agent` will
+  miss denials and mis-render the available-tools list. `input.subagent_type` names the agent.
+- **Nesting depth is capped at 1 as of SDK 0.3.217** (reduced from 5) **[docs]** — a subagent
+  you define cannot spawn further subagents by default. Design orchestration as one level of
+  fan-out from the main thread.
 - **`parent_tool_use_id` is the join key.** Any message with `parent_tool_use_id === <the Agent
   tool_use id>` belongs to that subagent. Main-thread messages have `parent_tool_use_id: null`.
 - Subagent messages additionally carry `subagent_type` and `task_description`.
@@ -1433,6 +1571,15 @@ The SDK also opens a bidirectional channel automatically when any of these are s
 (`hasBidirectionalNeeds()`) **[runtime]**: SDK MCP servers, `hooks`, `canUseTool`,
 `onElicitation`, `onUserDialog`.
 
+Features the docs list as **unavailable** with a plain string prompt **[docs, verbatim]**:
+*"Direct image attachments in messages; Dynamic message queueing; Real-time interruption;
+Natural multi-turn conversations."*
+
+> ⚠️ **Errors thrown by your input generator are masked.** *"In the TypeScript SDK, if your
+> message generator throws… the stream ends with an error that reads `Claude Code process
+> aborted by user` instead of the original error."* **[docs]** Catch and log inside your
+> generator, or you will debug a phantom user-cancellation.
+
 ### 9.5 The default system prompt is *not* Claude Code's
 
 `systemPrompt` defaults to **undefined**, which means a bare-bones agent — **not** the Claude
@@ -1495,13 +1642,10 @@ and `timestamp` uses the *originating host's clock* so **must not** be used for 
 
 ### 9.8 Version scheme and breaking-change posture
 
-- Latest is **0.3.220**; the version jumped from `0.2.x` straight to `0.3.142`
-  (confirmed by the V2 doc: "The package version jumped from 0.2.x directly to 0.3.142, so the
-  removal version above and the install pin below describe the same boundary") **[docs]**.
-- The SDK version and bundled CLI version move together (`0.3.220` ↔ `2.1.220`), and npm
-  `time` shows near-daily releases (54+ versions between 2025‑09 and 2026‑07) **[observed]**.
-  **[inference]** the trailing number is a shared build counter, so *the minor/patch is not
-  semver-meaningful* — pin exactly (`0.3.220`, no `^`).
+Latest is **0.3.220**. Releases are near-daily (54+ versions between 2025‑09 and 2026‑07
+**[observed]**), so **pin exactly (`0.3.220`, no `^`)** — see the version-scheme note at the
+end of this section for why the patch component is not semver-meaningful.
+
 **Breaking changes by version**, retrieved verbatim from
 [CHANGELOG.md](https://raw.githubusercontent.com/anthropics/claude-agent-sdk-typescript/main/CHANGELOG.md)
 and the [migration guide](https://code.claude.com/docs/en/agent-sdk/migration-guide) **[docs]**:
@@ -1516,13 +1660,52 @@ and the [migration guide](https://code.claude.com/docs/en/agent-sdk/migration-gu
 - *"Headless and SDK sessions now use Task tools (`TaskCreate` / `TaskUpdate` / `TaskGet` /
   `TaskList`) instead of `TodoWrite`, deprecated since 0.2.136."* → see §4.1.
 
+**0.3.217** — subagent nesting depth cap reduced **5 → 1**. Directly relevant to §6: an
+agent you define can no longer spawn its own subagents by default.
+
+**0.3.162** — native builds **default to Bash `find`/`grep` instead of registering the
+`Grep`/`Glob` tools.** ⚠️ For a wrapper this means those searches arrive as *`Bash` calls* and
+your permission UI sees `Bash`, not `Grep`. **Name `Grep`/`Glob` explicitly in `tools` or
+`allowedTools` to keep them as distinct, interceptable tools.** (The `Options.tools` doc
+comment corroborates this **[types]**.)
+
+**0.3.150** — `api_retry` reports `error: 'overloaded'` for HTTP 529 instead of `'rate_limit'`.
+
+**0.3.143** — `@anthropic-ai/sdk` and `@modelcontextprotocol/sdk` moved from `dependencies` to
+`peerDependencies` — **your package must depend on them directly.**
+
+**0.2.136** — `TodoWrite` deprecated. **0.2.133** — `unstable_v2_*` deprecated; passing
+`'Skill'` in `allowedTools` deprecated in favour of `skills`.
+
+**0.2.119** — ⚠️ **`settingSources` default silently reverted to "load everything" — this is
+NOT in the CHANGELOG.** Confirmed by diffing `sdk.d.ts` across published tarballs: 0.2.118 says
+*"When omitted or empty, no filesystem settings are loaded (SDK isolation mode)"*; 0.2.119 says
+*"When omitted, all sources are loaded (matches CLI defaults)."* **This is the most dangerous
+undocumented change for a wrapper** — code written against 0.1.x/early-0.2.x silently starts
+loading the user's real settings, CLAUDE.md, and MCP connectors on upgrade. See §9.5.
+
+**0.2.113** — *"**Breaking**: `options.env` once again replaces `process.env` for the CLI
+subprocess instead of overlaying it."* (0.2.111 had briefly made it an overlay.) This dates the
+behaviour §9.3 depends on — and shows it has flip-flopped, so assert it in a test.
+
+**0.1.57** — added the `tools` option (strict allowlist; `[]` = none;
+`{type:'preset',preset:'claude_code'}` = all).
+
 **0.1.0** (the Claude Code SDK → Claude Agent SDK rename)
 - `customSystemPrompt` + `appendSystemPrompt` merged into a single `systemPrompt` field.
 - *"The Claude Code system prompt is no longer included by default."*
 - *"Settings files (`settings.json`, `CLAUDE.md`), slash commands, and subagents are no longer
-  loaded automatically."* — **subsequently reverted**; see §9.5.
+  loaded automatically."* — **reverted at 0.2.119**; see above and §9.5.
 - Package renamed `@anthropic-ai/claude-code` → `@anthropic-ai/claude-agent-sdk`
   (Python: `claude-code-sdk` → `claude-agent-sdk`, `ClaudeCodeOptions` → `ClaudeAgentOptions`).
+
+**Version-scheme confirmation.** The patch number tracks the bundled Claude Code `2.1.N`
+exactly — verified across tarballs: `0.2.113`↔`2.1.113`, `0.2.141`↔`2.1.141`,
+`0.3.142`↔`2.1.142`, `0.3.220`↔`2.1.220`. The minor bumped at `0.2.141 → 0.3.142` (published
+one day apart) purely to signal the breaking removals, while the patch counter kept marching;
+the same happened at `0.1.77 → 0.2.0`. `claudeCodeVersion` was added to `package.json` in
+0.2.6 for exactly this purpose. **Conclusion: the patch component is a build counter, not a
+semver patch — pin exactly.**
 - Deprecated but present: `Options.maxThinkingTokens` (→ `thinking`),
   `Query.setMaxThinkingTokens` (→ `thinking`), `'Skill'` in `allowedTools` (→ `skills`),
   `ExitPlanModeInput.allowedPrompts`, `team_name` on task/teammate hook inputs **[types]**.
@@ -1638,9 +1821,8 @@ export async function assertSubscriptionAuth(q: ReturnType<typeof startSession>[
   exports but undocumented in the public docs; they appear related to the `/bridge` export and
   remote/claude.ai worker sessions. Not investigated in depth.
 - **`SessionStore`** (`@alpha`) mirroring was not exercised.
-- **Task tools were not exercised live.** §4.1's `TaskCreate`/`TaskUpdate` shapes come from
-  `sdk-tools.d.ts` and the CHANGELOG, both authoritative, but I did not capture a real
-  `TaskCreate` call in the stream. Worth a confirming probe before building UI on it.
 - **Sandbox settings, plugins, elicitation, and `onUserDialog`** were catalogued from types but
   not run.
+- **Hook coverage is partial** — only `PreToolUse` was exercised live; the other 30 events are
+  documented from types.
 </content>

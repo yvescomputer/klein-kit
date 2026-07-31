@@ -12,9 +12,12 @@ Every claim is tagged:
 - **[OBSERVED]** — reproduced live against the running server; JSON shown is real captured output.
 - **[SDK]** — read from the vendored `@opencode-ai/sdk@1.3.0` type definitions or implementation source.
 - **[CLI]** — from `opencode --help` / subcommand output.
+- **[DOCS]** — from the official documentation sources (`packages/web/src/content/docs/*.mdx`) and the published npm tarballs for `@opencode-ai/sdk` 1.3.0 and 1.18.10.
 - **[INFERENCE]** — my reasoning, not directly verified. Treat as a hypothesis to confirm.
 
-> **Verification status note.** Sections 1–10 below are grounded in the local v1.3.0 install, which is authoritative *for the version we will actually spawn*. I did **not** successfully corroborate against `opencode.ai/docs` or the `sst/opencode` GitHub repo — see §10.1, which explains why that matters and exactly which claims are therefore single-sourced.
+> **Verification status.** Sections 1–10 are grounded in the local v1.3.0 install (authoritative *for the version we will actually spawn*) and have since been **corroborated against the official docs and the published npm tarballs**. Where the docs and the running binary disagree, the binary wins and the conflict is recorded — there are four such conflicts, collected in §10.7. Several claims originally marked `[INFERENCE]` are now confirmed: markdown agent definitions (§7.2), config precedence (§9.1), and `OPENCODE_CONFIG_CONTENT` merge semantics (§1.4).
+>
+> **[DOCS]** Note the project has moved: `github.com/sst/opencode` now 301-redirects to **`github.com/anomalyco/opencode`**. Docs live at `packages/web/src/content/docs/*.mdx`.
 
 ---
 
@@ -39,7 +42,7 @@ Options:
       --cors         additional domains to allow for CORS        [array] [default: []]
 ```
 
-`--port 0` is the default and means "pick a free port". For a programmatic adapter, **pass an explicit port or parse the startup line** (§1.2).
+`--port 0` is the default and means "pick a free port". For a programmatic adapter, **pass an explicit port or parse the startup line** (§1.2). Note the official docs claim the default is `4096` — that is wrong for the CLI and true only of the SDK's own spawn default (§10.7).
 
 ### 1.2 Readiness detection — the exact contract
 
@@ -118,7 +121,11 @@ Three mitigations, in order of preference:
 env: { ...process.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(options.config ?? {}) }
 ```
 
-This is the clean way to inject per-run configuration (agents, permissions, model defaults) **without touching the user's `opencode.json`** — important for klein-kit's "reuse the machine's existing auth/config" requirement, since env-injected config is layered on rather than replacing on-disk config. **[INFERENCE]** the precedence is that `OPENCODE_CONFIG_CONTENT` merges over the file-based config; I did not test merge semantics, so verify before relying on partial overrides.
+This is the clean way to inject per-run configuration (agents, permissions, model defaults) **without touching the user's `opencode.json`** — important for klein-kit's "reuse the machine's existing auth/config" requirement.
+
+**[DOCS]** Confirmed: `OPENCODE_CONFIG_CONTENT` is layer **6 of 8** in the documented precedence chain (§9.1) — it overrides global config, the `OPENCODE_CONFIG` file, project config, and `.opencode/` directories, and is beaten only by enterprise-managed config files and macOS MDM preferences. And critically, **"Configuration files are merged together, not replaced"**: conflicting keys are overridden, non-conflicting keys are preserved.
+
+That is exactly the semantics klein-kit wants — we can inject `{"share":"disabled","snapshot":false,"autoupdate":false}` and a couple of agents, and the user's providers, auth, MCP servers, and skills all survive untouched.
 
 ### 1.5 Should we use the official JS SDK?
 
@@ -141,7 +148,14 @@ This is the clean way to inject per-run configuration (agents, permissions, mode
       parts?: Array<TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput>;
   }, options?: Options<never, ThrowOnError>)
   ```
-- **[SDK]** Both return a hey-api `RequestResult<...>` — a `{ data, error }` envelope by default, throwing only when the `ThrowOnError` type param is `true`. Full fidelity error handling therefore means checking `error` on every call.
+- **[SDK]** Both return a hey-api `RequestResult<...>` — a `{ data, error }` envelope by default, throwing only when the `ThrowOnError` type param is `true`. **[DOCS]** The concrete shape is hey-api `responseStyle: "fields"`: `({data: T, error: undefined} | {data: undefined, error: E}) & {request: Request; response: Response}`. So **every call must go through `.data`**, and full-fidelity error handling means checking `.error` each time.
+- **[DOCS] `client.event.subscribe()` is the one exception — it is *not* enveloped.** It resolves to `{ stream: AsyncGenerator }`:
+  ```ts
+  const events = await client.event.subscribe()
+  for await (const event of events.stream) { /* … */ }
+  ```
+- **[DOCS] `baseUrl` has no default on `createOpencodeClient`.** The docs claim it defaults to `http://localhost:4096`, but that default exists only on the generated singleton `client` export in `gen/client.gen.js`, not on the factory. **Always pass `baseUrl` explicitly.**
+- **[DOCS]** Two documentation bugs to be aware of if anyone consults the docs directly: `sdk.mdx` never mentions `createOpencodeServer` at all (despite it being exported and used in the repo's own example), and its sessions snippet writes `session.id` where the envelope requires `session.data.id`. The repo's canonical example (`packages/sdk/js/example/example.ts`, byte-identical at v1.3.0 and HEAD) has it right.
 - The SDK's `createOpencodeServer` has the process-orphan bug (§1.3) and a too-short default timeout.
 
 Since klein-kit wants *full protocol fidelity* and pins its own behaviour, raw `fetch` against the documented paths plus **types vendored/generated from the live `/doc`** gives us the most control. Generating our own types from `/doc` at build time also protects us from the v1/v2 split.
@@ -705,15 +719,42 @@ and the resulting event:
   "requestID":"per_fb8087174001g0CpdRjNHWr3qh","reply":"once"}}
 ```
 
-**[OBSERVED]** After the reply, the blocked tool resumed and completed normally (`bash` → `exit: 0`). The `message` field on the reply body is **[INFERENCE]** a rejection reason passed back to the model; untested.
+**[OBSERVED]** After the reply, the blocked tool resumed and completed normally (`bash` → `exit: 0`). The optional `message` field on the reply body is **[OBSERVED]** feedback passed through to the model — it is interpolated verbatim into the tool's error string on rejection (see §4.4 for the captured text).
 
 **[SPEC]** `GET /permission` lists all pending requests across sessions — essential for recovering state after an SSE reconnect (§10.3).
 
 ### 4.4 Semantics of the three replies
 
-- `once` — allow this single invocation. **[OBSERVED]** verified end-to-end.
-- `always` — **[INFERENCE]** allow and persist the generalised rule from `PermissionRequest.always` into the session ruleset. Not tested.
-- `reject` — **[INFERENCE]** deny; the tool call presumably transitions to `ToolStateError`. Not tested.
+All three verified end-to-end against a session created with `[{"permission":"bash","pattern":"*","action":"ask"}]`.
+
+**`once`** — **[OBSERVED]** allows this single invocation; the blocked tool resumes and completes normally (`bash` → `exit: 0`).
+
+**`reject`** — **[OBSERVED]** the tool call transitions to `ToolStateError`, and the optional `message` from the reply body is **interpolated into the error string handed to the model**:
+
+```json
+{"type":"tool","callID":"bash_7xmeb30v7253","tool":"bash",
+ "state":{"status":"error",
+   "input":{"command":"echo rejected-probe","description":"Run echo command to print rejected-probe"},
+   "error":"The user rejected permission to use this specific tool call with the following feedback: denied by klein-kit probe",
+   "time":{"start":1785500022432,"end":1785500036900}}}
+```
+
+The model saw the rejection and continued gracefully (it replied `FAILED` and stopped, as instructed). So `message` is a genuine channel for telling the agent *why* it was denied — worth exposing in klein-kit's permission callback.
+
+**`always`** — **[OBSERVED]** installs the generalised rule from `PermissionRequest.always` and suppresses subsequent matching prompts. I prompted for two separate bash calls (`echo alpha-one`, `echo beta-two`); only **one** `permission.asked` fired, and both tools completed:
+
+```
+TOOL bash bash_mc42v6n8qrxa completed |input={"command":"echo alpha-one"} |out='alpha-one\n'
+TOOL bash bash_1e39e23qytza completed |input={"command":"echo beta-two"}  |out='beta-two\n'
+```
+
+The single request carried `patterns:["echo alpha-one"], always:["echo *"]` — so the installed rule was the generalised `echo *`, which then matched `echo beta-two`.
+
+> **[OBSERVED] Important asymmetry:** the `always` grant is **not written back to `Session.permission`**. After replying `always`, re-reading the session still returned only the original rule:
+> ```json
+> [{"permission":"bash","pattern":"*","action":"ask"}]
+> ```
+> Granted-always rules therefore live in **server-side runtime state that is not observable through the API**. klein-kit cannot reconstruct "what has the user already always-allowed" by reading the session, and must track `permission.replied` events with `reply === "always"` itself if it needs that state (e.g. to render a permissions panel, or to re-apply grants after a server restart). **[INFERENCE]** these grants are very likely lost when the server process exits, since nothing persists them — untested.
 
 ### 4.5 Questions — a separate, parallel mechanism
 
@@ -897,6 +938,8 @@ Because `Session.summary.diffs` and the message history contain full file conten
 
 **Filter out `hidden: true` agents** when presenting choices — they are internal machinery.
 
+**[DOCS]** Newer versions add a third subagent, `scout` (HEAD docs say three built-in subagents; v1.3.0 docs say two, matching what this install reports). Enumerate `GET /agent` at runtime rather than hardcoding the list.
+
 **[SPEC]** `Agent` (required `name, mode, permission, options`):
 ```jsonc
 { "name":"build", "description"?:"…", "mode":"subagent"|"primary"|"all",
@@ -937,7 +980,15 @@ Because `Session.summary.diffs` and the message history contain full file conten
 
 **[SPEC]** `Config.mode` is the deprecated predecessor of `Config.agent`.
 
-**[INFERENCE]** Markdown-file-based agent definitions (`.opencode/agent/*.md`) are widely used in OpenCode but are **not** visible in the OpenAPI schema, which only exposes the JSON form. I could not verify the markdown path — confirm against the docs before relying on it.
+**[DOCS] Markdown agent definitions are real and documented** (they are invisible in the OpenAPI schema, which only exposes the JSON form — so `/doc` alone would have missed this):
+
+> "You can also define agents using markdown files. Place them in: Global: `~/.config/opencode/agents/`, Per-project: `.opencode/agents/`"
+
+> "The markdown file name becomes the agent name. For example, `review.md` creates a `review` agent."
+
+**Note the plural `agents/`.** The singular `agent/` still works for backwards compatibility, and the same plural/singular pair applies to `commands/`, `modes/`, `plugins/`, `skills/`, `tools/`, and `themes/`. Frontmatter keys: `description` (required), `mode` (`primary|subagent|all`, **default `all`**), `model`, `temperature`, `top_p`, `steps`, `permission` (including nested bash patterns); the prompt is the markdown body below the frontmatter. **[CLI]** `opencode agent create` scaffolds one interactively.
+
+Both forms are documented side by side, so klein-kit can define agents either by writing markdown into `.opencode/agents/` or by injecting `Config.agent` via `OPENCODE_CONFIG_CONTENT`. **Prefer the latter** — it needs no filesystem writes into the user's project and sits higher in the precedence chain (§9.1).
 
 ### 7.3 Selecting an agent per message
 
@@ -1058,7 +1109,22 @@ service=config path=/Users/choki/.config/opencode/opencode.jsonc loading
 
 **[OBSERVED]** `GET /path` gives the resolved dirs: `config: /Users/choki/.config/opencode`, `state: /Users/choki/.local/state/opencode`, `home`, `worktree`, `directory`.
 
-**[INFERENCE]** Project-level `opencode.json`/`opencode.jsonc` in the working directory are also loaded and merged over global (this is the near-universal pattern and matches `GET /config` returning the merged result), but I did not verify the project-level path or the merge order.
+**[DOCS] The full precedence chain**, verbatim from `config.mdx` — later entries override earlier ones:
+
+| # | Layer | Location |
+|---|---|---|
+| 1 | Remote config | `.well-known/opencode` |
+| 2 | Global config | `~/.config/opencode/opencode.json` |
+| 3 | Custom config | `OPENCODE_CONFIG` env var (path) |
+| 4 | **Project config** | `opencode.json` in the project — **overrides global** |
+| 5 | `.opencode` directories | `agents`, `commands`, `plugins` |
+| 6 | **Inline config** | `OPENCODE_CONFIG_CONTENT` env var (JSON string) |
+| 7 | Managed config | `/Library/Application Support/opencode/` (macOS), `/etc/opencode/` (Linux), `%ProgramData%\opencode` (Windows) |
+| 8 | macOS managed preferences | `.mobileconfig` via MDM — highest, **not user-overridable** |
+
+Key points: **"Configuration files are merged together, not replaced"** — conflicting keys are overridden, non-conflicting ones preserved. Both JSON and JSONC are supported. Project lookup **walks up from cwd to the nearest Git directory**.
+
+Two consequences for klein-kit: our `OPENCODE_CONFIG_CONTENT` injection (layer 6) reliably beats anything in the user's project or home directory, so our safety settings can't be silently overridden; but on a managed/MDM-enrolled machine (layers 7–8) it *can* be, so treat injected config as best-effort and verify critical settings by reading `GET /config` back.
 
 **[SDK]** `OPENCODE_CONFIG_CONTENT` injects config as a JSON string via env (§1.4).
 **[OBSERVED]** `OPENCODE_SERVER_PASSWORD` enables Basic auth (§1.6).
@@ -1163,7 +1229,26 @@ Everything in this document is verified against **1.3.0**. Given ~15 minor versi
 - **Fetch `/doc` at startup** and validate that the endpoints we depend on exist, rather than assuming.
 - Prefer **generating types from the live `/doc`** over vendoring a snapshot.
 
-> **Single-sourcing caveat.** I was unable to corroborate any of this against `opencode.ai/docs` or the `sst/opencode` repository — the delegated web research did not return in time, so §1–§9 rest entirely on the local v1.3.0 install (its `/doc`, its vendored SDK, and live runs). That is authoritative for the binary klein-kit will spawn, and I consider the **[OBSERVED]** and **[SPEC]** claims solid. But it means I have **no independent confirmation** of: which of these endpoints are considered stable vs. internal, whether v1.3.0 predates a documented breaking change, the markdown-agent-definition path (§7.2), project-level config precedence (§9.1), and the intended semantics of `always`/`reject` replies (§4.4) and variants (§7.4). Re-run the doc research before finalising the adapter.
+**[DOCS] There is no stability or API-versioning statement anywhere** in `server.mdx` or `sdk.mdx` — no "unstable", "beta", or "may change" warning attached to the HTTP API. The only stability signals available are indirect: the spec is OpenAPI 3.1 at `/doc`, a handful of routes sit under `/experimental/*`, and the SDK ships an undocumented parallel `./v2` export implying a v2 surface in flight (§10.2).
+
+**[DOCS] Good news on drift: `sdk.mdx` and `server.mdx` are byte-identical between git tag `v1.3.0` and HEAD.** So despite ~15 minor versions, **no SDK or server breaking change is documented** in that window. Documented changes elsewhere in the same window:
+
+| Change | Detail |
+|---|---|
+| New `scout` subagent | v1.3.0 docs say "two built-in subagents, General and Explore"; HEAD says three |
+| New `--auto` permission mode | auto-approve; did not exist in 1.3.0 |
+| Permission keys shifted | HEAD **dropped** `multiedit` and `codesearch`, **added** `question` |
+| `tools` → `permission` | *"As of v1.1.1, the legacy `tools` boolean config is deprecated and has been merged into `permission`"* |
+| `maxSteps` → `steps` | deprecated rename |
+
+**[OBSERVED]** Our local v1.3.0 still exposes `codesearch` in `/experimental/tool/ids`, consistent with it being dropped later.
+
+Practical stance for klein-kit, unchanged by the corroboration:
+
+- **Pin behaviour to `GET /global/health`'s `version`** and refuse to run against untested majors/minors.
+- **Fetch `/doc` at startup** and validate that the endpoints we depend on exist.
+- Prefer **generating types from the live `/doc`** over vendoring a snapshot.
+- **[DOCS]** Pin the SDK version to match the CLI — the npm registry's 10,520 versions are mostly `0.0.0-<branch>-<timestamp>` snapshot builds, so `latest` is not a safe floating target.
 
 ### 10.2 The v1/v2 SDK split
 
@@ -1224,6 +1309,18 @@ Since revert/snapshot are worktree-scoped, a `worktree` of `/` is dangerous. **V
 - **`opencode attach <url>`** **[CLI]** connects a TUI to an already-running server — useful for debugging a klein-kit-spawned server interactively.
 - **Cleanup**: `POST /instance/dispose` (one directory) and `POST /global/dispose` (everything) before killing the process.
 
+### 10.7 Where the docs and the running binary disagree
+
+Four conflicts surfaced by cross-checking the official docs against the live v1.3.0 server. **In every case the binary is what klein-kit talks to, so the binary wins.**
+
+**1. `serve --port` default.** Docs say it defaults to `4096`; **[CLI]** the installed v1.3.0 help says `[default: 0]` (random port). The SDK separately hardcodes `4096` as *its own* default when spawning **[SDK]**, which is probably where the doc figure comes from. → **Always pass an explicit port.**
+
+**2. `createOpencodeClient` `baseUrl` default.** Docs say it defaults to `http://localhost:4096`; **[DOCS]** that default lives only on the generated singleton `client` export, not the factory. → **Always pass `baseUrl`.**
+
+**3. Structured output.** **[DOCS]** The docs describe a structured-output feature (`body.format` with `type: "json_schema"`, plus a `body.outputFormat` name in one method table), and the reviewer found no such field in the generated types of **either** npm 1.3.0 or 1.18.10 — concluding it was unverified. **My local evidence contradicts that and vindicates the docs:** `format` **is** in the live v1.3.0 `/doc` on `session.prompt`/`session.prompt_async` and on `UserMessage` **[SPEC]**, `OutputFormat`/`OutputFormatJsonSchema` are real schemas, `AssistantMessage.structured` exists to hold the result, and `StructuredOutputError {message, retries}` is a defined error variant. The vendored **v2** SDK types also declare `format?: OutputFormat` **[SDK]**. The discrepancy is explained by the v1/v2 split (§10.2): the **v1** generated types omit `format`, which is what an npm-tarball inspection of the default export would show. → **Structured output is real; reach it via `/v2` types or raw HTTP, not the v1 SDK.** The `outputFormat` spelling in the docs' method table appears to be a doc error — the wire field is `format`.
+
+**4. Agent directory naming.** **[DOCS]** Docs use plural `agents/`; `config.mdx` notes singular `agent/` is retained for backwards compatibility (§7.2). → Prefer plural if writing files, but prefer config injection over files entirely.
+
 ---
 
 ## Appendix A — Minimal end-to-end flow (recommended shape)
@@ -1260,13 +1357,15 @@ Captured to the session scratchpad (`/private/tmp/claude-501/-Users-choki-Dev-Yv
 - `openapi.json` — the full 145 KB OpenAPI 3.1.1 document from `GET /doc` (87 paths, 153 schemas).
 - `sse1.txt` — 275-frame SSE capture: todowrite + bash with a permission round trip.
 - `sse2.txt` — SSE capture of a subagent (`subtask` → `task` → child session), parent and child interleaved.
+- `sse3.txt` — SSE capture of the permission `reject` and `always` round trips (§4.4).
 - `provider.json`, `cfgprov.json` — provider catalogue and connected-provider output.
 
 ## Appendix C — Cleanup performed
 
 For transparency, this research mutated real state; all of it was reverted:
 
-- Four probe sessions created and **deleted** (`DELETE /session/{id}` → `true` each; `GET /session` → `[]`).
+- Five probe sessions created across two runs and all **deleted** (`DELETE /session/{id}` → `true` each; `GET /session` → `[]` afterwards in both cases).
 - One session was **shared**, producing the public URL `https://opncd.ai/share/oMlzSC8t`. This published session content — including the contents of `packages/core/src/types/session.ts` — to a third-party host. I **unshared** it immediately (`DELETE .../share`; `share` field verified `null`). Because content may have been cached or indexed in that window, this is noted rather than treated as fully undone. Sharing should never be exercised again without explicit user intent (§6.5).
 - One session was **reverted**, which deleted `packages/core/src/create.ts` from the working tree; `unrevert` restored it. Verified intact afterwards (`create.ts` 55 lines, `types/session.ts` 134 lines) (§6.4).
-- Three `opencode serve` processes started on ports 47331–47333; all confirmed terminated (`pgrep -fl "opencode serve"` → none; all three ports refuse connections).
+- Four `opencode serve` processes started (ports 47331–47333, 47341); all confirmed terminated (`pgrep -fl "opencode serve"` → none; all ports refuse connections). `POST /global/dispose` was called before the final shutdown.
+- The bash commands executed by the agent under test were all harmless `echo`s (`echo klein-probe-ok`, `echo alpha-one`, `echo beta-two`, plus one rejected `echo rejected-probe`). No files were written by any probe session.

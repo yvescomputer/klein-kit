@@ -1,0 +1,74 @@
+import { createAgent, createTaskState, renderTaskState } from "@klein-kit/core";
+import type {
+  AgentEvent,
+  ProviderId,
+  ReasoningEffort,
+  SessionOptions,
+  TaskState,
+  TurnResult,
+} from "@klein-kit/core";
+
+export interface SubagentOptions {
+  provider: ProviderId;
+  /** The bounded task the subagent is given. */
+  task: string;
+  /** Parent context injected into the subagent's prompt, if provided. */
+  parentTaskState?: TaskState;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  session?: Partial<SessionOptions>;
+  onEvent?: (event: AgentEvent) => void;
+}
+
+export interface SubagentResult {
+  provider: ProviderId;
+  nativeSessionId?: string;
+  result: TurnResult;
+  taskState: TaskState;
+}
+
+/**
+ * Subagents on every provider: where a backend has no native subagent
+ * support, this is the emulation — a scoped child session that receives the
+ * parent's task document, does one bounded task, and reports back. Providers
+ * with native subagents still work through their own protocol inside the
+ * session; this helper is for fanning out across backends.
+ */
+export async function runSubagent(options: SubagentOptions): Promise<SubagentResult> {
+  const session = await createAgent({
+    provider: options.provider,
+    ...options.session,
+    ...(options.model !== undefined ? { model: options.model } : {}),
+    ...(options.reasoningEffort !== undefined
+      ? { reasoningEffort: options.reasoningEffort }
+      : {}),
+  });
+
+  const forwarding = options.onEvent
+    ? (async () => {
+        for await (const event of session) options.onEvent?.(event);
+      })()
+    : Promise.resolve();
+
+  try {
+    const context = options.parentTaskState
+      ? `Context from the parent task:\n\n${renderTaskState(options.parentTaskState)}\n\n`
+      : "";
+    const result: TurnResult = await session.prompt(
+      `${context}Your task: ${options.task}\n\nWhen done, summarize what you did and anything the parent task must know.`,
+    );
+    const state = structuredClone(session.taskState) as TaskState;
+    if (state.goal === "") state.goal = options.task;
+    return {
+      provider: options.provider,
+      result,
+      taskState: state.plan.length || state.filesTouched.length ? state : createTaskState(options.task),
+      ...(session.nativeSessionId !== undefined
+        ? { nativeSessionId: session.nativeSessionId }
+        : {}),
+    };
+  } finally {
+    await session.close().catch(() => {});
+    await forwarding.catch(() => {});
+  }
+}
