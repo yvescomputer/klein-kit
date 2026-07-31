@@ -267,7 +267,13 @@ class Runner {
         if (rerun.status !== "completed") return rerun;
       }
     }
-    return { ...(last as StepResult), reviewVerdict: verdict };
+    const result: StepResult = { ...(last as StepResult), reviewVerdict: verdict };
+    if (verdict.verdict === "revise") {
+      // An exhausted review is a failure — the work was never approved.
+      result.status = "failed";
+      result.error = "review cycles exhausted with changes still requested";
+    }
+    return result;
   }
 
   /** Verify loop: run the command; on failure, a repair agent fixes and we rerun. */

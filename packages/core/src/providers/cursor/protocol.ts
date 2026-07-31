@@ -178,15 +178,17 @@ function translateToolCall(raw: CursorRecord, emit: CursorEmit): void {
   const result = payload["result"];
   const output = toolOutput(result);
   if (output !== undefined) emit({ type: "tool.output", toolId, chunk: output, raw });
+  const outcome = toolOutcome(result);
   emit({
     type: "tool.completed",
     toolId,
-    outcome: toolOutcome(result),
+    outcome,
     ...(result !== undefined ? { result } : {}),
     raw,
   });
 
-  if (kind === "file_edit") {
+  // A canceled or failed edit never reached the working tree.
+  if (kind === "file_edit" && outcome === "success") {
     const change = extractFileChange(variant, payload, args);
     if (change) emit({ type: "file.changed", changes: [change], raw });
   }

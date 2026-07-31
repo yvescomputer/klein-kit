@@ -19,6 +19,21 @@ describe("builder", () => {
     expect(parsed.steps[2]?.dependsOn).toEqual(["impl"]);
   });
 
+  it("rejects duplicate step ids in loaded definitions", () => {
+    const def = workflow("demo", "x").step("a", "custom", { prompt: "p" }).build();
+    const dup = { ...def, steps: [...def.steps, { ...def.steps[0]! }] };
+    expect(() => loadWorkflow(dup)).toThrow(/duplicate step id/);
+  });
+
+  it("review() keeps the target as a dependency even with a custom dependsOn", () => {
+    const def = workflow("demo", "x")
+      .plan("plan", { agent: { provider: "pi" } })
+      .implement("impl", { agent: { provider: "pi" }, dependsOn: ["plan"] })
+      .review("review", "impl", { agent: { provider: "pi" }, dependsOn: ["plan"] })
+      .build();
+    expect(def.steps[2]?.dependsOn).toEqual(["impl", "plan"]);
+  });
+
   it("rejects unknown dependencies and cycles", () => {
     expect(() =>
       workflow("bad", "x").step("a", "custom", { prompt: "p", dependsOn: ["ghost"] }).build(),
@@ -98,6 +113,25 @@ describe("runWorkflow", () => {
     expect(result.results["review"]?.reviewVerdict).toEqual({ verdict: "approve" });
     // Rerun prompt carried the reviewer's notes as feedback.
     expect(fake.prompts[2]).toContain("please handle errors");
+  });
+
+  it("fails the workflow when review cycles end in revise", async () => {
+    installFakeProvider("pi", [
+      { text: "attempt", touches: ["src/a.ts"] },
+      { text: "VERDICT: REVISE\nstill wrong" },
+      { text: "attempt 2", touches: ["src/a.ts"] },
+      { text: "VERDICT: REVISE\nstill wrong" },
+    ]);
+    const def = workflow("demo", "feature")
+      .implement("impl", { agent: { provider: "pi" } })
+      .review("review", "impl", { agent: { provider: "pi" }, retries: 1 })
+      .build();
+
+    const result = await runWorkflow(def);
+
+    expect(result.status).toBe("failed");
+    expect(result.results["review"]?.status).toBe("failed");
+    expect(result.results["review"]?.reviewVerdict?.verdict).toBe("revise");
   });
 
   it("verify steps repair with an agent then re-run the command", async () => {

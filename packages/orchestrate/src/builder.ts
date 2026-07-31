@@ -82,6 +82,7 @@ export class WorkflowBuilder {
   }
 
   review(id: string, target: string, input: StepInput = {}): this {
+    const dependsOn = input.dependsOn ?? [];
     return this.step(id, "review", {
       target,
       prompt:
@@ -89,7 +90,9 @@ export class WorkflowBuilder {
         "Examine the changed files in the working tree. Reply with VERDICT: APPROVE " +
         "or VERDICT: REVISE followed by concrete, actionable notes.\n\n{{taskState}}",
       ...input,
-      dependsOn: input.dependsOn ?? [target],
+      // The target is always a dependency — a reviewer must never run
+      // concurrently with the work it reviews.
+      dependsOn: dependsOn.includes(target) ? dependsOn : [target, ...dependsOn],
     });
   }
 
@@ -120,7 +123,11 @@ export function workflow(name: string, goal: string): WorkflowBuilder {
 
 /** Structural checks shared by build() and loadWorkflow(). */
 export function validateDefinition(steps: StepDefinition[]): void {
-  const ids = new Set(steps.map((s) => s.id));
+  const ids = new Set<string>();
+  for (const step of steps) {
+    if (ids.has(step.id)) throw new Error(`duplicate step id "${step.id}"`);
+    ids.add(step.id);
+  }
   for (const step of steps) {
     for (const dep of step.dependsOn) {
       if (!ids.has(dep)) throw new Error(`step "${step.id}" depends on unknown step "${dep}"`);

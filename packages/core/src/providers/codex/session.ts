@@ -409,13 +409,10 @@ export class CodexSession extends BaseSession {
         });
         return;
       case "item/fileChange/patchUpdated": {
+        // A proposal, not an applied edit: it feeds the approval prompt and
+        // item/completed emits file.changed once the patch actually lands.
         const itemId = stringValue(params["itemId"]);
-        const changes = fileChanges(params["changes"]);
-        if (itemId) {
-          this.#fileChanges.set(itemId, changes);
-          this.#emittedFileChanges.add(itemId);
-        }
-        this.emit({ type: "file.changed", changes, raw: message });
+        if (itemId) this.#fileChanges.set(itemId, fileChanges(params["changes"]));
         return;
       }
       case "item/mcpToolCall/progress":

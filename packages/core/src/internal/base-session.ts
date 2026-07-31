@@ -229,6 +229,8 @@ export abstract class BaseSession implements AgentSession {
     try {
       await this.closeNative();
     } finally {
+      // Settle a still-active turn so awaited prompts never hang on close.
+      this.failTurn("session closed before turn completed");
       this.emit({ type: "session.ended", reason: "closed" });
       this.hub.end();
     }

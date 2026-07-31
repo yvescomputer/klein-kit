@@ -267,12 +267,11 @@ export class PiSession extends BaseSession {
       const response = await this.#sendCommand({ type: "get_commands" });
       commands = recordValue(response["data"])?.["commands"];
     } catch {
-      this.emit({
-        type: "notice",
-        level: "warning",
-        message: "Could not confirm the klein-kit permission gate loaded into Pi",
-      });
-      return;
+      // Fail closed: an unverifiable gate means tools could run unapproved.
+      throw new ProtocolError(
+        "pi",
+        `Could not confirm the klein-kit permission gate loaded into Pi, so "${this.permissionMode}" cannot be enforced`,
+      );
     }
     const loaded = Array.isArray(commands)
       && commands.some((command) => recordValue(command)?.["name"] === GATE_COMMAND);

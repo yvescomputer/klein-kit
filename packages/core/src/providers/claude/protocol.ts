@@ -53,6 +53,7 @@ export class ClaudeSession extends BaseSession {
   readonly #child: ClaudeProcess;
   readonly #pendingControls = new Map<string, PendingControl>();
   readonly #tools = new Map<string, ToolRecord>();
+  readonly #pendingFileChanges = new Map<string, FileChange[]>();
   readonly #subagents = new Map<string, SubagentInfo>();
   /** task_started bridges the task id used by task events to the Agent tool_use id. */
   readonly #subagentToolByTaskId = new Map<string, string>();
@@ -398,8 +399,10 @@ export class ClaudeSession extends BaseSession {
       raw: message,
     });
 
+    // Edits are only proposals until the tool result confirms they ran —
+    // a denied or failed Edit/Write must not appear as an applied change.
     const changes = fileChangesForTool(name, input);
-    if (changes.length > 0) this.emit({ type: "file.changed", changes, raw: message });
+    if (changes.length > 0) this.#pendingFileChanges.set(id, changes);
 
     switch (name) {
       case "TodoWrite": {
@@ -445,6 +448,12 @@ export class ClaudeSession extends BaseSession {
         raw: message,
       });
       emitted = true;
+
+      const pendingChanges = this.#pendingFileChanges.get(toolId);
+      this.#pendingFileChanges.delete(toolId);
+      if (pendingChanges && !isError) {
+        this.emit({ type: "file.changed", changes: pendingChanges, raw: message });
+      }
 
       const tool = this.#tools.get(toolId);
       if (tool) this.#applyToolResult(toolId, tool, structuredResult, message);

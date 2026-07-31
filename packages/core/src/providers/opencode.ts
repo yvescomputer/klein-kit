@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -370,20 +370,15 @@ async function detectOpencode(): Promise<ProviderStatus> {
   if (version) status.version = version;
 
   const notes: string[] = [];
+  // Never read the credential file's contents — its existence is the only
+  // signal detection needs, and its absence proves nothing (built-in free or
+  // local providers work without it), so leave `authenticated` unknown then.
   try {
-    const contents = await readFile(join(homedir(), ".local", "share", "opencode", "auth.json"), "utf8");
+    await stat(join(homedir(), ".local", "share", "opencode", "auth.json"));
     status.authenticated = true;
     status.authMethod = "local credentials";
-    const auth = JSON.parse(contents) as unknown;
-    if (isRecord(auth)) {
-      const providers = Object.keys(auth);
-      notes.push(providers.length > 0
-        ? `Configured credential providers: ${providers.join(", ")}`
-        : "OpenCode auth file exists but contains no credential entries; credential-free providers may still work");
-    }
   } catch (error) {
     if (isNodeError(error) && error.code === "ENOENT") {
-      status.authenticated = false;
       notes.push("No OpenCode auth file found; built-in free or local providers may still work");
     } else {
       notes.push("Could not inspect the OpenCode auth file");

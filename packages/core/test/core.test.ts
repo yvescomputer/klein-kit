@@ -59,6 +59,26 @@ describe("EventHub", () => {
     expect(all).toHaveLength(3);
   });
 
+  it("replays events published before any iterator attached", async () => {
+    const hub = new EventHub();
+    hub.publish(event({ type: "session.started" } as never));
+    hub.publish(event({ type: "notice", level: "info", message: "hi" } as never));
+
+    const seen: string[] = [];
+    const iterating = (async () => {
+      for await (const e of hub.iterate()) seen.push(e.type);
+    })();
+    hub.publish(event({ type: "message.delta", text: "x" } as never));
+    hub.end();
+    await iterating;
+
+    expect(seen).toEqual(["session.started", "notice", "message.delta"]);
+    // Replay is claim-once: a later iterator gets only live events.
+    const late: string[] = [];
+    for await (const e of hub.iterate()) late.push(e.type);
+    expect(late).toEqual([]);
+  });
+
   it("on() filters by type and unsubscribes", () => {
     const hub = new EventHub();
     const texts: string[] = [];
@@ -195,6 +215,18 @@ describe("BaseSession", () => {
     expect(session.responded[0]?.request.id).toBe("p3");
     await expect(session.respond("p3", { behavior: "allow" })).rejects.toThrow(/no pending/);
     await session.close();
+  });
+
+  it("close() settles an in-flight turn instead of leaving it pending", async () => {
+    class SilentSession extends TestSession {
+      protected override async sendNative(): Promise<void> {
+        // Backend never answers.
+      }
+    }
+    const session = new SilentSession();
+    const turn = session.prompt("hi");
+    await session.close();
+    await expect(turn).rejects.toThrow(/session closed/);
   });
 
   it("handleBackendExit fails the active turn", async () => {
