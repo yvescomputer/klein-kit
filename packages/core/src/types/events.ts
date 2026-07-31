@@ -1,0 +1,133 @@
+import type { ProviderId } from "./provider.js";
+import type { PermissionRequest } from "./permissions.js";
+import type { TurnResult, Usage } from "./session.js";
+
+/** Fields shared by every normalized event. */
+export interface EventBase {
+  provider: ProviderId;
+  /** klein-kit session id (stable within a process; see `nativeSessionId` for resume). */
+  sessionId: string;
+  /** Turn the event belongs to, when it happened inside a turn. */
+  turnId?: string;
+  /** When the SDK observed the event (ms since epoch). */
+  timestamp: number;
+  /**
+   * The untouched native payload this event was derived from.
+   * Protocol fidelity contract: adapters must always populate this.
+   */
+  raw?: unknown;
+}
+
+export type PlanStepStatus = "pending" | "in_progress" | "completed";
+
+export interface PlanStep {
+  step: string;
+  status: PlanStepStatus;
+}
+
+export interface TodoItem {
+  id?: string;
+  text: string;
+  status: PlanStepStatus;
+}
+
+/** Broad classification of a tool invocation; `name` keeps the native name. */
+export type ToolKind =
+  | "shell"
+  | "file_read"
+  | "file_edit"
+  | "search"
+  | "web"
+  | "mcp"
+  | "task"
+  | "other";
+
+export interface ToolInvocation {
+  /** Correlates tool.started / tool.output / tool.completed. */
+  id: string;
+  /** Native tool name (e.g. "Bash", "apply_patch", "webfetch"). */
+  name: string;
+  kind: ToolKind;
+  /** Native input payload, untranslated. */
+  input: unknown;
+  /** Short human-readable description when the protocol provides one. */
+  title?: string;
+}
+
+export type FileChangeKind = "create" | "modify" | "delete" | "rename";
+
+export interface FileChange {
+  path: string;
+  kind: FileChangeKind;
+  /** Unified diff when the protocol provides one. */
+  diff?: string;
+  /** For renames. */
+  fromPath?: string;
+}
+
+export interface SubagentInfo {
+  id: string;
+  /** Agent/subagent name when named (e.g. a Claude agent definition). */
+  name?: string;
+  /** The task the subagent was given. */
+  task?: string;
+  /** True when the provider ran the subagent natively, false when klein-kit emulated it. */
+  native: boolean;
+}
+
+export interface ErrorInfo {
+  message: string;
+  /** Stable machine-readable code when one exists. */
+  code?: string;
+}
+
+/**
+ * The normalized event stream. Every variant carries `raw` with the native
+ * payload; nothing the backend says is dropped — anything that doesn't map
+ * onto a variant below is surfaced as `{ type: "unknown" }`.
+ */
+export type AgentEvent =
+  | (EventBase & { type: "session.started"; nativeSessionId?: string; model?: string; mode?: string })
+  | (EventBase & { type: "session.ended"; reason: "closed" | "exit" | "error" })
+  | (EventBase & { type: "session.error"; error: ErrorInfo })
+  | (EventBase & { type: "turn.started" })
+  | (EventBase & { type: "turn.completed"; result: TurnResult })
+  | (EventBase & { type: "turn.failed"; error: ErrorInfo })
+  | (EventBase & { type: "message.delta"; text: string })
+  | (EventBase & { type: "message.completed"; text: string })
+  | (EventBase & { type: "reasoning.delta"; text: string })
+  | (EventBase & { type: "reasoning.completed"; text?: string })
+  | (EventBase & { type: "plan.updated"; plan: PlanStep[] })
+  | (EventBase & { type: "todo.updated"; todos: TodoItem[] })
+  | (EventBase & { type: "tool.started"; tool: ToolInvocation })
+  | (EventBase & { type: "tool.output"; toolId: string; chunk: string })
+  | (EventBase & {
+      type: "tool.completed";
+      toolId: string;
+      outcome: "success" | "error" | "canceled";
+      /** Native result payload, untranslated. */
+      result?: unknown;
+    })
+  | (EventBase & { type: "file.changed"; changes: FileChange[] })
+  | (EventBase & { type: "permission.requested"; request: PermissionRequest })
+  | (EventBase & {
+      type: "permission.resolved";
+      requestId: string;
+      behavior: "allow" | "deny";
+    })
+  | (EventBase & { type: "usage.updated"; usage: Usage })
+  | (EventBase & { type: "subagent.started"; subagent: SubagentInfo })
+  | (EventBase & {
+      type: "subagent.completed";
+      subagent: SubagentInfo;
+      outcome: "success" | "error" | "canceled";
+    })
+  | (EventBase & { type: "mode.changed"; mode: string })
+  | (EventBase & { type: "model.changed"; model: string })
+  | (EventBase & { type: "notice"; level: "info" | "warning" | "error"; message: string })
+  | (EventBase & { type: "unknown"; nativeType?: string });
+
+export type AgentEventType = AgentEvent["type"];
+
+/** Narrow an event union member by its `type`. */
+export type AgentEventOf<T extends AgentEventType> = Extract<AgentEvent, { type: T }>;

@@ -1,0 +1,19 @@
+{
+  "name": "klein-kit-reference",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@klein-kit/core": "workspace:*",
+    "@klein-kit/orchestrate": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "tsx": "^4.19.0",
+    "@types/node": "^22.10.0"
+  }
+}
