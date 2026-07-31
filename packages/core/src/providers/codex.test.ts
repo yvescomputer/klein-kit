@@ -15,8 +15,10 @@ class FakeConnection implements CodexRpcConnection {
   readonly responses: Array<{ id: CodexRequestId; result: unknown }> = [];
   readonly responseErrors: Array<{ id: CodexRequestId; code: number; message: string; data?: unknown }> = [];
   readonly #messageListeners = new Set<(message: CodexRpcMessage) => void>();
+  readonly #invalidListeners = new Set<(line: string) => void>();
   readonly #exitListeners = new Set<(error?: string) => void>();
   closed = false;
+  #turnStartGate: Promise<void> | undefined;
 
   async request(method: string, params: unknown): Promise<unknown> {
     this.requests.push({ method, params });
@@ -31,9 +33,19 @@ class FakeConnection implements CodexRpcConnection {
       };
     }
     if (method === "turn/start") {
+      await this.#turnStartGate;
       return { turn: { id: "turn-native-1", status: "inProgress", items: [] } };
     }
     return {};
+  }
+
+  /** Hold turn/start open so a test can act while the native turn id is unknown. */
+  gateTurnStart(): () => void {
+    let release = (): void => undefined;
+    this.#turnStartGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return release;
   }
 
   notify(method: string, params?: unknown): void {
@@ -55,6 +67,11 @@ class FakeConnection implements CodexRpcConnection {
     return () => this.#messageListeners.delete(listener);
   }
 
+  onInvalidMessage(listener: (line: string) => void): () => void {
+    this.#invalidListeners.add(listener);
+    return () => this.#invalidListeners.delete(listener);
+  }
+
   onExit(listener: (error?: string) => void): () => void {
     this.#exitListeners.add(listener);
     return () => this.#exitListeners.delete(listener);
@@ -66,6 +83,10 @@ class FakeConnection implements CodexRpcConnection {
 
   emit(message: CodexRpcMessage): void {
     for (const listener of this.#messageListeners) listener(message);
+  }
+
+  emitInvalid(line: string): void {
+    for (const listener of this.#invalidListeners) listener(line);
   }
 
   exit(error?: string): void {
@@ -360,15 +381,17 @@ describe("Codex App Server adapter", () => {
     await session.close();
   });
 
-  it("interrupts with both native ids and reports an interrupted result", async () => {
+  it("interrupts with both native ids even when turn/start is still in flight", async () => {
     const connection = new FakeConnection();
     const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);
     await session.initialize();
+    const releaseTurnStart = connection.gateTurnStart();
     const turn = session.prompt("stop after starting");
     await requestMade(connection, "turn/start");
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-    await turn.interrupt();
+    const interrupted = turn.interrupt();
+    releaseTurnStart();
+    await interrupted;
     expect(connection.requests.find((request) => request.method === "turn/interrupt")).toEqual({
       method: "turn/interrupt",
       params: { threadId: "thread-native-1", turnId: "turn-native-1" },
@@ -433,6 +456,186 @@ describe("Codex App Server adapter", () => {
       "attestation/generate",
       "currentTime/read",
     ]);
+    await session.close();
+  });
+
+  it("answers legacy v1 approvals with the snake_case decision enum", async () => {
+    const connection = new FakeConnection();
+    const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);
+    await session.initialize();
+
+    connection.emit({
+      id: 55,
+      method: "execCommandApproval",
+      params: { conversationId: "thread-native-1", callId: "call-1", command: ["rm", "-rf", "build"], cwd: "/work" },
+    });
+    connection.emit({
+      id: 56,
+      method: "applyPatchApproval",
+      params: { conversationId: "thread-native-1", callId: "call-2", fileChanges: {} },
+    });
+    connection.emit({
+      id: 57,
+      method: "applyPatchApproval",
+      params: { conversationId: "thread-native-1", callId: "call-3", fileChanges: {} },
+    });
+
+    await session.respond("55", { behavior: "allow", scope: "session" });
+    await session.respond("56", { behavior: "deny", message: "leave the build dir alone" });
+    await session.respond("57", { behavior: "deny" });
+    expect(connection.responses).toEqual([
+      { id: 55, result: { decision: "approved_for_session" } },
+      { id: 56, result: { decision: { denied: { rejection: "leave the build dir alone" } } } },
+      { id: 57, result: { decision: "abort" } },
+    ]);
+    await session.close();
+  });
+
+  it("keeps the session alive when app-server writes a non-JSON line", async () => {
+    const connection = new FakeConnection();
+    const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);
+    await session.initialize();
+    const events: AgentEvent[] = [];
+    session.on("unknown", (event) => events.push(event));
+
+    connection.emitInvalid("thread 'main' panicked at src/main.rs:1");
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      nativeType: "non-json",
+      raw: "thread 'main' panicked at src/main.rs:1",
+    });
+    const turn = session.prompt("still working?");
+    await requestMade(connection, "turn/start");
+    connection.emit(completedTurn());
+    await expect(turn).resolves.toMatchObject({ stopReason: "completed" });
+    await session.close();
+  });
+
+  it("does not fold another thread's turn events into this session", async () => {
+    const connection = new FakeConnection();
+    const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);
+    await session.initialize();
+    const turn = session.prompt("spawn a subagent");
+    await requestMade(connection, "turn/start");
+    let settled = false;
+    void Promise.resolve(turn).then(() => (settled = true), () => (settled = true));
+
+    const subagentTurn = notification("turn/completed", {
+      threadId: "subagent-thread-9",
+      turn: { id: "turn-native-2", status: "completed", items: [], error: null },
+    });
+    const subagentMessage = notification("item/agentMessage/delta", {
+      threadId: "subagent-thread-9",
+      turnId: "turn-native-2",
+      itemId: "msg-9",
+      delta: "not ours",
+    });
+    const unknown: AgentEvent[] = [];
+    session.on("unknown", (event) => unknown.push(event));
+    connection.emit(subagentTurn);
+    connection.emit(subagentMessage);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(settled).toBe(false);
+    expect(unknown.map((event) => event.raw)).toEqual([subagentTurn, subagentMessage]);
+    connection.emit(completedTurn());
+    await expect(turn).resolves.toMatchObject({ stopReason: "completed" });
+    await session.close();
+  });
+
+  it("reports a declined patch as canceled without recording a file change", async () => {
+    const connection = new FakeConnection();
+    const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);
+    await session.initialize();
+    const turn = session.prompt("edit a file");
+    await requestMade(connection, "turn/start");
+    const events: AgentEvent[] = [];
+    session.on("file.changed", (event) => events.push(event));
+    session.on("tool.completed", (event) => events.push(event));
+
+    const changes = [{ path: "src/a.ts", kind: { type: "add" }, diff: "+export {}" }];
+    connection.emit(notification("item/started", {
+      threadId: "thread-native-1",
+      turnId: "turn-native-1",
+      item: { type: "fileChange", id: "patch-1", status: "inProgress", changes },
+    }));
+    connection.emit(notification("item/completed", {
+      threadId: "thread-native-1",
+      turnId: "turn-native-1",
+      item: { type: "fileChange", id: "patch-1", status: "declined", changes },
+    }));
+    connection.emit(completedTurn());
+
+    const result = await turn;
+    expect(events.filter((event) => event.type === "file.changed")).toHaveLength(0);
+    expect(events.find((event) => event.type === "tool.completed")).toMatchObject({
+      toolId: "patch-1",
+      outcome: "canceled",
+    });
+    expect(result.filesChanged).toEqual([]);
+    await session.close();
+  });
+
+  it("keeps a retrying turn alive and fails it with the Codex error code otherwise", async () => {
+    const connection = new FakeConnection();
+    const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);
+    await session.initialize();
+    const notices: AgentEvent[] = [];
+    session.on("notice", (event) => notices.push(event));
+    const failures: AgentEvent[] = [];
+    session.on("turn.failed", (event) => failures.push(event));
+
+    const retrying = session.prompt("transient 5xx");
+    await requestMade(connection, "turn/start");
+    connection.emit(notification("error", {
+      threadId: "thread-native-1",
+      turnId: "turn-native-1",
+      willRetry: true,
+      error: { message: "stream disconnected", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } }, additionalDetails: null },
+    }));
+    connection.emit(completedTurn());
+    await expect(retrying).resolves.toMatchObject({ stopReason: "completed" });
+    expect(notices[0]).toMatchObject({ level: "warning", message: "stream disconnected" });
+
+    const failing = session.prompt("over quota");
+    await requestMade(connection, "turn/start");
+    connection.emit(notification("error", {
+      threadId: "thread-native-1",
+      turnId: "turn-native-1",
+      willRetry: false,
+      error: { message: "usage limit reached", codexErrorInfo: "usageLimitExceeded", additionalDetails: null },
+    }));
+    await expect(failing).rejects.toThrow("usage limit reached");
+    expect(failures[0]).toMatchObject({
+      error: { message: "usage limit reached", code: "usageLimitExceeded" },
+    });
+    await session.close();
+  });
+
+  it("never sends a sandbox alongside a named permission profile", async () => {
+    const connection = new FakeConnection();
+    const session = new CodexSession(createCodexAdapter().capabilities, {
+      cwd: "/work/project",
+      providerOptions: { permissions: "workspace" },
+    }, connection);
+    await session.initialize();
+
+    const threadParams = asObject(connection.requests[1]?.params);
+    expect(threadParams["permissions"]).toBe("workspace");
+    expect(threadParams["sandbox"]).toBeUndefined();
+
+    const turn = session.prompt("respect the profile");
+    await requestMade(connection, "turn/start");
+    const turnParams = asObject(connection.requests.find((call) => call.method === "turn/start")?.params);
+    expect(turnParams["sandboxPolicy"]).toBeUndefined();
+    expect(turnParams["approvalPolicy"]).toBe("on-request");
+
+    await session.setPermissionMode("read-only");
+    const settings = asObject(connection.requests.find((call) => call.method === "thread/settings/update")?.params);
+    expect(settings["sandboxPolicy"]).toBeUndefined();
+    connection.emit(completedTurn());
+    await turn;
     await session.close();
   });
 });

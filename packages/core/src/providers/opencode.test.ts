@@ -3,9 +3,12 @@ import {
   createOpencodeTranslatorState,
   opencodePermissionConfig,
   opencodePermissionResponseRequest,
+  opencodeSessionBusy,
   parseOpencodeModel,
+  parseOpencodeServerUrl,
+  splitSseFrames,
   translateOpencodeEvent,
-  translateOpencodeMessage,
+  translateOpencodePermissions,
 } from "./opencode/protocol.js";
 
 const rootSessionId = "ses_root";
@@ -34,21 +37,47 @@ describe("OpenCode protocol translation", () => {
     expect(opencodePermissionConfig("full-auto")).toBe("allow");
   });
 
-  it("maps permission responses to the deprecated session reply endpoint", () => {
-    expect(opencodePermissionResponseRequest("ses_a/b", "per_1", {
-      behavior: "allow",
-    })).toEqual({
-      path: "/session/ses_a%2Fb/permissions/per_1",
-      body: { response: "once" },
+  it("answers permissions on the request-scoped reply endpoint", () => {
+    expect(opencodePermissionResponseRequest("per_1", { behavior: "allow" })).toEqual({
+      path: "/permission/per_1/reply",
+      body: { reply: "once" },
     });
-    expect(opencodePermissionResponseRequest(rootSessionId, "per_2", {
+    expect(opencodePermissionResponseRequest("per_2", {
       behavior: "allow",
       scope: "session",
-    }).body).toEqual({ response: "always" });
-    expect(opencodePermissionResponseRequest(rootSessionId, "per_3", {
+    }).body).toEqual({ reply: "always" });
+    // The message reaches the model in the rejected tool call's error.
+    expect(opencodePermissionResponseRequest("per/3", {
       behavior: "deny",
       message: "not safe",
-    }).body).toEqual({ response: "reject" });
+    })).toEqual({
+      path: "/permission/per%2F3/reply",
+      body: { reply: "reject", message: "not safe" },
+    });
+  });
+
+  it("splits SSE frames across chunk boundaries and line endings", () => {
+    const first = splitSseFrames('data: {"type":"server.connected","properties":{}}\n\ndata: {"ty');
+    expect(first.data).toEqual(['{"type":"server.connected","properties":{}}']);
+    expect(splitSseFrames(`${first.rest}pe":"session.idle"}\n\n`).data)
+      .toEqual(['{"type":"session.idle"}']);
+
+    expect(splitSseFrames("data: a\r\ndata: b\r\n\r\n").data).toEqual(["a\nb"]);
+    expect(splitSseFrames(": keep-alive\n\ndata:{}\n\n").data).toEqual(["{}"]);
+    expect(splitSseFrames('data: {"partial":').data).toEqual([]);
+  });
+
+  it("reads the server url from the readiness line", () => {
+    const stdout = "Warning: OPENCODE_SERVER_PASSWORD is not set; server is unsecured.\n"
+      + "opencode server listening on http://127.0.0.1:47333\n";
+    expect(parseOpencodeServerUrl(stdout)).toBe("http://127.0.0.1:47333");
+    expect(parseOpencodeServerUrl("Performing one time database migration\n")).toBeUndefined();
+  });
+
+  it("reads busy state from the sparse session status map", () => {
+    expect(opencodeSessionBusy({}, rootSessionId)).toBe(false);
+    expect(opencodeSessionBusy({ [rootSessionId]: { type: "busy" } }, rootSessionId)).toBe(true);
+    expect(opencodeSessionBusy({ ses_other: { type: "busy" } }, rootSessionId)).toBe(false);
   });
 
   it("streams and completes text and reasoning parts from SSE fixtures", () => {
@@ -63,8 +92,10 @@ describe("OpenCode protocol translation", () => {
         time: { start: 100 },
       },
     });
+    // The part is created empty and filled by deltas, so it produces no text
+    // event of its own — but the frame is still surfaced, never dropped.
     expect(translateOpencodeEvent(textStart, state).events).toEqual([
-      { type: "message.delta", text: "", raw: textStart },
+      { type: "unknown", nativeType: "message.part.updated", raw: textStart },
     ]);
 
     const textDelta = event("message.part.delta", {
@@ -130,11 +161,11 @@ describe("OpenCode protocol translation", () => {
         state: { status: "pending", input: {}, raw: "" },
       },
     });
-    expect(translateOpencodeEvent(pending, state).events[0]).toMatchObject({
-      type: "tool.started",
-      tool: { id: "bash_1", name: "bash", kind: "shell" },
-      raw: pending,
-    });
+    // `pending` carries an empty input, so the started event waits for the
+    // arguments that arrive with `running`.
+    expect(translateOpencodeEvent(pending, state).events).toEqual([
+      { type: "unknown", nativeType: "message.part.updated", raw: pending },
+    ]);
 
     const running = event("message.part.updated", {
       part: {
@@ -163,6 +194,26 @@ describe("OpenCode protocol translation", () => {
         raw: running,
       },
       { type: "tool.output", toolId: "bash_1", chunk: "ok", raw: running },
+    ]);
+
+    // Every further output chunk repeats the running state; started fires once
+    // and the output is diffed against what was already reported.
+    const moreOutput = event("message.part.updated", {
+      part: {
+        id: "prt_bash",
+        type: "tool",
+        callID: "bash_1",
+        tool: "bash",
+        state: {
+          status: "running",
+          input: { command: "printf ok" },
+          metadata: { output: "ok then more", description: "Print ok" },
+          time: { start: 101 },
+        },
+      },
+    });
+    expect(translateOpencodeEvent(moreOutput, state).events).toEqual([
+      { type: "tool.output", toolId: "bash_1", chunk: " then more", raw: moreOutput },
     ]);
 
     const edit = event("message.part.updated", {
@@ -263,45 +314,112 @@ describe("OpenCode protocol translation", () => {
     ]);
   });
 
-  it("translates the plain message JSON response and aggregates usage", () => {
+  it("sums usage across every assistant message of a turn", () => {
     const state = createOpencodeTranslatorState(rootSessionId);
-    const response = {
+    const assistant = (id: string, input: number) => event("message.updated", {
       info: {
-        id: "msg_assistant",
+        id,
         sessionID: rootSessionId,
         role: "assistant",
         parentID: "msg_user",
         cost: 0.25,
-        tokens: {
-          input: 100,
-          output: 20,
-          reasoning: 5,
-          cache: { read: 10, write: 0 },
-        },
+        tokens: { input, output: 20, reasoning: 5, cache: { read: 10, write: 0 } },
       },
-      parts: [{
-        id: "prt_final",
-        sessionID: rootSessionId,
-        messageID: "msg_assistant",
-        type: "text",
-        text: "done",
-        time: { start: 100, end: 110 },
-      }],
-    };
-    expect(translateOpencodeMessage(response, state).events).toEqual([
-      {
-        type: "usage.updated",
-        usage: {
-          inputTokens: 100,
-          outputTokens: 20,
-          cachedInputTokens: 10,
-          reasoningTokens: 5,
-          costUSD: 0.25,
-        },
-        raw: response,
+    });
+
+    const first = assistant("msg_a", 100);
+    expect(translateOpencodeEvent(first, state).events).toEqual([{
+      type: "usage.updated",
+      usage: {
+        inputTokens: 100,
+        outputTokens: 20,
+        cachedInputTokens: 10,
+        reasoningTokens: 5,
+        costUSD: 0.25,
       },
-      { type: "message.completed", text: "done", raw: response },
+      raw: first,
+    }]);
+
+    // The same message is re-sent as its parts stream; only changes count.
+    expect(translateOpencodeEvent(first, state).events).toEqual([
+      { type: "unknown", nativeType: "message.updated", raw: first },
     ]);
+
+    const second = assistant("msg_b", 50);
+    expect(translateOpencodeEvent(second, state).events[0]).toMatchObject({
+      type: "usage.updated",
+      usage: { inputTokens: 150, outputTokens: 40, costUSD: 0.5 },
+    });
+  });
+
+  it("fails the turn on a provider error but not on an abort", () => {
+    const state = createOpencodeTranslatorState(rootSessionId);
+    const failed = event("message.updated", {
+      info: {
+        id: "msg_a",
+        sessionID: rootSessionId,
+        role: "assistant",
+        error: { name: "ProviderAuthError", data: { providerID: "opencode", message: "no key" } },
+      },
+    });
+    expect(translateOpencodeEvent(failed, state)).toEqual({
+      events: [{ type: "session.error", error: { message: "no key" }, raw: failed }],
+      turn: { kind: "fail", message: "no key", raw: failed },
+    });
+
+    const aborted = event("message.updated", {
+      info: {
+        id: "msg_b",
+        sessionID: rootSessionId,
+        role: "assistant",
+        error: { name: "MessageAbortedError", data: { message: "aborted" } },
+      },
+    });
+    expect(translateOpencodeEvent(aborted, state)).toEqual({
+      events: [],
+      turn: { kind: "complete", stopReason: "interrupted", raw: aborted },
+    });
+  });
+
+  it("surfaces subagent permission requests and recovers pending ones after a reconnect", () => {
+    const state = createOpencodeTranslatorState(rootSessionId);
+    const childAsk = event("permission.asked", {
+      id: "per_child",
+      sessionID: "ses_child",
+      permission: "edit",
+      patterns: ["src/a.ts"],
+      always: ["src/*"],
+      metadata: {},
+    });
+    // A request left unanswered blocks the subagent, and with it the turn.
+    expect(translateOpencodeEvent(childAsk, state).events).toEqual([{
+      type: "permission.requested",
+      request: {
+        id: "per_child",
+        kind: "file_edit",
+        title: "edit: src/a.ts",
+        changes: [{ path: "src/a.ts", kind: "modify" }],
+        raw: childAsk.properties,
+      },
+      raw: childAsk,
+    }]);
+
+    const pending = [childAsk.properties, {
+      id: "per_missed",
+      sessionID: rootSessionId,
+      permission: "bash",
+      patterns: ["echo hi"],
+      always: ["echo *"],
+      metadata: {},
+    }];
+    const recovered = translateOpencodePermissions(pending, state).events;
+    expect(recovered).toEqual([
+      expect.objectContaining({
+        type: "permission.requested",
+        request: expect.objectContaining({ id: "per_missed", kind: "shell" }),
+      }),
+    ]);
+    expect(translateOpencodePermissions(pending, state).events).toEqual([]);
   });
 
   it("tracks child sessions and completes only the root turn on root session.idle", () => {

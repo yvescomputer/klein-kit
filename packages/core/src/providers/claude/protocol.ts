@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { BaseSession } from "../../internal/base-session.js";
-import type { AgentEvent, FileChange, PlanStep, SubagentInfo, TodoItem, ToolKind } from "../../types/events.js";
+import type { FileChange, PlanStep, SubagentInfo, TodoItem, ToolKind } from "../../types/events.js";
 import type {
   PermissionKind,
   PermissionMode,
   PermissionRequest,
   PermissionResponse,
 } from "../../types/permissions.js";
+import type { ProviderCapabilities } from "../../types/provider.js";
 import type {
   SessionOptions,
   StopReason,
@@ -17,28 +17,21 @@ import type {
   UserInput,
 } from "../../types/session.js";
 
-type DistributedOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
-type ClaudeEvent = DistributedOmit<
-  AgentEvent,
-  "provider" | "sessionId" | "timestamp" | "turnId"
-> & { turnId?: string };
-
+/** The slice of the spawned CLI process the session drives; lets tests inject a fake. */
 export interface ClaudeProcess {
   stdin: Writable;
   stdout: Readable;
   stderr: Readable;
   killed: boolean;
   kill(signal?: NodeJS.Signals | number): boolean;
-  once(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
   on(event: "error", listener: (error: Error) => void): this;
   on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): this;
 }
 
+/** What `session.raw()` returns: the child plus the control-protocol escape hatch. */
 export interface ClaudeRawSession {
   child: ClaudeProcess;
-  sendControlRequest(
-    request: Record<string, unknown>,
-  ): Promise<unknown>;
+  sendControlRequest(request: Record<string, unknown>): Promise<unknown>;
 }
 
 interface PendingControl {
@@ -51,41 +44,36 @@ interface ToolRecord {
   input: Record<string, unknown>;
 }
 
-const CAPABILITIES = {
-  plans: "emulated",
-  todos: "native",
-  permissionCallback: "native",
-  permissionModes: "native",
-  resume: "native",
-  subagents: "native",
-  reasoningControls: "native",
-  usage: "native",
-  reasoningStream: "native",
-  interrupt: "native",
-  mcp: "native",
-  midSessionModelChange: "native",
-} as const;
-
+/**
+ * Translates Claude Code's stream-json protocol: NDJSON messages on stdout,
+ * user turns and control responses on stdin, and a bidirectional control
+ * channel carrying permission prompts, interrupts, and mode changes.
+ */
 export class ClaudeSession extends BaseSession {
   readonly #child: ClaudeProcess;
   readonly #pendingControls = new Map<string, PendingControl>();
   readonly #tools = new Map<string, ToolRecord>();
   readonly #subagents = new Map<string, SubagentInfo>();
-  readonly #taskToolByTaskId = new Map<string, string>();
+  /** task_started bridges the task id used by task events to the Agent tool_use id. */
+  readonly #subagentToolByTaskId = new Map<string, string>();
   readonly #tasks = new Map<string, TodoItem>();
-  readonly #initialization: Promise<unknown>;
+  readonly #ready: Promise<void>;
   #stdoutBuffer = "";
   #stderrTail = "";
+  #model: string | undefined;
+  #lastMessageText: string | undefined;
   #closing = false;
-  #lastAssistantText: string | undefined;
 
-  constructor(options: SessionOptions, child: ClaudeProcess) {
-    super("claude", CAPABILITIES, options);
+  constructor(capabilities: ProviderCapabilities, options: SessionOptions, child: ClaudeProcess) {
+    super("claude", capabilities, options);
     this.#child = child;
     this.#wireProcess();
-    // The CLI bridge expects this handshake before SDK-style streaming input.
-    this.#initialization = this.sendControlRequest({ subtype: "initialize" });
-    this.#initialization.catch(() => {});
+    // The CLI expects this handshake before it accepts streaming input, but a CLI
+    // that refuses it still streams — a failed handshake must not fail every turn.
+    this.#ready = this.sendControlRequest({ subtype: "initialize" }).then(
+      () => undefined,
+      () => undefined,
+    );
   }
 
   raw<T = unknown>(): T {
@@ -97,6 +85,7 @@ export class ClaudeSession extends BaseSession {
 
   override async setModel(model: string): Promise<void> {
     await this.sendControlRequest({ subtype: "set_model", model });
+    this.#model = model;
     this.emit({ type: "model.changed", model, raw: { model } });
   }
 
@@ -109,14 +98,14 @@ export class ClaudeSession extends BaseSession {
     this.emit({ type: "mode.changed", mode, raw: { mode } });
   }
 
+  /** Send a control request and resolve with the CLI's `response` payload. */
   async sendControlRequest(request: Record<string, unknown>): Promise<unknown> {
     const requestId = randomUUID();
-    const message = { type: "control_request", request_id: requestId, request };
     const response = new Promise<unknown>((resolve, reject) => {
       this.#pendingControls.set(requestId, { resolve, reject });
     });
     try {
-      this.#write(message);
+      this.#write({ type: "control_request", request_id: requestId, request });
     } catch (error) {
       this.#pendingControls.delete(requestId);
       throw error;
@@ -124,7 +113,7 @@ export class ClaudeSession extends BaseSession {
     return response;
   }
 
-  /** Test/protocol entry point: translate one already-parsed stream-json message. */
+  /** Translate one already-parsed stream-json message into normalized events. */
   translate(message: unknown): void {
     if (!isRecord(message)) {
       this.emit({ type: "unknown", raw: message });
@@ -169,9 +158,9 @@ export class ClaudeSession extends BaseSession {
     options: TurnOptions,
     _turnId: string,
   ): Promise<void> {
-    this.#lastAssistantText = undefined;
-    await this.#initialization;
-    if (options.model) await this.sendControlRequest({ subtype: "set_model", model: options.model });
+    this.#lastMessageText = undefined;
+    await this.#ready;
+    if (options.model) await this.setModel(options.model);
     if (options.reasoningEffort) {
       await this.sendControlRequest({
         subtype: "apply_flag_settings",
@@ -193,47 +182,51 @@ export class ClaudeSession extends BaseSession {
     const native = isRecord(request.raw) ? request.raw : {};
     const nativeRequest = isRecord(native["request"]) ? native["request"] : {};
     const input = isRecord(nativeRequest["input"]) ? nativeRequest["input"] : {};
-    const suggestions = arrayValue(
-      nativeRequest["permission_suggestions"] ?? nativeRequest["suggestions"],
-    );
     const toolUseID = stringValue(nativeRequest["tool_use_id"]);
+    const persistent = response.scope === "session";
     const decision = response.behavior === "allow"
       ? {
           behavior: "allow",
           updatedInput: isRecord(response.updatedInput) ? response.updatedInput : input,
+          decisionClassification: persistent ? "user_permanent" : "user_temporary",
           ...(toolUseID !== undefined ? { toolUseID } : {}),
-          ...(response.scope === "session" && suggestions.length > 0
-            ? { updatedPermissions: suggestions }
-            : {}),
+          // "always allow" persists the rules the CLI itself suggested.
+          ...(persistent ? permissionSuggestions(nativeRequest) : {}),
         }
       : {
           behavior: "deny",
           message: response.message ?? "Permission denied by user",
+          decisionClassification: "user_reject",
           ...(toolUseID !== undefined ? { toolUseID } : {}),
         };
     this.#write({
       type: "control_response",
-      response: {
-        subtype: "success",
-        request_id: request.id,
-        response: decision,
-      },
+      response: { subtype: "success", request_id: request.id, response: decision },
     });
   }
 
   protected async interruptNative(): Promise<void> {
-    await this.sendControlRequest({ subtype: "interrupt" });
+    const response = await this.sendControlRequest({ subtype: "interrupt" });
+    // interrupt_receipt_v1: queued async messages named here keep running.
+    const stillQueued = isRecord(response) ? arrayValue(response["still_queued"]) : [];
+    if (stillQueued.length > 0) {
+      this.emit({
+        type: "notice",
+        level: "warning",
+        message: `interrupt left ${stillQueued.length} queued message(s) running`,
+        raw: response,
+      });
+    }
   }
 
   protected async closeNative(): Promise<void> {
     this.#closing = true;
-    for (const pending of this.#pendingControls.values()) {
-      pending.reject(new Error("Claude session closed"));
-    }
-    this.#pendingControls.clear();
+    this.#rejectControls(new Error("Claude session closed"));
     if (!this.#child.stdin.destroyed) this.#child.stdin.end();
     if (!this.#child.killed) this.#child.kill("SIGTERM");
   }
+
+  // ---- process plumbing ----------------------------------------------------
 
   #wireProcess(): void {
     this.#child.stdout.setEncoding("utf8");
@@ -243,21 +236,22 @@ export class ClaudeSession extends BaseSession {
       this.#stderrTail = (this.#stderrTail + chunk).slice(-2048);
     });
     this.#child.on("error", (error) => {
-      if (!this.#closing) {
-        const backendError = new Error(`Failed to spawn Claude Code process: ${error.message}`);
-        this.#rejectControls(backendError);
-        this.handleBackendExit(backendError.message);
-      }
+      if (this.#closing) return;
+      const message = `Failed to spawn Claude Code process: ${error.message}`;
+      this.#rejectControls(new Error(message));
+      this.handleBackendExit(message);
     });
     this.#child.on("exit", (code, signal) => {
       if (this.#closing || this.closed) return;
       const detail = signal
         ? `Claude Code process terminated by signal ${signal}`
-        : code && code !== 0
+        : code
           ? `Claude Code process exited with code ${code}`
           : undefined;
       const stderr = this.#stderrTail.trim();
-      const message = detail ? `${detail}${stderr ? `. stderr: ${stderr}` : ""}` : "Claude Code process exited";
+      const message = detail
+        ? `${detail}${stderr ? `. stderr: ${stderr}` : ""}`
+        : "Claude Code process exited";
       this.#rejectControls(new Error(message));
       this.handleBackendExit(detail ? message : undefined);
     });
@@ -274,77 +268,109 @@ export class ClaudeSession extends BaseSession {
       try {
         this.translate(JSON.parse(line) as unknown);
       } catch {
+        // Stray non-JSON output is normal on this transport; surface it, never throw.
         this.emit({ type: "unknown", nativeType: "non-json", raw: line });
       }
     }
   }
 
+  #rejectControls(error: Error): void {
+    for (const pending of this.#pendingControls.values()) pending.reject(error);
+    this.#pendingControls.clear();
+  }
+
+  #write(message: unknown): void {
+    if (!this.#writeIfOpen(message)) {
+      throw new Error("Cannot write to terminated Claude Code process");
+    }
+  }
+
+  /** Returns false instead of throwing when stdin is already gone. */
+  #writeIfOpen(message: unknown): boolean {
+    if (this.#child.stdin.destroyed || !this.#child.stdin.writable) return false;
+    this.#child.stdin.write(`${JSON.stringify(message)}\n`);
+    return true;
+  }
+
+  // ---- message translation -------------------------------------------------
+
   #translateSystem(message: Record<string, unknown>): void {
     const subtype = stringValue(message["subtype"]);
-    if (subtype === "init") {
-      const nativeSessionId = stringValue(message["session_id"]);
-      const model = stringValue(message["model"]);
-      const mode = stringValue(message["permissionMode"]);
-      this.emit({
-        type: "session.started",
-        ...(nativeSessionId ? { nativeSessionId } : {}),
-        ...(model ? { model } : {}),
-        ...(mode ? { mode } : {}),
-        raw: message,
-      });
-      return;
-    }
-    if (subtype === "status") {
-      const mode = stringValue(message["permissionMode"]);
-      if (mode) this.emit({ type: "mode.changed", mode, raw: message });
-      else this.emit({ type: "unknown", nativeType: "system/status", raw: message });
-      return;
-    }
-    if (subtype === "task_started") {
-      this.#translateTaskStarted(message);
-      return;
-    }
-    if (subtype === "task_notification") {
-      this.#translateTaskNotification(message);
-      return;
-    }
-    if (subtype === "permission_denied") {
-      const toolId = stringValue(message["tool_use_id"]);
-      if (toolId) {
-        this.emit({ type: "tool.completed", toolId, outcome: "error", result: message["message"], raw: message });
-      } else {
-        this.emit({ type: "unknown", nativeType: "system/permission_denied", raw: message });
+    switch (subtype) {
+      case "init": {
+        const nativeSessionId = stringValue(message["session_id"]);
+        const model = stringValue(message["model"]);
+        const mode = stringValue(message["permissionMode"]);
+        this.#model = model;
+        this.emit({
+          type: "session.started",
+          ...(nativeSessionId ? { nativeSessionId } : {}),
+          ...(model ? { model } : {}),
+          ...(mode ? { mode } : {}),
+          raw: message,
+        });
+        return;
       }
-      return;
+      case "status": {
+        const mode = stringValue(message["permissionMode"]);
+        if (mode) this.emit({ type: "mode.changed", mode, raw: message });
+        else this.emit({ type: "unknown", nativeType: "system/status", raw: message });
+        return;
+      }
+      case "task_started":
+        this.#translateTaskStarted(message);
+        return;
+      case "task_notification":
+        this.#translateTaskNotification(message);
+        return;
+      case "permission_denied": {
+        // An auto-denial (deny rule, mode, or classifier) never reaches can_use_tool.
+        const toolId = stringValue(message["tool_use_id"]);
+        if (toolId) {
+          this.emit({
+            type: "tool.completed",
+            toolId,
+            outcome: "error",
+            result: message["message"],
+            raw: message,
+          });
+        } else {
+          this.emit({ type: "unknown", nativeType: "system/permission_denied", raw: message });
+        }
+        return;
+      }
+      default:
+        this.emit({
+          type: "unknown",
+          nativeType: subtype ? `system/${subtype}` : "system",
+          raw: message,
+        });
     }
-    this.emit({
-      type: "unknown",
-      ...(subtype ? { nativeType: `system/${subtype}` } : { nativeType: "system" }),
-      raw: message,
-    });
   }
 
   #translateAssistant(message: Record<string, unknown>): void {
     const apiMessage = isRecord(message["message"]) ? message["message"] : {};
-    const content = arrayValue(apiMessage["content"]);
     const texts: string[] = [];
     const thoughts: string[] = [];
     let emitted = false;
-    for (const value of content) {
+    for (const value of arrayValue(apiMessage["content"])) {
       if (!isRecord(value)) continue;
-      const blockType = stringValue(value["type"]);
-      if (blockType === "text") {
-        const text = stringValue(value["text"]);
-        if (text !== undefined) texts.push(text);
-        continue;
-      }
-      if (blockType === "thinking") {
-        const thinking = stringValue(value["thinking"]);
-        if (thinking !== undefined) thoughts.push(thinking);
-        continue;
-      }
-      if (blockType === "tool_use") {
-        emitted = this.#translateToolUse(value, message) || emitted;
+      switch (stringValue(value["type"])) {
+        case "text": {
+          const text = stringValue(value["text"]);
+          if (text !== undefined) texts.push(text);
+          break;
+        }
+        case "thinking": {
+          const thinking = stringValue(value["thinking"]);
+          if (thinking !== undefined) thoughts.push(thinking);
+          break;
+        }
+        case "tool_use":
+          emitted = this.#translateToolUse(value, message) || emitted;
+          break;
+        default:
+          break;
       }
     }
     if (thoughts.length > 0) {
@@ -353,7 +379,7 @@ export class ClaudeSession extends BaseSession {
     }
     if (texts.length > 0) {
       const text = texts.join("");
-      this.#lastAssistantText = text;
+      this.#lastMessageText = text;
       this.emit({ type: "message.completed", text, raw: message });
       emitted = true;
     }
@@ -372,41 +398,42 @@ export class ClaudeSession extends BaseSession {
       raw: message,
     });
 
-    if (name === "Edit" || name === "Write") {
-      const changes = fileChangesForTool(name, input);
-      if (changes.length > 0) this.emit({ type: "file.changed", changes, raw: message });
-    }
-    if (name === "TodoWrite") this.#applyLegacyTodos(input, message);
-    if (name === "TaskCreate") this.#applyTaskCreate(id, input, message);
-    if (name === "TaskUpdate") this.#applyTaskUpdate(input, message);
-    if (name === "ExitPlanMode") {
-      const plan = planFromUnknown(input["plan"] ?? input["content"]);
-      if (plan.length > 0) this.emit({ type: "plan.updated", plan, raw: message });
-    }
-    if (name === "Task" || name === "Agent") {
-      const subagentName = stringValue(input["subagent_type"]);
-      const subagentTask = stringValue(input["description"] ?? input["prompt"]);
-      const subagent: SubagentInfo = {
-        id,
-        native: true,
-        ...(subagentName !== undefined ? { name: subagentName } : {}),
-        ...(subagentTask !== undefined ? { task: subagentTask } : {}),
-      };
-      this.#subagents.set(id, subagent);
-      this.emit({ type: "subagent.started", subagent, raw: message });
+    const changes = fileChangesForTool(name, input);
+    if (changes.length > 0) this.emit({ type: "file.changed", changes, raw: message });
+
+    switch (name) {
+      case "TodoWrite": {
+        const todos = todosFromArray(input["todos"]);
+        if (Array.isArray(input["todos"])) this.emit({ type: "todo.updated", todos, raw: message });
+        break;
+      }
+      case "TaskCreate":
+        this.#applyTaskCreate(id, input, message);
+        break;
+      case "TaskUpdate":
+        this.#applyTaskUpdate(input, message);
+        break;
+      case "ExitPlanMode":
+        this.#emitPlan(input["plan"] ?? input["content"], message);
+        break;
+      case "Task":
+      case "Agent":
+        this.#startSubagent(id, subagentInfoFrom(input), message);
+        break;
+      default:
+        break;
     }
     return true;
   }
 
   #translateUser(message: Record<string, unknown>): void {
     const apiMessage = isRecord(message["message"]) ? message["message"] : {};
-    const content = arrayValue(apiMessage["content"]);
     let emitted = false;
-    for (const value of content) {
+    for (const value of arrayValue(apiMessage["content"])) {
       if (!isRecord(value) || value["type"] !== "tool_result") continue;
       const toolId = stringValue(value["tool_use_id"]);
       if (!toolId) continue;
-      const tool = this.#tools.get(toolId);
+      // tool_use_result carries the tool's structured output; content only the model-facing text.
       const structuredResult = message["tool_use_result"];
       const result = structuredResult ?? value["content"];
       const isError = value["is_error"] === true;
@@ -418,6 +445,8 @@ export class ClaudeSession extends BaseSession {
         raw: message,
       });
       emitted = true;
+
+      const tool = this.#tools.get(toolId);
       if (tool) this.#applyToolResult(toolId, tool, structuredResult, message);
       const subagent = this.#subagents.get(toolId);
       if (subagent) {
@@ -446,52 +475,88 @@ export class ClaudeSession extends BaseSession {
         return;
       }
     }
-    this.emit({ type: "unknown", nativeType: `stream_event/${stringValue(event["type"]) ?? "unknown"}`, raw: message });
+    this.emit({
+      type: "unknown",
+      nativeType: `stream_event/${stringValue(event["type"]) ?? "unknown"}`,
+      raw: message,
+    });
   }
 
   #translateResult(message: Record<string, unknown>): void {
-    const usage = usageFromResult(message);
+    const usage = usageFromResult(message, this.#model);
     if (Object.keys(usage).length > 0) this.emit({ type: "usage.updated", usage, raw: message });
-    const resultText = stringValue(message["result"]);
-    if (resultText !== undefined && this.#lastAssistantText === undefined) {
-      this.#lastAssistantText = resultText;
-      this.emit({ type: "message.completed", text: resultText, raw: message });
+
+    // `result` is the turn's authoritative final text; re-emit it only when the
+    // assistant stream ended on something else (subagent output, a bare tool call).
+    const finalText = stringValue(message["result"]);
+    if (finalText !== undefined && finalText !== this.#lastMessageText) {
+      this.#lastMessageText = finalText;
+      this.emit({ type: "message.completed", text: finalText, raw: message });
     }
-    this.completeTurn({ stopReason: stopReasonForResult(message), raw: message });
+
+    const stopReason = stopReasonForResult(message);
+    if (stopReason === "error") {
+      this.failTurn(errorTextForResult(message), stringValue(message["subtype"]));
+      return;
+    }
+    this.completeTurn({ stopReason, raw: message });
   }
 
   #translateControlRequest(message: Record<string, unknown>): void {
     const request = isRecord(message["request"]) ? message["request"] : {};
-    if (request["subtype"] !== "can_use_tool") {
-      this.emit({ type: "unknown", nativeType: `control_request/${stringValue(request["subtype"]) ?? "unknown"}`, raw: message });
-      return;
-    }
+    const subtype = stringValue(request["subtype"]);
     const requestId = stringValue(message["request_id"]);
     const toolName = stringValue(request["tool_name"]);
-    if (!requestId || !toolName) {
-      this.emit({ type: "unknown", nativeType: "control_request/can_use_tool", raw: message });
+    if (subtype === "can_use_tool" && requestId && toolName) {
+      this.emit({
+        type: "permission.requested",
+        request: this.#permissionRequest(requestId, toolName, request, message),
+        raw: message,
+      });
       return;
     }
+    // Inbound requests have no timeout: the CLI blocks until answered, so refuse
+    // anything this adapter cannot serve rather than stalling the session.
+    if (requestId) {
+      this.#writeIfOpen({
+        type: "control_response",
+        response: {
+          subtype: "error",
+          request_id: requestId,
+          error: `klein-kit cannot serve control request "${subtype ?? "unknown"}"`,
+        },
+      });
+    }
+    this.emit({
+      type: "unknown",
+      nativeType: `control_request/${subtype ?? "unknown"}`,
+      raw: message,
+    });
+  }
+
+  #permissionRequest(
+    requestId: string,
+    toolName: string,
+    request: Record<string, unknown>,
+    message: Record<string, unknown>,
+  ): PermissionRequest {
     const input = isRecord(request["input"]) ? request["input"] : {};
     const kind = permissionKind(toolName);
     const changes = kind === "file_edit" ? fileChangesForTool(toolName, input) : [];
+    // The bridge's own prompt sentence beats anything reconstructed from name+input.
     const title = stringValue(request["title"] ?? request["display_name"] ?? request["displayName"])
       ?? `${toolName} requires permission`;
     const command = toolName === "Bash" ? stringValue(input["command"]) : undefined;
     const cwd = stringValue(request["cwd"]) ?? this.options.cwd;
-    this.emit({
-      type: "permission.requested",
-      request: {
-        id: requestId,
-        kind,
-        title,
-        ...(command !== undefined ? { command } : {}),
-        ...(cwd !== undefined ? { cwd } : {}),
-        ...(changes.length > 0 ? { changes } : {}),
-        raw: message,
-      },
+    return {
+      id: requestId,
+      kind,
+      title,
+      ...(command !== undefined ? { command } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(changes.length > 0 ? { changes } : {}),
       raw: message,
-    });
+    };
   }
 
   #translateControlResponse(message: Record<string, unknown>): void {
@@ -501,7 +566,12 @@ export class ClaudeSession extends BaseSession {
     if (requestId && pending) {
       this.#pendingControls.delete(requestId);
       if (response["subtype"] === "error") {
-        pending.reject(new Error(stringValue(response["error"] ?? response["message"]) ?? "Claude control request failed"));
+        pending.reject(
+          new Error(
+            stringValue(response["error"] ?? response["message"])
+              ?? "Claude control request failed",
+          ),
+        );
       } else {
         pending.resolve(response["response"]);
       }
@@ -522,7 +592,9 @@ export class ClaudeSession extends BaseSession {
 
   #translateAuthStatus(message: Record<string, unknown>): void {
     const error = stringValue(message["error"]);
-    const output = arrayValue(message["output"]).filter((value): value is string => typeof value === "string");
+    const output = arrayValue(message["output"]).filter(
+      (value): value is string => typeof value === "string",
+    );
     this.emit({
       type: "notice",
       level: error ? "error" : "info",
@@ -531,31 +603,34 @@ export class ClaudeSession extends BaseSession {
     });
   }
 
+  // ---- subagents -----------------------------------------------------------
+
+  #startSubagent(
+    id: string,
+    info: { name?: string; task?: string },
+    raw: Record<string, unknown>,
+  ): void {
+    const subagent: SubagentInfo = this.#subagents.get(id) ?? { id, native: true, ...info };
+    this.#subagents.set(id, subagent);
+    this.emit({ type: "subagent.started", subagent, raw });
+  }
+
   #translateTaskStarted(message: Record<string, unknown>): void {
     const toolId = stringValue(message["tool_use_id"]);
     const taskId = stringValue(message["task_id"]);
-    if (toolId && taskId) this.#taskToolByTaskId.set(taskId, toolId);
+    if (toolId && taskId) this.#subagentToolByTaskId.set(taskId, toolId);
     const id = toolId ?? taskId;
     if (!id) {
       this.emit({ type: "unknown", nativeType: "system/task_started", raw: message });
       return;
     }
-    const existing = this.#subagents.get(id);
-    const subagentName = stringValue(message["subagent_type"]);
-    const subagentTask = stringValue(message["description"] ?? message["prompt"]);
-    const subagent: SubagentInfo = existing ?? {
-      id,
-      native: true,
-      ...(subagentName !== undefined ? { name: subagentName } : {}),
-      ...(subagentTask !== undefined ? { task: subagentTask } : {}),
-    };
-    this.#subagents.set(id, subagent);
-    this.emit({ type: "subagent.started", subagent, raw: message });
+    this.#startSubagent(id, subagentInfoFrom(message), message);
   }
 
   #translateTaskNotification(message: Record<string, unknown>): void {
     const taskId = stringValue(message["task_id"]);
-    const toolId = stringValue(message["tool_use_id"]) ?? (taskId ? this.#taskToolByTaskId.get(taskId) : undefined);
+    const toolId = stringValue(message["tool_use_id"])
+      ?? (taskId ? this.#subagentToolByTaskId.get(taskId) : undefined);
     if (!toolId) {
       this.emit({ type: "unknown", nativeType: "system/task_notification", raw: message });
       return;
@@ -569,18 +644,23 @@ export class ClaudeSession extends BaseSession {
       raw: message,
     });
     this.#subagents.delete(toolId);
+    if (taskId) this.#subagentToolByTaskId.delete(taskId);
   }
 
-  #applyLegacyTodos(input: Record<string, unknown>, raw: Record<string, unknown>): void {
-    const todos = todosFromArray(input["todos"]);
-    if (todos.length > 0 || Array.isArray(input["todos"])) {
-      this.emit({ type: "todo.updated", todos, raw });
-    }
-  }
+  // ---- tasks, todos, plans -------------------------------------------------
 
-  #applyTaskCreate(toolId: string, input: Record<string, unknown>, raw: Record<string, unknown>): void {
+  /**
+   * SDK sessions drive todos through the Task tools (TodoWrite is deprecated),
+   * which are incremental: a task map keyed by id is folded into each snapshot.
+   */
+  #applyTaskCreate(
+    toolId: string,
+    input: Record<string, unknown>,
+    raw: Record<string, unknown>,
+  ): void {
     const text = stringValue(input["subject"] ?? input["description"]);
     if (!text) return;
+    // Keyed by tool id until TaskCreate's result reveals the real task id.
     this.#tasks.set(toolId, { id: toolId, text, status: "pending" });
     this.#emitTasks(raw);
   }
@@ -589,13 +669,13 @@ export class ClaudeSession extends BaseSession {
     const taskId = stringValue(input["taskId"] ?? input["task_id"]);
     if (!taskId) return;
     const prior = this.#tasks.get(taskId);
-    const status = normalizeStatus(input["status"]) ?? prior?.status ?? "pending";
-    if (input["status"] === "deleted") this.#tasks.delete(taskId);
-    else {
+    if (input["status"] === "deleted") {
+      this.#tasks.delete(taskId);
+    } else {
       this.#tasks.set(taskId, {
         id: taskId,
         text: stringValue(input["subject"] ?? input["description"]) ?? prior?.text ?? taskId,
-        status,
+        status: normalizeStatus(input["status"]) ?? prior?.status ?? "pending",
       });
     }
     this.#emitTasks(raw);
@@ -607,65 +687,78 @@ export class ClaudeSession extends BaseSession {
     result: unknown,
     raw: Record<string, unknown>,
   ): void {
-    if (tool.name === "TodoWrite" && isRecord(result)) {
-      const todos = todosFromArray(result["newTodos"] ?? result["todos"]);
-      if (todos.length > 0) this.emit({ type: "todo.updated", todos, raw });
-    }
-    if (tool.name === "TaskCreate" && isRecord(result) && isRecord(result["task"])) {
-      const task = result["task"];
-      const taskId = stringValue(task["id"]);
-      if (taskId) {
-        const pending = this.#tasks.get(toolId);
+    if (!isRecord(result)) return;
+    switch (tool.name) {
+      case "TodoWrite": {
+        const todos = todosFromArray(result["newTodos"] ?? result["todos"]);
+        if (todos.length > 0) this.emit({ type: "todo.updated", todos, raw });
+        return;
+      }
+      case "TaskCreate": {
+        const task = isRecord(result["task"]) ? result["task"] : undefined;
+        const taskId = task ? stringValue(task["id"]) : undefined;
+        if (!task || !taskId) return;
+        const optimistic = this.#tasks.get(toolId);
         this.#tasks.delete(toolId);
         this.#tasks.set(taskId, {
           id: taskId,
-          text: stringValue(task["subject"]) ?? pending?.text ?? taskId,
-          status: pending?.status ?? "pending",
+          text: stringValue(task["subject"]) ?? optimistic?.text ?? taskId,
+          status: optimistic?.status ?? "pending",
         });
         this.#emitTasks(raw);
+        return;
       }
-    }
-    if (tool.name === "TaskList" && isRecord(result) && Array.isArray(result["tasks"])) {
-      this.#tasks.clear();
-      for (const value of result["tasks"]) {
-        if (!isRecord(value)) continue;
-        const id = stringValue(value["id"]);
-        const text = stringValue(value["subject"]);
-        const status = normalizeStatus(value["status"]);
-        if (id && text && status) this.#tasks.set(id, { id, text, status });
+      case "TaskGet": {
+        const task = isRecord(result["task"]) ? result["task"] : undefined;
+        if (task) this.#upsertTask(task, raw);
+        return;
       }
-      this.#emitTasks(raw);
+      case "TaskList": {
+        // A full snapshot: reconcile rather than merge.
+        this.#tasks.clear();
+        for (const value of arrayValue(result["tasks"])) {
+          if (isRecord(value)) this.#upsertTask(value, undefined);
+        }
+        this.#emitTasks(raw);
+        return;
+      }
+      case "ExitPlanMode":
+        this.#emitPlan(result["plan"], raw);
+        return;
+      default:
+        return;
     }
-    if (tool.name === "ExitPlanMode" && isRecord(result)) {
-      const plan = planFromUnknown(result["plan"]);
-      if (plan.length > 0) this.emit({ type: "plan.updated", plan, raw });
-    }
+  }
+
+  #upsertTask(task: Record<string, unknown>, raw: Record<string, unknown> | undefined): void {
+    const id = stringValue(task["id"]);
+    const text = stringValue(task["subject"]);
+    const status = normalizeStatus(task["status"]);
+    if (!id || !text || !status) return;
+    this.#tasks.set(id, { id, text, status });
+    if (raw) this.#emitTasks(raw);
   }
 
   #emitTasks(raw: Record<string, unknown>): void {
     this.emit({ type: "todo.updated", todos: [...this.#tasks.values()], raw });
   }
 
-  #rejectControls(error: Error): void {
-    for (const pending of this.#pendingControls.values()) pending.reject(error);
-    this.#pendingControls.clear();
-  }
-
-  #write(message: unknown): void {
-    if (this.#child.stdin.destroyed || !this.#child.stdin.writable) {
-      throw new Error("Cannot write to terminated Claude Code process");
-    }
-    this.#child.stdin.write(`${JSON.stringify(message)}\n`);
+  #emitPlan(value: unknown, raw: Record<string, unknown>): void {
+    const plan = planFromUnknown(value);
+    if (plan.length > 0) this.emit({ type: "plan.updated", plan, raw });
   }
 }
 
+// ---- pure translation helpers ----------------------------------------------
+
 function classifyTool(name: string): ToolKind {
-  if (name === "Bash") return "shell";
-  if (name === "Read") return "file_read";
-  if (name === "Edit" || name === "Write") return "file_edit";
+  if (name === "Bash" || name === "BashOutput" || name === "KillShell") return "shell";
+  if (name === "Read" || name === "NotebookRead") return "file_read";
+  if (name === "Edit" || name === "Write" || name === "NotebookEdit") return "file_edit";
   if (name === "Grep" || name === "Glob") return "search";
   if (name === "WebFetch" || name === "WebSearch") return "web";
   if (name.startsWith("mcp__")) return "mcp";
+  // Renamed from Task in Claude Code 2.1.63; both names still appear in the stream.
   if (name === "Task" || name === "Agent") return "task";
   return "other";
 }
@@ -678,9 +771,9 @@ function permissionKind(name: string): PermissionKind {
 }
 
 function fileChangesForTool(name: string, input: Record<string, unknown>): FileChange[] {
+  if (name !== "Edit" && name !== "Write") return [];
   const path = stringValue(input["file_path"] ?? input["path"]);
-  if (!path || (name !== "Edit" && name !== "Write")) return [];
-  if (name === "Write") return [{ path, kind: "modify" }];
+  if (!path) return [];
   const oldText = stringValue(input["old_string"]);
   const newText = stringValue(input["new_string"]);
   const diff = oldText !== undefined && newText !== undefined
@@ -689,41 +782,81 @@ function fileChangesForTool(name: string, input: Record<string, unknown>): FileC
   return [{ path, kind: "modify", ...(diff !== undefined ? { diff } : {}) }];
 }
 
-function usageFromResult(message: Record<string, unknown>): Usage {
+/** Reads a subagent's name and task from either the Agent tool input or a task event. */
+function subagentInfoFrom(source: Record<string, unknown>): { name?: string; task?: string } {
+  const name = stringValue(source["subagent_type"]);
+  const task = stringValue(source["description"] ?? source["prompt"]);
+  return {
+    ...(name !== undefined ? { name } : {}),
+    ...(task !== undefined ? { task } : {}),
+  };
+}
+
+function permissionSuggestions(request: Record<string, unknown>): Record<string, unknown> {
+  const suggestions = arrayValue(
+    request["permission_suggestions"] ?? request["suggestions"],
+  );
+  return suggestions.length > 0 ? { updatedPermissions: suggestions } : {};
+}
+
+function usageFromResult(message: Record<string, unknown>, model: string | undefined): Usage {
   const native = isRecord(message["usage"]) ? message["usage"] : {};
   const inputTokens = numberValue(native["input_tokens"] ?? native["inputTokens"]);
   const outputTokens = numberValue(native["output_tokens"] ?? native["outputTokens"]);
   const cachedInputTokens = numberValue(
     native["cache_read_input_tokens"] ?? native["cacheReadInputTokens"],
   );
+  // total_cost_usd aggregates auxiliary models too; modelUsage is keyed by the raw model string.
   const costUSD = numberValue(message["total_cost_usd"]);
+  const modelUsage = isRecord(message["modelUsage"]) && model !== undefined
+    ? message["modelUsage"][model]
+    : undefined;
+  const contextWindow = isRecord(modelUsage)
+    ? numberValue(modelUsage["contextWindow"])
+    : undefined;
   return {
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     ...(costUSD !== undefined ? { costUSD } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
   };
 }
 
+/** `terminal_reason` is more precise than `subtype`; prefer it where they disagree. */
 function stopReasonForResult(message: Record<string, unknown>): StopReason {
   const subtype = stringValue(message["subtype"]);
   const terminalReason = stringValue(message["terminal_reason"]);
-  if (subtype === "success" && message["is_error"] !== true) return "completed";
+  if (terminalReason === "aborted_streaming" || terminalReason === "aborted_tools") {
+    return "interrupted";
+  }
   if (
     subtype === "error_max_turns" ||
     subtype === "error_max_budget_usd" ||
     subtype === "error_max_structured_output_retries" ||
     terminalReason === "max_turns" ||
-    terminalReason === "budget_exhausted"
+    terminalReason === "budget_exhausted" ||
+    terminalReason === "blocking_limit" ||
+    terminalReason === "prompt_too_long"
   ) return "limit";
-  if (terminalReason === "aborted_streaming" || terminalReason === "aborted_tools") return "interrupted";
+  if (subtype === "success" && message["is_error"] !== true) return "completed";
   return "error";
 }
 
+function errorTextForResult(message: Record<string, unknown>): string {
+  const errors = arrayValue(message["errors"]).filter(
+    (value): value is string => typeof value === "string",
+  );
+  if (errors.length > 0) return errors.join("; ");
+  const result = stringValue(message["result"]);
+  if (result) return result;
+  const terminalReason = stringValue(message["terminal_reason"]);
+  return terminalReason ? `Claude turn failed: ${terminalReason}` : "Claude turn failed";
+}
+
 function todosFromArray(value: unknown): TodoItem[] {
-  if (!Array.isArray(value)) return [];
   const todos: TodoItem[] = [];
-  for (const item of value) {
+  for (const item of arrayValue(value)) {
     if (!isRecord(item)) continue;
     const text = stringValue(item["content"] ?? item["subject"] ?? item["text"]);
     const status = normalizeStatus(item["status"]);
@@ -734,6 +867,7 @@ function todosFromArray(value: unknown): TodoItem[] {
   return todos;
 }
 
+/** ExitPlanMode delivers markdown, but older/agent variants deliver step arrays. */
 function planFromUnknown(value: unknown): PlanStep[] {
   if (Array.isArray(value)) {
     return value.flatMap((item) => {
@@ -772,7 +906,7 @@ function toClaudeContent(input: UserInput): Array<Record<string, unknown>> {
   });
 }
 
-function toClaudePermissionMode(mode: PermissionMode): string {
+export function toClaudePermissionMode(mode: PermissionMode): string {
   switch (mode) {
     case "read-only": return "plan";
     case "ask": return "default";
@@ -796,7 +930,3 @@ function numberValue(value: unknown): number | undefined {
 function arrayValue(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
-
-// Keep the actual child-process type checked against the narrower injectable test interface.
-const _childProcessCompatibility: ClaudeProcess | undefined = undefined as ChildProcessWithoutNullStreams | undefined;
-void _childProcessCompatibility;

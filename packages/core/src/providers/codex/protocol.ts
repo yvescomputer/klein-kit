@@ -4,6 +4,11 @@ import { ProtocolError } from "../../errors.js";
 
 export type CodexRequestId = string | number;
 
+/**
+ * One app-server message. The transport is JSON-RPC 2.0-shaped NDJSON, but
+ * app-server omits `jsonrpc` on the wire and stamps notifications with
+ * `emittedAtMs` — so neither field may be required on receipt.
+ */
 export interface CodexRpcMessage {
   jsonrpc?: "2.0";
   id?: CodexRequestId;
@@ -20,6 +25,8 @@ export interface CodexRpcConnection {
   respond(id: CodexRequestId, result: unknown): void;
   respondError(id: CodexRequestId, code: number, message: string, data?: unknown): void;
   onMessage(listener: (message: CodexRpcMessage) => void): () => void;
+  /** Stdout lines that were not framed messages (a panic, a stray log line). */
+  onInvalidMessage(listener: (line: string) => void): () => void;
   onExit(listener: (error?: string) => void): () => void;
   close(): Promise<void>;
 }
@@ -36,10 +43,11 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
   #nextId = 1;
   #pending = new Map<CodexRequestId, PendingRequest>();
   #messageListeners = new Set<(message: CodexRpcMessage) => void>();
+  #invalidListeners = new Set<(line: string) => void>();
   #exitListeners = new Set<(error?: string) => void>();
   #stdoutBuffer = "";
   #stderr = "";
-  #exited = false;
+  #finished = false;
 
   constructor(process: ChildProcessWithoutNullStreams) {
     this.process = process;
@@ -47,19 +55,21 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
     process.stderr.setEncoding("utf8");
     process.stdout.on("data", (chunk: string) => this.#read(chunk));
     process.stderr.on("data", (chunk: string) => {
-      this.#stderr += chunk;
-      if (this.#stderr.length > 16_384) this.#stderr = this.#stderr.slice(-16_384);
+      this.#stderr = (this.#stderr + chunk).slice(-16_384);
     });
+    // A write racing the child's death raises EPIPE on stdin; `exit` reports it.
+    process.stdin.on("error", () => undefined);
     process.on("error", (error) => this.#finish(error.message));
     process.on("exit", (code, signal) => {
       const detail = this.#stderr.trim();
-      const abnormal = code !== 0 && code !== null;
-      const message = abnormal
-        ? `codex app-server exited with code ${String(code)}${detail ? `: ${detail}` : ""}`
-        : signal
-          ? `codex app-server exited on ${signal}${detail ? `: ${detail}` : ""}`
-          : undefined;
-      this.#finish(message);
+      const suffix = detail ? `: ${detail}` : "";
+      if (code !== null && code !== 0) {
+        this.#finish(`codex app-server exited with code ${String(code)}${suffix}`);
+      } else if (signal) {
+        this.#finish(`codex app-server exited on ${signal}${suffix}`);
+      } else {
+        this.#finish();
+      }
     });
   }
 
@@ -73,13 +83,11 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
   request(method: string, params: unknown): Promise<unknown> {
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
-      try {
-        this.#write({ jsonrpc: "2.0", id, method, params });
-      } catch (error) {
-        this.#pending.delete(id);
-        reject(error instanceof Error ? error : new Error(String(error)));
+      if (!this.#write({ jsonrpc: "2.0", id, method, params })) {
+        reject(new ProtocolError("codex", "codex app-server connection is closed", { method }));
+        return;
       }
+      this.#pending.set(id, { resolve, reject });
     });
   }
 
@@ -106,26 +114,40 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
     return () => this.#messageListeners.delete(listener);
   }
 
+  onInvalidMessage(listener: (line: string) => void): () => void {
+    this.#invalidListeners.add(listener);
+    return () => this.#invalidListeners.delete(listener);
+  }
+
   onExit(listener: (error?: string) => void): () => void {
     this.#exitListeners.add(listener);
     return () => this.#exitListeners.delete(listener);
   }
 
+  /** Escalates stdin EOF → SIGTERM → SIGKILL so no app-server outlives its session. */
   async close(): Promise<void> {
-    if (this.#exited) return;
-    this.process.stdin.end();
+    if (this.#exited) {
+      this.#finish();
+      return;
+    }
+    if (this.process.stdin.writable) this.process.stdin.end();
     if (await this.#waitForExit(500)) return;
     this.process.kill("SIGTERM");
-    if (await this.#waitForExit(500)) return;
+    if (await this.#waitForExit(1_000)) return;
     this.process.kill("SIGKILL");
     await this.#waitForExit(500);
+    this.#finish();
   }
 
-  #write(message: CodexRpcMessage): void {
-    if (this.#exited || !this.process.stdin.writable) {
-      throw new ProtocolError("codex", "codex app-server connection is closed", message);
-    }
+  get #exited(): boolean {
+    return this.process.exitCode !== null || this.process.signalCode !== null;
+  }
+
+  /** False when the message could not be handed to the child. */
+  #write(message: CodexRpcMessage): boolean {
+    if (this.#exited || !this.process.stdin.writable) return false;
     this.process.stdin.write(`${JSON.stringify(message)}\n`);
+    return true;
   }
 
   #read(chunk: string): void {
@@ -140,29 +162,27 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
       try {
         parsed = JSON.parse(line);
       } catch {
-        this.#finish(`codex app-server emitted invalid JSON: ${line.slice(0, 200)}`);
-        continue;
+        parsed = undefined;
       }
+      // A stray log line or a panic must not take the connection down with it.
       if (!isRpcMessage(parsed)) {
-        this.#finish("codex app-server emitted an invalid protocol message");
+        for (const listener of this.#invalidListeners) listener(line);
         continue;
       }
       for (const listener of this.#messageListeners) listener(parsed);
+      // Server requests carry an id too; only id-without-method is a response.
       if (parsed.id === undefined || parsed.method !== undefined) continue;
       const pending = this.#pending.get(parsed.id);
       if (!pending) continue;
       this.#pending.delete(parsed.id);
-      if (parsed.error) {
-        pending.reject(new ProtocolError("codex", parsed.error.message, parsed));
-      } else {
-        pending.resolve(parsed.result);
-      }
+      if (parsed.error) pending.reject(new ProtocolError("codex", parsed.error.message, parsed));
+      else pending.resolve(parsed.result);
     }
   }
 
   #finish(error?: string): void {
-    if (this.#exited) return;
-    this.#exited = true;
+    if (this.#finished) return;
+    this.#finished = true;
     const failure = new ProtocolError("codex", error ?? "codex app-server exited");
     for (const pending of this.#pending.values()) pending.reject(failure);
     this.#pending.clear();
@@ -172,14 +192,14 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
   #waitForExit(timeoutMs: number): Promise<boolean> {
     if (this.#exited) return Promise.resolve(true);
     return new Promise((resolve) => {
-      const timeout = setTimeout(() => {
-        off();
-        resolve(false);
-      }, timeoutMs);
-      const off = this.onExit(() => {
-        clearTimeout(timeout);
-        resolve(true);
-      });
+      const settle = (exited: boolean): void => {
+        clearTimeout(timer);
+        this.process.off("exit", onExit);
+        resolve(exited);
+      };
+      const timer = setTimeout(() => settle(false), timeoutMs);
+      const onExit = (): void => settle(true);
+      this.process.once("exit", onExit);
     });
   }
 }

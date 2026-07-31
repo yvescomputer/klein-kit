@@ -5,7 +5,7 @@ import type {
   PermissionRequest,
   PermissionResponse,
 } from "../../types/permissions.js";
-import type { Usage } from "../../types/session.js";
+import type { StopReason, Usage } from "../../types/session.js";
 
 type WithoutEnvelope<T> = T extends unknown
   ? Omit<T, "provider" | "sessionId" | "timestamp" | "turnId">
@@ -25,15 +25,19 @@ export interface OpencodeTranslatorState {
   readonly rootSessionId: string;
   readonly partTypes: Map<string, string>;
   readonly completedParts: Map<string, string>;
+  readonly startedTools: Set<string>;
   readonly toolOutputs: Map<string, string>;
   readonly messageUsage: Map<string, UsageSnapshot>;
   readonly children: Map<string, SubagentInfo>;
   readonly completedChildren: Set<string>;
+  readonly seenPermissions: Set<string>;
 }
 
 export interface OpencodeTranslation {
   events: TranslatedOpencodeEvent[];
-  turn?: { kind: "complete"; raw: unknown } | { kind: "fail"; message: string; raw: unknown };
+  turn?:
+    | { kind: "complete"; stopReason?: StopReason; raw: unknown }
+    | { kind: "fail"; message: string; raw: unknown };
 }
 
 export interface OpencodeModel {
@@ -53,10 +57,12 @@ export function createOpencodeTranslatorState(rootSessionId: string): OpencodeTr
     rootSessionId,
     partTypes: new Map(),
     completedParts: new Map(),
+    startedTools: new Set(),
     toolOutputs: new Map(),
     messageUsage: new Map(),
     children: new Map(),
     completedChildren: new Set(),
+    seenPermissions: new Set(),
   };
 }
 
@@ -83,20 +89,83 @@ export function opencodePermissionConfig(mode: PermissionMode): OpencodePermissi
   }
 }
 
-export function opencodePermissionResponse(response: PermissionResponse): "once" | "always" | "reject" {
-  if (response.behavior === "deny") return "reject";
-  return response.scope === "session" ? "always" : "once";
+interface OpencodePermissionReply {
+  path: string;
+  body: { reply: "once" | "always" | "reject"; message?: string };
 }
 
+/**
+ * `POST /permission/{requestID}/reply` rather than the deprecated
+ * session-scoped route: it is keyed only by request id, so it also answers
+ * requests raised by subagent sessions. `message` reaches the model verbatim
+ * in the rejected tool call's error.
+ */
 export function opencodePermissionResponseRequest(
-  sessionId: string,
   permissionId: string,
   response: PermissionResponse,
-): { path: string; body: { response: "once" | "always" | "reject" } } {
+): OpencodePermissionReply {
+  const reply = response.behavior === "deny"
+    ? "reject"
+    : response.scope === "session" ? "always" : "once";
   return {
-    path: `/session/${encodeURIComponent(sessionId)}/permissions/${encodeURIComponent(permissionId)}`,
-    body: { response: opencodePermissionResponse(response) },
+    path: `/permission/${encodeURIComponent(permissionId)}/reply`,
+    body: { reply, ...(response.message !== undefined ? { message: response.message } : {}) },
   };
+}
+
+/**
+ * Split accumulated SSE bytes into complete frames' `data` payloads, returning
+ * the unconsumed tail. OpenCode sends bare `data:` lines with no `event:` or
+ * `id:` field, so the payload is the whole frame.
+ */
+export function splitSseFrames(pending: string): { data: string[]; rest: string } {
+  const normalized = pending.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  const frames = normalized.split("\n\n");
+  const rest = frames.pop() ?? "";
+  const data: string[] = [];
+  for (const frame of frames) {
+    const payload = frame
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => (line.startsWith("data: ") ? line.slice(6) : line.slice(5)))
+      .join("\n");
+    if (payload) data.push(payload);
+  }
+  return { data, rest };
+}
+
+/** The server's readiness line on stdout; the port is chosen by the OS (`--port=0`). */
+export function parseOpencodeServerUrl(stdout: string): string | undefined {
+  for (const line of stdout.split("\n")) {
+    if (!line.startsWith("opencode server listening")) continue;
+    const match = line.match(/on\s+(https?:\/\/\S+)/);
+    if (match?.[1]) return match[1];
+  }
+  return undefined;
+}
+
+/** `GET /session/status` lists only non-idle sessions; absence means idle. */
+export function opencodeSessionBusy(status: unknown, sessionId: string): boolean {
+  if (!isRecord(status)) return false;
+  const entry = status[sessionId];
+  return entry !== undefined && !(isRecord(entry) && entry["type"] === "idle");
+}
+
+/**
+ * `GET /permission` after an SSE reconnect. Requests whose `permission.asked`
+ * frame arrived before the gap are already pending with the caller, so only
+ * unseen ids are surfaced — an unanswered request deadlocks the turn.
+ */
+export function translateOpencodePermissions(
+  raw: unknown,
+  state: OpencodeTranslatorState,
+): OpencodeTranslation {
+  if (!Array.isArray(raw)) return { events: [] };
+  const events: TranslatedOpencodeEvent[] = [];
+  for (const entry of raw) {
+    if (isRecord(entry)) events.push(...translatePermission(entry, entry, state));
+  }
+  return { events };
 }
 
 export function classifyOpencodeTool(name: string): ToolKind {
@@ -128,27 +197,6 @@ export function translateOpencodeEvent(
   return translation;
 }
 
-/** Translate the plain JSON returned by POST /session/{id}/message. */
-export function translateOpencodeMessage(
-  raw: unknown,
-  state: OpencodeTranslatorState,
-): OpencodeTranslation {
-  if (!isRecord(raw)) return { events: [{ type: "unknown", raw }] };
-  const events: TranslatedOpencodeEvent[] = [];
-  let turn: OpencodeTranslation["turn"];
-
-  if (isRecord(raw["info"])) {
-    const infoTranslation = translateMessageInfo(raw["info"], raw, state);
-    events.push(...infoTranslation.events);
-    turn = infoTranslation.turn;
-  }
-  if (Array.isArray(raw["parts"])) {
-    for (const part of raw["parts"]) events.push(...translatePart(part, raw, state));
-  }
-  if (events.length === 0 && turn === undefined) events.push({ type: "unknown", raw });
-  return turn === undefined ? { events } : { events, turn };
-}
-
 function translateKnownEvent(
   nativeType: string,
   properties: Record<string, unknown>,
@@ -175,11 +223,10 @@ function translateKnownEvent(
       }
       return translateMessageInfo(properties["info"], raw, state);
     }
+    // Not filtered by session: subagents share this stream, and a request left
+    // unanswered blocks the tool call — and with it the whole turn.
     case "permission.asked":
-      if (hasDifferentSession(properties, state.rootSessionId)) {
-        return { events: [{ type: "unknown", nativeType: "permission.asked", raw }] };
-      }
-      return { events: translatePermission(properties, raw) };
+      return { events: translatePermission(properties, raw, state) };
     case "todo.updated":
       if (hasDifferentSession(properties, state.rootSessionId)) {
         return { events: [{ type: "unknown", nativeType: "todo.updated", raw }] };
@@ -228,17 +275,8 @@ function translatePart(
       return translateTextPart(part, partId, raw, state, true);
     case "tool":
       return translateToolPart(part, raw, state);
-    // These are meaningful native markers without a normalized equivalent.
-    case "file":
-    case "subtask":
-    case "step-start":
-    case "step-finish":
-    case "snapshot":
-    case "patch":
-    case "agent":
-    case "retry":
-    case "compaction":
-      return [{ type: "unknown", nativeType: `part.${partType}`, raw }];
+    // file, subtask, step-start, step-finish, snapshot, patch, agent, retry
+    // and compaction are native markers with no normalized equivalent.
     default:
       return [{ type: "unknown", nativeType: `part.${partType}`, raw }];
   }
@@ -259,6 +297,9 @@ function translateTextPart(
     if (state.completedParts.get(partId) === text) return [];
     state.completedParts.set(partId, text);
   }
+  // A part is created with empty text and then filled by message.part.delta;
+  // the creating frame carries no content of its own.
+  if (!completed && text.length === 0) return [];
   if (reasoning) {
     return completed
       ? [{ type: "reasoning.completed", ...(text ? { text } : {}), raw }]
@@ -312,9 +353,17 @@ function translateToolPart(
   };
   const status = toolState["status"];
   const events: TranslatedOpencodeEvent[] = [];
+  /** One started event per callID: `running` repeats for every output chunk. */
+  const started = (): void => {
+    if (translatorState.startedTools.has(callId)) return;
+    translatorState.startedTools.add(callId);
+    events.push({ type: "tool.started", tool, raw });
+  };
 
   if (status === "pending" || status === "running") {
-    events.push({ type: "tool.started", tool, raw });
+    // `pending` always carries an empty input; the first `running` frame is
+    // where the arguments show up, so hold the started event until then.
+    if (status === "running" || (isRecord(input) && Object.keys(input).length > 0)) started();
     const output = isRecord(toolState["metadata"])
       ? stringValue(toolState["metadata"]["output"])
       : undefined;
@@ -324,13 +373,14 @@ function translateToolPart(
   }
 
   if (status === "completed") {
+    started();
     const output = stringValue(toolState["output"]);
     const chunk = output === undefined ? undefined : newOutputChunk(callId, output, translatorState);
     if (chunk !== undefined) events.push({ type: "tool.output", toolId: callId, chunk, raw });
     events.push({ type: "tool.completed", toolId: callId, outcome: "success", result: toolState, raw });
 
     if (kind === "file_edit") {
-      const changes = fileChangesFromTool(name, toolState);
+      const changes = fileChangesFromTool(toolState);
       if (changes.length > 0) events.push({ type: "file.changed", changes, raw });
     }
     if (name.toLowerCase() === "todowrite") events.push(todoEvent(todosFromTool(toolState), raw));
@@ -338,6 +388,7 @@ function translateToolPart(
   }
 
   if (status === "error") {
+    started();
     events.push({ type: "tool.completed", toolId: callId, outcome: "error", result: toolState, raw });
     return events;
   }
@@ -379,6 +430,10 @@ function translateMessageInfo(
   }
 
   if (value["error"] !== undefined) {
+    // An abort is the interrupt we asked for, not a failure.
+    if (isRecord(value["error"]) && value["error"]["name"] === "MessageAbortedError") {
+      return { events, turn: { kind: "complete", stopReason: "interrupted", raw } };
+    }
     const message = errorMessage(value["error"]);
     events.push({ type: "session.error", error: { message }, raw });
     return { events, turn: { kind: "fail", message, raw } };
@@ -390,10 +445,13 @@ function translateMessageInfo(
 function translatePermission(
   properties: Record<string, unknown>,
   raw: unknown,
+  state: OpencodeTranslatorState,
 ): TranslatedOpencodeEvent[] {
   const id = stringValue(properties["id"]);
   const permission = stringValue(properties["permission"]);
   if (!id || !permission) return [{ type: "unknown", nativeType: "permission.asked", raw }];
+  if (state.seenPermissions.has(id)) return [];
+  state.seenPermissions.add(id);
 
   const patterns = stringArray(properties["patterns"]);
   const request: PermissionRequest = {
@@ -544,7 +602,7 @@ function fileChangeFromDiff(value: unknown): FileChange | undefined {
   return { path, kind, ...(diff !== undefined ? { diff } : {}) };
 }
 
-function fileChangesFromTool(name: string, toolState: Record<string, unknown>): FileChange[] {
+function fileChangesFromTool(toolState: Record<string, unknown>): FileChange[] {
   const input = isRecord(toolState["input"]) ? toolState["input"] : {};
   const metadata = isRecord(toolState["metadata"]) ? toolState["metadata"] : {};
   if (Array.isArray(metadata["files"])) {
@@ -562,11 +620,7 @@ function fileChangesFromTool(name: string, toolState: Record<string, unknown>): 
     return patch === undefined ? [] : fileChangesFromPatch(patch);
   }
   const diff = stringValue(metadata["diff"]);
-  return [{
-    path,
-    kind: name.toLowerCase() === "write" ? "modify" : "modify",
-    ...(diff !== undefined ? { diff } : {}),
-  }];
+  return [{ path, kind: "modify", ...(diff !== undefined ? { diff } : {}) }];
 }
 
 function fileChangesFromPatch(patch: string): FileChange[] {

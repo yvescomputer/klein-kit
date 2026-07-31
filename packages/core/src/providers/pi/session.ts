@@ -3,15 +3,22 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import type { ProviderCapabilities } from "../../types/provider.js";
-import type { PermissionRequest, PermissionResponse } from "../../types/permissions.js";
+import type {
+  PermissionMode,
+  PermissionRequest,
+  PermissionResponse,
+} from "../../types/permissions.js";
 import type {
   ReasoningEffort,
   SessionOptions,
+  StopReason,
   TurnOptions,
   UserInput,
   UserInputPart,
 } from "../../types/session.js";
 import { BaseSession } from "../../internal/base-session.js";
+import { ProtocolError } from "../../errors.js";
+import { GATE_COMMAND } from "./permission-gate.js";
 import {
   PiJsonLineDecoder,
   createPiTranslationState,
@@ -35,7 +42,14 @@ interface PendingCommand {
 interface PiSpawnOptions {
   resume?: string;
   permissionExtensionPath: string;
+  permissionMode: PermissionMode;
 }
+
+/** Pi's read-only tool set: everything that cannot mutate the workspace. */
+const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"];
+
+const IDLE_POLL_ATTEMPTS = 20;
+const IDLE_POLL_INTERVAL_MS = 25;
 
 export function buildPiSpawnArgs(
   options: SessionOptions,
@@ -46,6 +60,12 @@ export function buildPiSpawnArgs(
   if (options.model) args.push("--model", options.model);
   if (options.reasoningEffort) args.push("--thinking", thinkingLevel(options.reasoningEffort));
   if (options.systemPrompt) args.push("--append-system-prompt", options.systemPrompt);
+  // Read-only withholds the mutating tools outright; the gate extension is the
+  // backstop for the remaining modes. `-ne` keeps the user's own extensions out
+  // so nothing else writes to the RPC stream.
+  if (spawnOptions.permissionMode === "read-only") {
+    args.push("--tools", READ_ONLY_TOOLS.join(","));
+  }
   args.push("-ne", "-e", spawnOptions.permissionExtensionPath);
   return args;
 }
@@ -55,7 +75,6 @@ export class PiSession extends BaseSession {
   readonly #decoder = new PiJsonLineDecoder();
   readonly #translations: PiTranslationState = createPiTranslationState();
   readonly #pending = new Map<string, PendingCommand>();
-  readonly #permissionModeValue: string;
   #nextId = 1;
   #stderr = "";
   #expectedExit = false;
@@ -64,18 +83,22 @@ export class PiSession extends BaseSession {
     capabilities: ProviderCapabilities,
     options: SessionOptions,
     binary: string,
-    spawnOptions: PiSpawnOptions,
+    spawnOptions: Omit<PiSpawnOptions, "permissionMode">,
   ) {
     super("pi", capabilities, options);
-    this.#permissionModeValue = options.permissionMode
-      ?? (options.onPermissionRequest ? "ask" : "accept-edits");
-    const args = buildPiSpawnArgs(options, spawnOptions);
+    const args = buildPiSpawnArgs(options, {
+      ...spawnOptions,
+      permissionMode: this.permissionMode,
+    });
     this.#child = spawn(binary, args, {
       cwd: options.cwd ?? process.cwd(),
       env: {
+        // Startup update/telemetry checks add latency and network I/O a library
+        // driving Pi never wants; the user's own setting still wins.
+        PI_OFFLINE: "1",
         ...process.env,
         ...options.env,
-        KLEIN_KIT_PI_PERMISSION_MODE: this.#permissionModeValue,
+        KLEIN_KIT_PI_PERMISSION_MODE: this.permissionMode,
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -84,6 +107,7 @@ export class PiSession extends BaseSession {
 
   async initialize(): Promise<void> {
     await this.#sendCommand({ type: "get_state" });
+    await this.#verifyPermissionGate();
     await this.#sendCommand({ type: "get_session_stats" });
     if (this.options.mcpServers && this.options.mcpServers.length > 0) {
       this.emit({
@@ -99,15 +123,14 @@ export class PiSession extends BaseSession {
     return this.#handle() as T;
   }
 
+  /** `model.changed` is emitted from the response, which carries the resolved model. */
   override async setModel(model: string): Promise<void> {
     const selection = splitModel(model, this.#translations.currentProvider);
-    const response = await this.#sendCommand({
+    await this.#sendCommand({
       type: "set_model",
       provider: selection.provider,
       modelId: selection.modelId,
     });
-    this.#translations.currentProvider = selection.provider;
-    this.emit({ type: "model.changed", model, raw: response });
   }
 
   protected async sendNative(
@@ -117,15 +140,11 @@ export class PiSession extends BaseSession {
   ): Promise<void> {
     if (options.model) await this.setModel(options.model);
     if (options.reasoningEffort) {
-      const response = await this.#sendCommand({
-        type: "set_thinking_level",
-        level: thinkingLevel(options.reasoningEffort),
-      });
-      this.emit({
-        type: "mode.changed",
-        mode: thinkingLevel(options.reasoningEffort),
-        raw: response,
-      });
+      // `set_thinking_level` answers with no payload, so the request is the
+      // only source for the resulting mode.
+      const level = thinkingLevel(options.reasoningEffort);
+      const response = await this.#sendCommand({ type: "set_thinking_level", level });
+      this.emit({ type: "mode.changed", mode: level, raw: response });
     }
     const prompt = await normalizeInput(input);
     await this.#sendCommand({
@@ -136,12 +155,12 @@ export class PiSession extends BaseSession {
   }
 
   protected async respondNative(
-    _request: PermissionRequest,
+    request: PermissionRequest,
     response: PermissionResponse,
   ): Promise<void> {
     this.#write({
       type: "extension_ui_response",
-      id: _request.id,
+      id: request.id,
       value: response.behavior === "allow" ? "Allow" : "Deny",
     });
   }
@@ -224,10 +243,7 @@ export class PiSession extends BaseSession {
       if (translation.kind === "event") {
         this.emit(translation.event);
       } else if (translation.kind === "complete") {
-        this.completeTurn({
-          ...(translation.stopReason ? { stopReason: translation.stopReason } : {}),
-          raw: translation.raw,
-        });
+        void this.#completeWhenIdle(translation.stopReason, translation.raw);
       } else {
         this.emit({
           type: "session.error",
@@ -237,6 +253,56 @@ export class PiSession extends BaseSession {
         this.failTurn(translation.message);
       }
     }
+  }
+
+  /**
+   * Every mode but full-auto depends on the injected gate extension, and Pi
+   * keeps extension load failures off the RPC stream entirely — so confirm the
+   * gate is live rather than silently running each tool unapproved.
+   */
+  async #verifyPermissionGate(): Promise<void> {
+    if (this.permissionMode === "full-auto") return;
+    let commands: unknown;
+    try {
+      const response = await this.#sendCommand({ type: "get_commands" });
+      commands = recordValue(response["data"])?.["commands"];
+    } catch {
+      this.emit({
+        type: "notice",
+        level: "warning",
+        message: "Could not confirm the klein-kit permission gate loaded into Pi",
+      });
+      return;
+    }
+    const loaded = Array.isArray(commands)
+      && commands.some((command) => recordValue(command)?.["name"] === GATE_COMMAND);
+    if (!loaded) {
+      throw new ProtocolError(
+        "pi",
+        `Pi did not load the klein-kit permission gate, so "${this.permissionMode}" could not be enforced`,
+      );
+    }
+  }
+
+  /**
+   * Pi's own comment on `agent_end`: "the run is considered idle later, after all
+   * awaited listeners finish". Sending the next prompt before then is rejected
+   * with "Agent is already processing", so settle against `get_state` first.
+   * (0.80.4+ has an `agent_settled` event; the installed version may not.)
+   */
+  async #completeWhenIdle(stopReason: StopReason | undefined, raw: unknown): Promise<void> {
+    for (let attempt = 0; attempt < IDLE_POLL_ATTEMPTS; attempt += 1) {
+      let streaming: boolean;
+      try {
+        const response = await this.#sendCommand({ type: "get_state" });
+        streaming = recordValue(response["data"])?.["isStreaming"] === true;
+      } catch {
+        break; // The process went away; completing beats hanging the turn.
+      }
+      if (!streaming) break;
+      await new Promise((resolve) => setTimeout(resolve, IDLE_POLL_INTERVAL_MS));
+    }
+    this.completeTurn({ ...(stopReason ? { stopReason } : {}), raw });
   }
 
   #settleResponse(response: PiRecord): void {

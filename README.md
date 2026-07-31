@@ -69,6 +69,24 @@ Continuity between agents is a structured **task document** (goal, plan, todos, 
 
 `apps/reference` is living documentation: `pnpm start detect`, `pnpm start chat codex "..."`, `pnpm start pipeline "..."`.
 
+## Tiny CLI
+
+Start an interactive coding-agent session with the first installed provider:
+
+```sh
+pnpm cli
+```
+
+Or send an initial task and choose a provider:
+
+```sh
+pnpm cli -- --provider codex "fix the failing tests"
+```
+
+Use `--cwd`, `--mode`, and `--help` for the remaining options. The CLI asks before privileged actions by default.
+
+Inside the interactive CLI, use `/switch claude` (or any installed provider) to change agents. Each provider's conversation stays live while parked, so switching back restores its session. Use `/model opus` to change that provider's model; model selections are remembered separately for every provider. Run `/providers` to see availability and `/new` to reset only the active conversation.
+
 ## Status
 
 Early. Protocol research for each provider lives in `docs/research/` — each adapter is built against that contract, with fixture-based tests that replay recorded protocol traffic. The Cursor adapter is the most defensive of the five (headless Cursor churns fastest); OpenCode is pinned behaviorally to v1.3.0 quirks documented in research.

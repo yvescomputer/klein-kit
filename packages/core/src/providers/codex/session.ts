@@ -1,17 +1,18 @@
 import { BaseSession } from "../../internal/base-session.js";
-import type { AgentEvent, FileChange, PlanStep, ToolInvocation } from "../../types/events.js";
+import type { FileChange, PlanStep, ToolInvocation } from "../../types/events.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../../types/permissions.js";
 import type { ProviderCapabilities } from "../../types/provider.js";
 import type { McpServerConfig, SessionOptions, TurnOptions, UserInput } from "../../types/session.js";
 import type { CodexRequestId, CodexRpcConnection, CodexRpcMessage } from "./protocol.js";
 
 type JsonObject = Record<string, unknown>;
-type UnstampedEvent = AgentEvent extends infer E
-  ? E extends AgentEvent
-    ? Omit<E, "provider" | "sessionId" | "timestamp" | "turnId"> & { turnId?: string }
-    : never
-  : never;
 
+/**
+ * The same policy in the two shapes app-server wants: `thread/start` and
+ * `thread/resume` take `sandbox: SandboxMode`, while `turn/start` and
+ * `thread/settings/update` take `sandboxPolicy: SandboxPolicy`. Sending the
+ * wrong one is silently ignored and the thread runs with default permissions.
+ */
 interface NativePolicy {
   approvalPolicy: "on-request" | "never";
   sandbox: "read-only" | "workspace-write";
@@ -29,14 +30,17 @@ interface NativePolicy {
 export class CodexSession extends BaseSession {
   readonly #connection: CodexRpcConnection;
   readonly #cwd: string;
+  /** Latest proposed changes per fileChange item; the approval request carries none. */
   readonly #fileChanges = new Map<string, FileChange[]>();
   readonly #emittedFileChanges = new Set<string>();
   readonly #streamedToolOutput = new Set<string>();
+  /** A named permission profile excludes `sandbox`/`sandboxPolicy` on every call. */
+  readonly #permissionProfile: boolean;
   #nativeTurnId: string | undefined;
   #sdkTurnId: string | undefined;
+  #turnStart: Promise<unknown> | undefined;
   #sessionStarted = false;
-  #offMessage: (() => void) | undefined;
-  #offExit: (() => void) | undefined;
+  #unsubscribe: Array<() => void>;
 
   constructor(
     capabilities: ProviderCapabilities,
@@ -46,8 +50,12 @@ export class CodexSession extends BaseSession {
     super("codex", capabilities, options);
     this.#connection = connection;
     this.#cwd = options.cwd ?? process.cwd();
-    this.#offMessage = connection.onMessage((message) => this.receive(message));
-    this.#offExit = connection.onExit((error) => this.handleBackendExit(error));
+    this.#permissionProfile = objectOrEmpty(options.providerOptions)["permissions"] !== undefined;
+    this.#unsubscribe = [
+      connection.onMessage((message) => this.receive(message)),
+      connection.onInvalidMessage((line) => this.#unknown(line, "non-json")),
+      connection.onExit((error) => this.handleBackendExit(error)),
+    ];
   }
 
   async initialize(resume?: string): Promise<void> {
@@ -58,8 +66,7 @@ export class CodexSession extends BaseSession {
     this.#connection.notify("initialized");
 
     const providerOptions = objectOrEmpty(this.options.providerOptions);
-    const providerConfig = objectOrEmpty(providerOptions["config"]);
-    const config: JsonObject = { ...providerConfig };
+    const config: JsonObject = { ...objectOrEmpty(providerOptions["config"]) };
     if (this.options.reasoningEffort !== undefined) {
       config["model_reasoning_effort"] = this.options.reasoningEffort;
     }
@@ -68,25 +75,22 @@ export class CodexSession extends BaseSession {
     }
 
     const policy = nativePolicy(this.permissionMode, this.#cwd);
-    const usesPermissionProfile = providerOptions["permissions"] !== undefined;
     const common: JsonObject = {
       ...providerOptions,
       cwd: this.#cwd,
       approvalPolicy: policy.approvalPolicy,
-      ...(!usesPermissionProfile ? { sandbox: policy.sandbox } : {}),
+      ...(this.#permissionProfile ? {} : { sandbox: policy.sandbox }),
       ...(this.options.model !== undefined ? { model: this.options.model } : {}),
       ...(this.options.systemPrompt !== undefined
         ? { developerInstructions: this.options.systemPrompt }
         : {}),
       ...(Object.keys(config).length > 0 ? { config } : {}),
     };
-    const result = await this.#connection.request(
+    const response = objectOrEmpty(await this.#connection.request(
       resume === undefined ? "thread/start" : "thread/resume",
       resume === undefined ? common : { ...common, threadId: resume },
-    );
-    const response = objectOrEmpty(result);
-    const thread = objectOrEmpty(response["thread"]);
-    const nativeSessionId = stringValue(thread["id"]) ?? resume;
+    ));
+    const nativeSessionId = stringValue(objectOrEmpty(response["thread"])["id"]) ?? resume;
     if (!nativeSessionId) throw new Error("codex thread response did not include a thread id");
     this.#emitSessionStarted(nativeSessionId, response, stringValue(response["model"]));
   }
@@ -96,21 +100,19 @@ export class CodexSession extends BaseSession {
   }
 
   override async setModel(model: string): Promise<void> {
-    if (!this.nativeSessionId) throw new Error("codex thread is not initialized");
     await this.#connection.request("thread/settings/update", {
-      threadId: this.nativeSessionId,
+      threadId: this.#requireThread(),
       model,
     });
     this.emit({ type: "model.changed", model });
   }
 
   override async setPermissionMode(mode: PermissionMode): Promise<void> {
-    if (!this.nativeSessionId) throw new Error("codex thread is not initialized");
     const policy = nativePolicy(mode, this.#cwd);
     await this.#connection.request("thread/settings/update", {
-      threadId: this.nativeSessionId,
+      threadId: this.#requireThread(),
       approvalPolicy: policy.approvalPolicy,
-      sandboxPolicy: policy.sandboxPolicy,
+      ...(this.#permissionProfile ? {} : { sandboxPolicy: policy.sandboxPolicy }),
     });
     this.permissionMode = mode;
     this.emit({ type: "mode.changed", mode });
@@ -118,15 +120,13 @@ export class CodexSession extends BaseSession {
 
   /** Public for fixture tests and embedders supplying their own transport. */
   receive(message: CodexRpcMessage): void {
-    if (message.method === undefined) {
+    const method = message.method;
+    if (method === undefined) {
       this.#unknown(message, message.error ? "response.error" : "response");
       return;
     }
-    if (message.id !== undefined) {
-      this.#receiveServerRequest(message);
-      return;
-    }
-    this.#receiveNotification(message);
+    if (message.id === undefined) this.#receiveNotification(method, message);
+    else this.#receiveServerRequest(method, message.id, message);
   }
 
   protected async sendNative(
@@ -134,23 +134,30 @@ export class CodexSession extends BaseSession {
     options: TurnOptions,
     turnId: string,
   ): Promise<void> {
-    if (!this.nativeSessionId) throw new Error("codex thread is not initialized");
+    const threadId = this.#requireThread();
     this.#sdkTurnId = turnId;
     const providerOptions = objectOrEmpty(options.providerOptions);
     const policy = nativePolicy(this.permissionMode, this.#cwd);
-    const usesPermissionProfile = providerOptions["permissions"] !== undefined;
-    const params: JsonObject = {
+    const profile = this.#permissionProfile || providerOptions["permissions"] !== undefined;
+    const started = this.#connection.request("turn/start", {
       ...providerOptions,
-      threadId: this.nativeSessionId,
+      threadId,
       input: nativeUserInput(input),
       approvalPolicy: policy.approvalPolicy,
-      ...(!usesPermissionProfile ? { sandboxPolicy: policy.sandboxPolicy } : {}),
+      ...(profile ? {} : { sandboxPolicy: policy.sandboxPolicy }),
       ...(options.model !== undefined ? { model: options.model } : {}),
       ...(options.reasoningEffort !== undefined ? { effort: options.reasoningEffort } : {}),
-    };
-    const result = objectOrEmpty(await this.#connection.request("turn/start", params));
-    const turn = objectOrEmpty(result["turn"]);
-    this.#nativeTurnId = stringValue(turn["id"]) ?? this.#nativeTurnId;
+    });
+    this.#turnStart = started;
+    try {
+      const turn = objectOrEmpty(objectOrEmpty(await started)["turn"]);
+      this.#nativeTurnId = stringValue(turn["id"]) ?? this.#nativeTurnId;
+    } catch (error) {
+      this.#sdkTurnId = undefined;
+      throw error;
+    } finally {
+      if (this.#turnStart === started) this.#turnStart = undefined;
+    }
   }
 
   protected async respondNative(
@@ -165,109 +172,97 @@ export class CodexSession extends BaseSession {
       throw new Error("invalid Codex permission request payload");
     }
 
-    if (method === "item/commandExecution/requestApproval") {
-      this.#connection.respond(id, {
-        decision: approvalDecision(params, response, "accept", "acceptForSession"),
-      });
-      return;
-    }
-    if (method === "item/fileChange/requestApproval") {
-      this.#connection.respond(id, {
-        decision: approvalDecision(params, response, "accept", "acceptForSession"),
-      });
-      return;
-    }
-    if (method === "item/permissions/requestApproval") {
-      if (isObject(response.updatedInput)) {
-        this.#connection.respond(id, response.updatedInput);
+    switch (method) {
+      case "item/commandExecution/requestApproval":
+      case "item/fileChange/requestApproval":
+        this.#connection.respond(id, { decision: approvalDecision(params, response) });
+        return;
+      case "item/permissions/requestApproval": {
+        // A negotiation, not a yes/no: hand back the profile we are willing to grant.
+        if (isObject(response.updatedInput)) {
+          this.#connection.respond(id, response.updatedInput);
+          return;
+        }
+        const requested = objectOrEmpty(params["permissions"]);
+        const permissions: JsonObject = {};
+        if (response.behavior === "allow") {
+          if (requested["network"] != null) permissions["network"] = requested["network"];
+          if (requested["fileSystem"] != null) permissions["fileSystem"] = requested["fileSystem"];
+        }
+        this.#connection.respond(id, {
+          permissions,
+          scope: response.scope === "session" ? "session" : "turn",
+        });
         return;
       }
-      const requested = objectOrEmpty(params["permissions"]);
-      const permissions: JsonObject = {};
-      if (response.behavior === "allow") {
-        if (requested["network"] != null) permissions["network"] = requested["network"];
-        if (requested["fileSystem"] != null) permissions["fileSystem"] = requested["fileSystem"];
-      }
-      this.#connection.respond(id, {
-        permissions,
-        scope: response.scope === "session" ? "session" : "turn",
-      });
-      return;
+      case "item/tool/requestUserInput":
+        this.#connection.respond(id, isObject(response.updatedInput)
+          ? response.updatedInput
+          : { answers: {} });
+        return;
+      case "mcpServer/elicitation/request":
+        this.#connection.respond(id, isObject(response.updatedInput)
+          ? response.updatedInput
+          : {
+              action: response.behavior === "allow" ? "accept" : "decline",
+              content: null,
+              _meta: null,
+            });
+        return;
+      case "execCommandApproval":
+      case "applyPatchApproval":
+        this.#connection.respond(id, { decision: legacyDecision(response) });
+        return;
+      default:
+        this.#connection.respondError(id, -32601, `unsupported Codex server request: ${method}`);
     }
-    if (method === "item/tool/requestUserInput") {
-      this.#connection.respond(id, isObject(response.updatedInput)
-        ? response.updatedInput
-        : { answers: {} });
-      return;
-    }
-    if (method === "mcpServer/elicitation/request") {
-      this.#connection.respond(id, isObject(response.updatedInput)
-        ? response.updatedInput
-        : {
-            action: response.behavior === "allow" ? "accept" : "decline",
-            content: null,
-            _meta: null,
-          });
-      return;
-    }
-    if (method === "execCommandApproval") {
-      this.#connection.respond(id, {
-        decision: response.behavior === "allow"
-          ? response.scope === "session" ? "approved_for_session" : "approved"
-          : response.message ? { denied: { rejection: response.message } } : "abort",
-      });
-      return;
-    }
-    if (method === "applyPatchApproval") {
-      this.#connection.respond(id, {
-        decision: response.behavior === "allow"
-          ? response.scope === "session" ? "approved_for_session" : "approved"
-          : response.message ? { denied: { rejection: response.message } } : "abort",
-      });
-      return;
-    }
-    this.#connection.respondError(id, -32601, `unsupported Codex server request: ${method}`);
   }
 
   protected async interruptNative(): Promise<void> {
-    if (!this.nativeSessionId || !this.#nativeTurnId) return;
-    await this.#connection.request("turn/interrupt", {
-      threadId: this.nativeSessionId,
-      turnId: this.#nativeTurnId,
-    });
+    // interrupt() can land before turn/start resolves, and the native turn id
+    // only exists once it has; app-server requires both ids.
+    await this.#turnStart?.catch(() => undefined);
+    await this.#interruptTurn();
   }
 
   protected async closeNative(): Promise<void> {
     try {
-      await this.interruptNative();
+      await this.#interruptTurn();
     } catch {
       // The turn may have completed between the local check and the request.
     }
-    this.#offMessage?.();
-    this.#offExit?.();
-    this.#offMessage = undefined;
-    this.#offExit = undefined;
+    for (const off of this.#unsubscribe) off();
+    this.#unsubscribe = [];
     await this.#connection.close();
   }
 
-  #receiveServerRequest(message: CodexRpcMessage): void {
-    const method = message.method;
-    const params = objectOrEmpty(message.params);
-    const id = message.id;
-    if (!method || id === undefined) return;
+  async #interruptTurn(): Promise<void> {
+    const threadId = this.nativeSessionId;
+    const turnId = this.#nativeTurnId;
+    if (!threadId || !turnId) return;
+    await this.#connection.request("turn/interrupt", { threadId, turnId });
+  }
 
+  #requireThread(): string {
+    const threadId = this.nativeSessionId;
+    if (!threadId) throw new Error("codex thread is not initialized");
+    return threadId;
+  }
+
+  #receiveServerRequest(method: string, id: CodexRequestId, message: CodexRpcMessage): void {
     if (method === "currentTime/read") {
       this.#unknown(message, method);
       this.#connection.respond(id, { currentTimeAt: Math.floor(Date.now() / 1000) });
       return;
     }
 
-    const request = this.#permissionRequest(method, id, params, message);
+    const request = this.#permissionRequest(method, id, objectOrEmpty(message.params), message);
     if (request) {
-      this.#emitAt({ type: "permission.requested", request, raw: message }, this.#sdkTurnId);
+      this.emit({ type: "permission.requested", request, raw: message });
       return;
     }
 
+    // Every unanswered server request blocks the agent, so default-deny the rest.
     this.#unknown(message, method);
     this.#connection.respondError(id, -32601, `unsupported Codex server request: ${method}`);
   }
@@ -278,265 +273,262 @@ export class CodexSession extends BaseSession {
     params: JsonObject,
     raw: CodexRpcMessage,
   ): PermissionRequest | undefined {
-    if (method === "item/commandExecution/requestApproval") {
-      const approvalId = stringValue(params["approvalId"]);
-      return compact({
-        id: approvalId ?? String(id),
-        kind: "shell" as const,
-        title: stringValue(params["reason"]) ?? "Allow Codex to run this command?",
-        command: stringValue(params["command"]),
-        cwd: stringValue(params["cwd"]),
-        raw,
-      });
+    switch (method) {
+      case "item/commandExecution/requestApproval":
+        return compact({
+          // Concurrent approvals can share one itemId, so route on approvalId.
+          id: stringValue(params["approvalId"]) ?? String(id),
+          kind: "shell" as const,
+          title: stringValue(params["reason"]) ?? "Allow Codex to run this command?",
+          command: stringValue(params["command"]),
+          cwd: stringValue(params["cwd"]),
+          raw,
+        });
+      case "item/fileChange/requestApproval": {
+        // The request carries no diff; correlate with the item we have seen.
+        const itemId = stringValue(params["itemId"]);
+        return compact({
+          id: String(id),
+          kind: "file_edit" as const,
+          title: stringValue(params["reason"]) ?? "Allow Codex to apply these file changes?",
+          changes: itemId ? this.#fileChanges.get(itemId) : undefined,
+          raw,
+        });
+      }
+      case "item/permissions/requestApproval":
+        return compact({
+          id: String(id),
+          kind: permissionKind(params["permissions"]),
+          title: stringValue(params["reason"]) ?? "Allow Codex additional permissions?",
+          cwd: stringValue(params["cwd"]),
+          raw,
+        });
+      case "item/tool/requestUserInput":
+        return { id: String(id), kind: "other", title: "Codex needs user input", raw };
+      case "mcpServer/elicitation/request":
+        return { id: String(id), kind: "mcp", title: "An MCP server needs user input", raw };
+      case "execCommandApproval":
+        return compact({
+          id: stringValue(params["approvalId"]) ?? String(id),
+          kind: "shell" as const,
+          title: stringValue(params["reason"]) ?? "Allow Codex to run this command?",
+          // v1 carries argv where v2 carries a command line.
+          command: arrayValue(params["command"]).filter(isString).join(" ") || undefined,
+          cwd: stringValue(params["cwd"]),
+          raw,
+        });
+      case "applyPatchApproval":
+        return {
+          id: String(id),
+          kind: "file_edit",
+          title: stringValue(params["reason"]) ?? "Allow Codex to apply this patch?",
+          raw,
+        };
+      default:
+        return undefined;
     }
-    if (method === "item/fileChange/requestApproval") {
-      const itemId = stringValue(params["itemId"]);
-      return compact({
-        id: String(id),
-        kind: "file_edit" as const,
-        title: stringValue(params["reason"]) ?? "Allow Codex to apply these file changes?",
-        changes: itemId ? this.#fileChanges.get(itemId) : undefined,
-        raw,
-      });
-    }
-    if (method === "item/permissions/requestApproval") {
-      return compact({
-        id: String(id),
-        kind: permissionKind(params["permissions"]),
-        title: stringValue(params["reason"]) ?? "Allow Codex additional permissions?",
-        cwd: stringValue(params["cwd"]),
-        raw,
-      });
-    }
-    if (method === "item/tool/requestUserInput") {
-      return {
-        id: String(id),
-        kind: "other",
-        title: "Codex needs user input",
-        raw,
-      };
-    }
-    if (method === "mcpServer/elicitation/request") {
-      return {
-        id: String(id),
-        kind: "mcp",
-        title: "An MCP server needs user input",
-        raw,
-      };
-    }
-    if (method === "execCommandApproval") {
-      const argv = arrayValue(params["command"]).filter(isString);
-      return compact({
-        id: stringValue(params["approvalId"]) ?? String(id),
-        kind: "shell" as const,
-        title: stringValue(params["reason"]) ?? "Allow Codex to run this command?",
-        command: argv.join(" "),
-        cwd: stringValue(params["cwd"]),
-        raw,
-      });
-    }
-    if (method === "applyPatchApproval") {
-      return {
-        id: String(id),
-        kind: "file_edit",
-        title: stringValue(params["reason"]) ?? "Allow Codex to apply this patch?",
-        raw,
-      };
-    }
-    return undefined;
   }
 
-  #receiveNotification(message: CodexRpcMessage): void {
-    const method = message.method;
+  #receiveNotification(method: string, message: CodexRpcMessage): void {
     const params = objectOrEmpty(message.params);
-    if (!method) return;
-    const turnId = this.#sdkTurnId;
+    // Spawned subagents are real threads sharing this connection; folding their
+    // events into our turn state would corrupt it.
+    if (!this.#ownThread(params)) {
+      this.#unknown(message, method);
+      return;
+    }
 
     switch (method) {
       case "thread/started": {
-        const thread = objectOrEmpty(params["thread"]);
-        const threadId = stringValue(thread["id"]);
+        const threadId = stringValue(objectOrEmpty(params["thread"])["id"]);
         if (threadId && !this.#sessionStarted) this.#emitSessionStarted(threadId, message);
-        else if (threadId) this.#unknown(message, method);
         else this.#unknown(message, method);
         return;
       }
-      case "turn/started": {
-        const turn = objectOrEmpty(params["turn"]);
-        this.#nativeTurnId = stringValue(turn["id"]) ?? this.#nativeTurnId;
-        this.#emitAt({ type: "turn.started", raw: message }, turnId);
+      case "turn/started":
+        this.#nativeTurnId = stringValue(objectOrEmpty(params["turn"])["id"]) ?? this.#nativeTurnId;
+        this.emit({ type: "turn.started", raw: message });
         return;
-      }
       case "turn/completed": {
         const turn = objectOrEmpty(params["turn"]);
         const status = stringValue(turn["status"]);
+        const active = this.#sdkTurnId !== undefined;
         this.#nativeTurnId = undefined;
         this.#sdkTurnId = undefined;
-        if (turnId === undefined && (status === "completed" || status === "interrupted")) {
+        if (status === "failed") {
+          this.#failTurn(objectOrEmpty(turn["error"]), message, "Codex turn failed");
+        } else if (!active) {
           this.#unknown(message, method);
-          return;
-        }
-        if (status === "completed") this.completeTurn({ stopReason: "completed", raw: message });
-        else if (status === "interrupted") this.completeTurn({ stopReason: "interrupted", raw: message });
-        else {
-          const error = objectOrEmpty(turn["error"]);
-          this.#emitAt({
-            type: "notice",
-            level: "error",
-            message: stringValue(error["message"]) ?? "Codex turn failed",
+        } else {
+          this.completeTurn({
+            stopReason: status === "interrupted" ? "interrupted" : "completed",
             raw: message,
-          }, turnId);
-          this.failTurn(stringValue(error["message"]) ?? "Codex turn failed");
+          });
         }
         return;
       }
       case "item/agentMessage/delta":
-        this.#emitAt({ type: "message.delta", text: stringValue(params["delta"]) ?? "", raw: message }, turnId);
+        this.emit({ type: "message.delta", text: stringValue(params["delta"]) ?? "", raw: message });
         return;
       case "item/reasoning/textDelta":
       case "item/reasoning/summaryTextDelta":
-        this.#emitAt({ type: "reasoning.delta", text: stringValue(params["delta"]) ?? "", raw: message }, turnId);
+        this.emit({ type: "reasoning.delta", text: stringValue(params["delta"]) ?? "", raw: message });
         return;
       case "turn/plan/updated":
-        this.#emitAt({ type: "plan.updated", plan: planSteps(params["plan"]), raw: message }, turnId);
+        // Always the full list, never a delta — replace rather than merge.
+        this.emit({ type: "plan.updated", plan: planSteps(params["plan"]), raw: message });
         return;
       case "item/commandExecution/outputDelta":
       case "item/fileChange/outputDelta": {
         const itemId = stringValue(params["itemId"]) ?? "unknown";
         this.#streamedToolOutput.add(itemId);
-        this.#emitAt({ type: "tool.output", toolId: itemId, chunk: stringValue(params["delta"]) ?? "", raw: message }, turnId);
+        this.emit({
+          type: "tool.output",
+          toolId: itemId,
+          chunk: stringValue(params["delta"]) ?? "",
+          raw: message,
+        });
         return;
       }
-      case "command/exec/outputDelta": {
-        this.#emitAt({
+      case "command/exec/outputDelta":
+      case "process/outputDelta":
+        this.emit({
           type: "tool.output",
-          toolId: stringValue(params["processId"]) ?? "unknown",
+          toolId: stringValue(params["processId"] ?? params["processHandle"]) ?? "unknown",
           chunk: decodeBase64(stringValue(params["deltaBase64"]) ?? ""),
           raw: message,
-        }, turnId);
+        });
         return;
-      }
-      case "process/outputDelta": {
-        this.#emitAt({
-          type: "tool.output",
-          toolId: stringValue(params["processHandle"]) ?? "unknown",
-          chunk: decodeBase64(stringValue(params["deltaBase64"]) ?? ""),
-          raw: message,
-        }, turnId);
-        return;
-      }
-      case "process/exited": {
-        const exitCode = numberValue(params["exitCode"]);
-        this.#emitAt({
+      case "process/exited":
+        this.emit({
           type: "tool.completed",
           toolId: stringValue(params["processHandle"]) ?? "unknown",
-          outcome: exitCode === 0 ? "success" : "error",
+          outcome: numberValue(params["exitCode"]) === 0 ? "success" : "error",
           result: params,
           raw: message,
-        }, turnId);
+        });
         return;
-      }
       case "item/fileChange/patchUpdated": {
         const itemId = stringValue(params["itemId"]);
         const changes = fileChanges(params["changes"]);
-        if (itemId) this.#fileChanges.set(itemId, changes);
-        if (itemId) this.#emittedFileChanges.add(itemId);
-        this.#emitAt({ type: "file.changed", changes, raw: message }, turnId);
+        if (itemId) {
+          this.#fileChanges.set(itemId, changes);
+          this.#emittedFileChanges.add(itemId);
+        }
+        this.emit({ type: "file.changed", changes, raw: message });
         return;
       }
       case "item/mcpToolCall/progress":
-        this.#emitAt({
+        this.emit({
           type: "tool.output",
           toolId: stringValue(params["itemId"]) ?? "unknown",
           chunk: stringValue(params["message"]) ?? "",
           raw: message,
-        }, turnId);
+        });
         return;
       case "item/started":
-        this.#itemStarted(objectOrEmpty(params["item"]), message, turnId);
+        this.#itemStarted(objectOrEmpty(params["item"]), message);
         return;
       case "item/completed":
-        this.#itemCompleted(objectOrEmpty(params["item"]), message, turnId);
+        this.#itemCompleted(objectOrEmpty(params["item"]), message);
         return;
-      case "thread/tokenUsage/updated":
-        this.#usageUpdated(params, message, turnId);
+      case "thread/tokenUsage/updated": {
+        const usage = objectOrEmpty(params["tokenUsage"]);
+        const total = objectOrEmpty(usage["total"]);
+        this.emit({
+          type: "usage.updated",
+          usage: compact({
+            inputTokens: numberValue(total["inputTokens"]),
+            outputTokens: numberValue(total["outputTokens"]),
+            cachedInputTokens: numberValue(total["cachedInputTokens"]),
+            reasoningTokens: numberValue(total["reasoningOutputTokens"]),
+            contextUsed: numberValue(total["totalTokens"]),
+            contextWindow: numberValue(usage["modelContextWindow"]),
+          }),
+          raw: message,
+        });
         return;
+      }
       case "model/rerouted": {
         const model = stringValue(params["toModel"]);
-        if (model) this.#emitAt({ type: "model.changed", model, raw: message }, turnId);
+        if (model) this.emit({ type: "model.changed", model, raw: message });
         else this.#unknown(message, method);
         return;
       }
       case "error": {
         const error = objectOrEmpty(params["error"]);
-        const text = stringValue(error["message"]) ?? "Codex reported an error";
-        const willRetry = params["willRetry"] === true;
-        this.#emitAt({ type: "notice", level: willRetry ? "warning" : "error", message: text, raw: message }, turnId);
-        if (!willRetry) {
-          this.failTurn(text);
-          this.#nativeTurnId = undefined;
-          this.#sdkTurnId = undefined;
+        // willRetry means app-server is still working and the turn is alive.
+        if (params["willRetry"] === true) {
+          this.emit({
+            type: "notice",
+            level: "warning",
+            message: stringValue(error["message"]) ?? "Codex reported an error",
+            raw: message,
+          });
+          return;
         }
+        this.#nativeTurnId = undefined;
+        this.#sdkTurnId = undefined;
+        this.#failTurn(error, message, "Codex reported an error");
         return;
       }
       case "warning":
       case "guardianWarning":
-        this.#emitAt({ type: "notice", level: "warning", message: stringValue(params["message"]) ?? method, raw: message }, turnId);
+        this.emit({
+          type: "notice",
+          level: "warning",
+          message: stringValue(params["message"]) ?? method,
+          raw: message,
+        });
         return;
       case "configWarning":
       case "deprecationNotice":
-        this.#emitAt({
+        this.emit({
           type: "notice",
           level: "warning",
-          message: [stringValue(params["summary"]), stringValue(params["details"])].filter(isString).join(": ") || method,
+          message: [stringValue(params["summary"]), stringValue(params["details"])]
+            .filter(isString)
+            .join(": ") || method,
           raw: message,
-        }, turnId);
-        return;
-      case "fs/changed":
-        this.#emitAt({
-          type: "file.changed",
-          changes: arrayValue(params["changedPaths"]).filter(isString).map((path) => ({ path, kind: "modify" as const })),
-          raw: message,
-        }, turnId);
+        });
         return;
       default:
         this.#unknown(message, method);
     }
   }
 
-  #itemStarted(item: JsonObject, raw: CodexRpcMessage, turnId?: string): void {
+  #itemStarted(item: JsonObject, raw: CodexRpcMessage): void {
+    const type = stringValue(item["type"]);
     const tool = toolFromItem(item);
     if (!tool) {
-      this.#unknown(raw, `item/started:${stringValue(item["type"]) ?? "unknown"}`);
+      this.#unknown(raw, `item/started:${type ?? "unknown"}`);
       return;
     }
-    if (item["type"] === "fileChange") {
-      const changes = fileChanges(item["changes"]);
-      this.#fileChanges.set(tool.id, changes);
-    }
-    this.#emitAt({ type: "tool.started", tool, raw }, turnId);
-    if (item["type"] === "collabAgentToolCall") {
+    if (type === "fileChange") this.#fileChanges.set(tool.id, fileChanges(item["changes"]));
+    this.emit({ type: "tool.started", tool, raw });
+    if (type === "collabAgentToolCall") {
       for (const id of arrayValue(item["receiverThreadIds"]).filter(isString)) {
-        this.#emitAt({
+        this.emit({
           type: "subagent.started",
           subagent: compact({ id, task: stringValue(item["prompt"]), native: true }),
           raw,
-        }, turnId);
+        });
       }
     }
   }
 
-  #itemCompleted(item: JsonObject, raw: CodexRpcMessage, turnId?: string): void {
+  #itemCompleted(item: JsonObject, raw: CodexRpcMessage): void {
     const type = stringValue(item["type"]);
     if (type === "agentMessage") {
-      this.#emitAt({ type: "message.completed", text: stringValue(item["text"]) ?? "", raw }, turnId);
+      this.emit({ type: "message.completed", text: stringValue(item["text"]) ?? "", raw });
       return;
     }
     if (type === "reasoning") {
+      // Two independent streams: raw content and the summary. Never interleave.
       const content = arrayValue(item["content"]).filter(isString);
       const summary = arrayValue(item["summary"]).filter(isString);
       const text = content.length > 0 ? content.join("") : summary.join("\n");
-      this.#emitAt({ type: "reasoning.completed", ...(text ? { text } : {}), raw }, turnId);
+      this.emit({ type: "reasoning.completed", ...(text ? { text } : {}), raw });
       return;
     }
     const tool = toolFromItem(item);
@@ -544,58 +536,48 @@ export class CodexSession extends BaseSession {
       this.#unknown(raw, `item/completed:${type ?? "unknown"}`);
       return;
     }
+    const status = stringValue(item["status"]);
     if (type === "commandExecution") {
       const output = stringValue(item["aggregatedOutput"]);
       if (output && !this.#streamedToolOutput.has(tool.id)) {
-        this.#emitAt({ type: "tool.output", toolId: tool.id, chunk: output, raw }, turnId);
+        this.emit({ type: "tool.output", toolId: tool.id, chunk: output, raw });
       }
     }
     if (type === "fileChange") {
       const changes = fileChanges(item["changes"]);
       this.#fileChanges.set(tool.id, changes);
-      if (!this.#emittedFileChanges.has(tool.id)) {
-        this.#emitAt({ type: "file.changed", changes, raw }, turnId);
+      // A declined or failed patch never reached the working tree.
+      if (status === "completed" && !this.#emittedFileChanges.has(tool.id)) {
+        this.#emittedFileChanges.add(tool.id);
+        this.emit({ type: "file.changed", changes, raw });
       }
     }
-    this.#emitAt({
-      type: "tool.completed",
-      toolId: tool.id,
-      outcome: toolOutcome(stringValue(item["status"]), type),
-      result: item,
-      raw,
-    }, turnId);
+    const outcome = toolOutcome(status);
+    this.emit({ type: "tool.completed", toolId: tool.id, outcome, result: item, raw });
     if (type === "collabAgentToolCall") {
-      const outcome = toolOutcome(stringValue(item["status"]), type);
       for (const id of arrayValue(item["receiverThreadIds"]).filter(isString)) {
-        this.#emitAt({
+        this.emit({
           type: "subagent.completed",
           subagent: compact({ id, task: stringValue(item["prompt"]), native: true }),
           outcome,
           raw,
-        }, turnId);
+        });
       }
     }
   }
 
-  #usageUpdated(params: JsonObject, raw: CodexRpcMessage, turnId?: string): void {
-    const usage = objectOrEmpty(params["tokenUsage"]);
-    const total = objectOrEmpty(usage["total"]);
-    this.#emitAt({
-      type: "usage.updated",
-      usage: compact({
-        inputTokens: numberValue(total["inputTokens"]),
-        outputTokens: numberValue(total["outputTokens"]),
-        cachedInputTokens: numberValue(total["cachedInputTokens"]),
-        reasoningTokens: numberValue(total["reasoningOutputTokens"]),
-        contextUsed: numberValue(total["totalTokens"]),
-        contextWindow: numberValue(usage["modelContextWindow"]),
-      }),
-      raw,
-    }, turnId);
+  /** Report a native `TurnError` as both a notice and the turn's failure. */
+  #failTurn(error: JsonObject, raw: CodexRpcMessage, fallback: string): void {
+    const message = stringValue(error["message"]) ?? fallback;
+    this.emit({ type: "notice", level: "error", message, raw });
+    this.failTurn(message, errorCode(error["codexErrorInfo"]));
   }
 
-  #emitAt(event: UnstampedEvent, turnId?: string): void {
-    this.emit(turnId === undefined ? event : { ...event, turnId });
+  #ownThread(params: JsonObject): boolean {
+    const threadId = stringValue(params["threadId"]);
+    return threadId === undefined
+      || this.nativeSessionId === undefined
+      || threadId === this.nativeSessionId;
   }
 
   #emitSessionStarted(nativeSessionId: string, raw: unknown, model?: string): void {
@@ -610,12 +592,11 @@ export class CodexSession extends BaseSession {
     });
   }
 
-  #unknown(raw: CodexRpcMessage, nativeType?: string): void {
+  #unknown(raw: unknown, nativeType?: string): void {
     this.emit({
       type: "unknown",
       ...(nativeType !== undefined ? { nativeType } : {}),
       raw,
-      ...(this.#sdkTurnId !== undefined ? { turnId: this.#sdkTurnId } : {}),
     });
   }
 }
@@ -629,6 +610,8 @@ function nativePolicy(mode: PermissionMode, cwd: string): NativePolicy {
     };
   }
   return {
+    // "never" is the only policy that stops app-server asking; the other modes
+    // route escalations through permission.requested.
     approvalPolicy: mode === "full-auto" ? "never" : "on-request",
     sandbox: "workspace-write",
     sandboxPolicy: {
@@ -667,36 +650,43 @@ function toolFromItem(item: JsonObject): ToolInvocation | undefined {
   const type = stringValue(item["type"]);
   const id = stringValue(item["id"]);
   if (!id || !type) return undefined;
-  if (type === "commandExecution") {
-    return compact({ id, name: "commandExecution", kind: "shell" as const, input: item, title: stringValue(item["command"]) });
+  switch (type) {
+    case "commandExecution":
+      return compact({
+        id,
+        name: "commandExecution",
+        kind: "shell" as const,
+        input: item,
+        title: stringValue(item["command"]),
+      });
+    case "fileChange":
+      return { id, name: "fileChange", kind: "file_edit", input: item, title: "Apply file changes" };
+    case "mcpToolCall": {
+      const server = stringValue(item["server"]) ?? "mcp";
+      const tool = stringValue(item["tool"]) ?? "tool";
+      return { id, name: `${server}/${tool}`, kind: "mcp", input: item, title: `${server}: ${tool}` };
+    }
+    case "webSearch":
+      return compact({
+        id,
+        name: "webSearch",
+        kind: "web" as const,
+        input: item,
+        title: stringValue(item["query"]),
+      });
+    case "dynamicToolCall":
+      return { id, name: stringValue(item["tool"]) ?? "dynamicTool", kind: "other", input: item };
+    case "collabAgentToolCall":
+      return { id, name: stringValue(item["tool"]) ?? "collabAgent", kind: "task", input: item };
+    default:
+      return undefined;
   }
-  if (type === "fileChange") {
-    return { id, name: "fileChange", kind: "file_edit", input: item, title: "Apply file changes" };
-  }
-  if (type === "mcpToolCall") {
-    const server = stringValue(item["server"]) ?? "mcp";
-    const tool = stringValue(item["tool"]) ?? "tool";
-    return { id, name: `${server}/${tool}`, kind: "mcp", input: item, title: `${server}: ${tool}` };
-  }
-  if (type === "webSearch") {
-    return compact({ id, name: "webSearch", kind: "web" as const, input: item, title: stringValue(item["query"]) });
-  }
-  if (type === "dynamicToolCall") {
-    return { id, name: stringValue(item["tool"]) ?? "dynamicTool", kind: "other", input: item };
-  }
-  if (type === "collabAgentToolCall") {
-    return { id, name: stringValue(item["tool"]) ?? "collabAgent", kind: "task", input: item };
-  }
-  return undefined;
 }
 
-function toolOutcome(
-  status: string | undefined,
-  type: string | undefined,
-): "success" | "error" | "canceled" {
+/** Item statuses are `inProgress | completed | failed`, plus `declined` on approvals. */
+function toolOutcome(status: string | undefined): "success" | "error" | "canceled" {
   if (status === "failed") return "error";
-  if (status === "declined" || status === "canceled" || status === "interrupted") return "canceled";
-  if (type === "mcpToolCall" && status !== "completed") return "error";
+  if (status === "declined") return "canceled";
   return "success";
 }
 
@@ -708,6 +698,7 @@ function fileChanges(value: unknown): FileChange[] {
     const kind = objectOrEmpty(entry["kind"]);
     const nativeKind = stringValue(kind["type"]);
     const diff = stringValue(entry["diff"]);
+    // PatchChangeKind is camelCase apart from `update.move_path`.
     const movePath = stringValue(kind["move_path"]);
     if (nativeKind === "add") return [compact({ path, kind: "create" as const, diff })];
     if (nativeKind === "delete") return [compact({ path, kind: "delete" as const, diff })];
@@ -726,24 +717,32 @@ function planSteps(value: unknown): PlanStep[] {
   });
 }
 
-function approvalDecision(
-  params: JsonObject,
-  response: PermissionResponse,
-  once: "accept",
-  session: "acceptForSession",
-): unknown {
+/**
+ * `availableDecisions`, when present, is the set app-server will accept for this
+ * prompt. The object-shaped decisions (policy amendments) are reachable only
+ * through `updatedInput`.
+ */
+function approvalDecision(params: JsonObject, response: PermissionResponse): unknown {
   if (response.updatedInput !== undefined) return response.updatedInput;
   const available = arrayValue(params["availableDecisions"]);
-  const strings = new Set(available.filter(isString));
+  const allowed = new Set(available.filter(isString));
   const constrained = available.length > 0;
   if (response.behavior === "allow") {
-    const preferred = response.scope === "session" ? session : once;
-    if (!constrained || strings.has(preferred)) return preferred;
-    if (strings.has(once)) return once;
-    return strings.has("cancel") ? "cancel" : "decline";
+    const preferred = response.scope === "session" ? "acceptForSession" : "accept";
+    if (!constrained || allowed.has(preferred)) return preferred;
+    if (allowed.has("accept")) return "accept";
+    return allowed.has("cancel") ? "cancel" : "decline";
   }
-  if (!constrained || strings.has("decline")) return "decline";
+  if (!constrained || allowed.has("decline")) return "decline";
   return "cancel";
+}
+
+/** v1 `ReviewDecision` — a different, snake_case enum from the v2 decisions. */
+function legacyDecision(response: PermissionResponse): unknown {
+  if (response.behavior === "allow") {
+    return response.scope === "session" ? "approved_for_session" : "approved";
+  }
+  return response.message ? { denied: { rejection: response.message } } : "abort";
 }
 
 function permissionKind(value: unknown): PermissionRequest["kind"] {
@@ -751,6 +750,13 @@ function permissionKind(value: unknown): PermissionRequest["kind"] {
   if (permissions["network"] != null) return "network";
   if (permissions["fileSystem"] != null) return "file_edit";
   return "other";
+}
+
+/** `CodexErrorInfo` mixes bare strings with single-key objects. */
+function errorCode(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (isObject(value)) return Object.keys(value)[0];
+  return undefined;
 }
 
 function compact<T extends JsonObject>(value: T): { [K in keyof T]: Exclude<T[K], undefined> } {
@@ -782,11 +788,7 @@ function numberValue(value: unknown): number | undefined {
 }
 
 function decodeBase64(value: string): string {
-  try {
-    return Buffer.from(value, "base64").toString("utf8");
-  } catch {
-    return value;
-  }
+  return Buffer.from(value, "base64").toString("utf8");
 }
 
 function isString(value: unknown): value is string {

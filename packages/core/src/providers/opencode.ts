@@ -15,12 +15,20 @@ import {
   createOpencodeTranslatorState,
   opencodePermissionConfig,
   opencodePermissionResponseRequest,
+  opencodeSessionBusy,
   parseOpencodeModel,
+  parseOpencodeServerUrl,
+  splitSseFrames,
   translateOpencodeEvent,
-  translateOpencodeMessage,
+  translateOpencodePermissions,
   type OpencodeTranslation,
   type OpencodeTranslatorState,
 } from "./opencode/protocol.js";
+
+/** The stream carries no `id:`, so a reconnect is a permanent gap; reconcile after one. */
+const EVENT_STREAM_RETRIES = 3;
+const EVENT_STREAM_RETRY_DELAY_MS = 250;
+const SERVER_READY_TIMEOUT_MS = 60_000;
 
 const capabilities: ProviderCapabilities = {
   plans: "none",
@@ -53,7 +61,6 @@ export interface OpencodeRawClient {
 interface StartedServer {
   childProcess: ChildProcess;
   baseUrl: string;
-  password: string;
 }
 
 export function createOpencodeAdapter(): ProviderAdapter {
@@ -80,13 +87,15 @@ export function createOpencodeAdapter(): ProviderAdapter {
         ...process.env,
         ...options.env,
         OPENCODE_CONFIG_CONTENT: JSON.stringify(inlineConfig),
+        // Merged into config.permission after every config layer, so it holds
+        // even on a machine with managed/MDM config.
         OPENCODE_PERMISSION: JSON.stringify(permission),
         OPENCODE_SERVER_PASSWORD: password,
-      }, password);
+      });
 
       let session: OpencodeSession | undefined;
       try {
-        const request = createRequest(server.baseUrl, server.password);
+        const request = createRequest(server.baseUrl, password);
         let sessionInfo: unknown;
         let nativeSessionId: string;
         if (options.resume) {
@@ -156,22 +165,21 @@ class OpencodeSession extends BaseSession {
   }
 
   async subscribe(): Promise<void> {
-    const response = await this.#request.fetch("/event", { signal: this.#eventAbort.signal });
-    if (!response.ok || !response.body) {
-      throw new ProtocolError(
-        "opencode",
-        `OpenCode event subscription failed: HTTP ${response.status}`,
+    const stream = await this.#openEventStream();
+    this.#eventLoop = this.#runEventStream(stream).catch((error: unknown) => {
+      this.handleBackendExit(
+        `OpenCode event loop crashed: ${error instanceof Error ? error.message : String(error)}`,
       );
-    }
-    this.#eventLoop = this.#consumeEventStream(response.body).catch(async (error: unknown) => {
-      if (this.closed || this.#eventAbort.signal.aborted) return;
-      const message = `OpenCode event stream failed: ${error instanceof Error ? error.message : String(error)}`;
-      this.handleBackendExit(message);
-      await terminateProcess(this.#server.childProcess);
     });
   }
 
+  /**
+   * The turn is reconstructed entirely from the event stream. The synchronous
+   * `/message` endpoint returns only the final assistant message, which drops
+   * every tool call and under-reports tokens on multi-message turns.
+   */
   protected async sendNative(input: UserInput, turnOptions: TurnOptions): Promise<void> {
+    this.#interruptRequested = false;
     const model = turnOptions.model ?? this.options.model;
     const effort = turnOptions.reasoningEffort ?? this.options.reasoningEffort;
     const providerBody = isRecord(turnOptions.providerOptions) ? turnOptions.providerOptions : {};
@@ -183,18 +191,17 @@ class OpencodeSession extends BaseSession {
       ...(effort !== undefined ? { variant: effort } : {}),
     };
 
-    const response = await this.#request.json(
-      `/session/${encodeURIComponent(this.#nativeId)}/message`,
+    await this.#request.json(
+      `/session/${encodeURIComponent(this.#nativeId)}/prompt_async`,
       { method: "POST", body: JSON.stringify(body) },
     );
-    this.#applyTranslation(translateOpencodeMessage(response, this.#translator));
   }
 
   protected async respondNative(
     request: PermissionRequest,
     response: PermissionResponse,
   ): Promise<void> {
-    const mapped = opencodePermissionResponseRequest(this.#nativeId, request.id, response);
+    const mapped = opencodePermissionResponseRequest(request.id, response);
     await this.#request.json(mapped.path, {
       method: "POST",
       body: JSON.stringify(mapped.body),
@@ -243,41 +250,69 @@ class OpencodeSession extends BaseSession {
     return raw as T;
   }
 
+  async #openEventStream(): Promise<ReadableStream<Uint8Array>> {
+    const response = await this.#request.fetch("/event", { signal: this.#eventAbort.signal });
+    if (!response.ok || !response.body) {
+      throw new ProtocolError(
+        "opencode",
+        `OpenCode event subscription failed: HTTP ${response.status}`,
+      );
+    }
+    return response.body;
+  }
+
+  async #runEventStream(initial: ReadableStream<Uint8Array>): Promise<void> {
+    let stream = initial;
+    for (let attempt = 1; ; attempt += 1) {
+      const failure = await this.#consumeEventStream(stream).then(
+        () => "the stream ended",
+        (error: unknown) => (error instanceof Error ? error.message : String(error)),
+      );
+      if (this.closed || this.#eventAbort.signal.aborted) return;
+
+      if (attempt > EVENT_STREAM_RETRIES) {
+        await this.#abandon(`OpenCode event stream failed: ${failure}`);
+        return;
+      }
+      this.emit({
+        type: "notice",
+        level: "warning",
+        message: `OpenCode event stream dropped (${failure}); reconnecting.`
+          + " Frames carry no id, so events during the gap are unrecoverable.",
+      });
+      try {
+        await delay(EVENT_STREAM_RETRY_DELAY_MS, this.#eventAbort.signal);
+        stream = await this.#openEventStream();
+      } catch (error) {
+        if (this.closed || this.#eventAbort.signal.aborted) return;
+        await this.#abandon(
+          `OpenCode event stream could not be reopened: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return;
+      }
+      await this.#reconcile();
+    }
+  }
+
   async #consumeEventStream(stream: ReadableStream<Uint8Array>): Promise<void> {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
-    let buffer = "";
+    let pending = "";
     try {
       while (true) {
         const item = await reader.read();
         if (item.done) break;
-        buffer += decoder.decode(item.value, { stream: true });
-        buffer = buffer.replaceAll("\r\n", "\n");
-        let boundary = buffer.indexOf("\n\n");
-        while (boundary >= 0) {
-          const frame = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-          this.#consumeFrame(frame);
-          boundary = buffer.indexOf("\n\n");
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer.trim()) this.#consumeFrame(buffer);
-      if (!this.closed && !this.#eventAbort.signal.aborted) {
-        throw new Error("event stream ended unexpectedly");
+        pending += decoder.decode(item.value, { stream: true });
+        const { data, rest } = splitSseFrames(pending);
+        pending = rest;
+        for (const frame of data) this.#consumeFrame(frame);
       }
     } finally {
       reader.releaseLock();
     }
   }
 
-  #consumeFrame(frame: string): void {
-    const data = frame
-      .split("\n")
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
-    if (!data) return;
+  #consumeFrame(data: string): void {
     try {
       this.#applyTranslation(translateOpencodeEvent(JSON.parse(data) as unknown, this.#translator));
     } catch {
@@ -285,12 +320,39 @@ class OpencodeSession extends BaseSession {
     }
   }
 
+  /**
+   * Recover the state a reconnect gap can deadlock on: an unanswered
+   * permission request, and a `session.idle` that ended the turn while we
+   * were disconnected.
+   */
+  async #reconcile(): Promise<void> {
+    try {
+      const pending = await this.#request.json("/permission");
+      this.#applyTranslation(translateOpencodePermissions(pending, this.#translator));
+      const status = await this.#request.json("/session/status");
+      if (!opencodeSessionBusy(status, this.#nativeId)) this.completeTurn({ raw: status });
+    } catch (error) {
+      this.emit({
+        type: "notice",
+        level: "warning",
+        message: `OpenCode state could not be reconciled after reconnect: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
+  async #abandon(message: string): Promise<void> {
+    this.handleBackendExit(message);
+    await terminateProcess(this.#server.childProcess);
+  }
+
   #applyTranslation(translation: OpencodeTranslation): void {
     for (const event of translation.events) this.emit(event);
     if (translation.turn?.kind === "complete") {
+      const stopReason = translation.turn.stopReason
+        ?? (this.#interruptRequested ? "interrupted" : undefined);
       this.completeTurn({
         raw: translation.turn.raw,
-        ...(this.#interruptRequested ? { stopReason: "interrupted" as const } : {}),
+        ...(stopReason !== undefined ? { stopReason } : {}),
       });
       this.#interruptRequested = false;
     } else if (translation.turn?.kind === "fail") {
@@ -361,7 +423,6 @@ async function startServer(
   binary: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
-  password: string,
 ): Promise<StartedServer> {
   const childProcess = spawn(binary, ["serve", "--port=0", "--hostname=127.0.0.1"], {
     cwd,
@@ -383,8 +444,8 @@ async function startServer(
     };
     const inspectStdout = (chunk: Buffer | string) => {
       stdout = (stdout + chunk.toString()).slice(-64_000);
-      const match = stdout.match(/^opencode server listening on (https?:\/\/[^\s]+)$/m);
-      if (match?.[1]) finish(undefined, match[1]);
+      const url = parseOpencodeServerUrl(stdout);
+      if (url) finish(undefined, url);
     };
     childProcess.stdout?.on("data", inspectStdout);
     childProcess.stderr?.on("data", (chunk: Buffer | string) => {
@@ -397,17 +458,34 @@ async function startServer(
           + `${signal ? ` (${signal})` : ""}${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
       ));
     });
+    // A first run against a new version migrates the session database, which
+    // takes far longer than a warm start.
     const timeout = setTimeout(() => {
       finish(new Error(
-        `Timed out waiting 60 seconds for OpenCode server readiness${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
+        `Timed out waiting ${SERVER_READY_TIMEOUT_MS / 1_000} seconds for OpenCode server readiness`
+          + `${stderr.trim() ? `: ${stderr.trim()}` : ""}`,
       ));
-    }, 60_000);
+    }, SERVER_READY_TIMEOUT_MS);
   }).catch(async (error: unknown) => {
     await terminateProcess(childProcess);
     throw error;
   });
 
-  return { childProcess, baseUrl, password };
+  return { childProcess, baseUrl };
+}
+
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const timeout = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timeout);
+      rejectPromise(new Error("aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 async function terminateProcess(child: ChildProcess): Promise<void> {

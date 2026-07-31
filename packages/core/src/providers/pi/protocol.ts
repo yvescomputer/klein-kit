@@ -35,11 +35,15 @@ export type PiTranslation =
   | { kind: "fail"; message: string; raw: unknown };
 
 export interface PiTranslationState {
+  /** Assistant text accumulated from deltas; the fallback when `message_end` carries no content. */
   text: string;
+  /** Current thinking block, reset at each `thinking_start`. */
   reasoning: string;
-  textCompleted: boolean;
   usage: Usage;
   currentProvider: string | undefined;
+  contextWindow: number | undefined;
+  /** `get_state` is polled per turn; only the first one opens the session. */
+  sessionAnnounced: boolean;
   pendingStopReason: StopReason | undefined;
   pendingError: string | undefined;
   toolOutput: Map<string, string>;
@@ -50,9 +54,10 @@ export function createPiTranslationState(): PiTranslationState {
   return {
     text: "",
     reasoning: "",
-    textCompleted: false,
     usage: {},
     currentProvider: undefined,
+    contextWindow: undefined,
+    sessionAnnounced: false,
     pendingStopReason: undefined,
     pendingError: undefined,
     toolOutput: new Map(),
@@ -119,12 +124,13 @@ export function translatePiRecord(
       return translateResponse(raw, state);
     case "session":
       return [event(sessionStarted(raw, raw))];
+    case "agent_start":
+      state.pendingStopReason = undefined;
+      state.pendingError = undefined;
+      return [unknown(raw, type)];
     case "message_start":
       state.text = "";
       state.reasoning = "";
-      state.textCompleted = false;
-      state.pendingStopReason = undefined;
-      state.pendingError = undefined;
       return [unknown(raw, type)];
     case "message_update":
       return translateMessageUpdate(raw, state);
@@ -136,20 +142,21 @@ export function translatePiRecord(
       return translateToolUpdate(raw, state);
     case "tool_execution_end":
       return translateToolEnd(raw, state);
-    case "turn_end": {
-      const stop = stopReasonFromMessage(recordValue(raw["message"]));
-      if (stop?.reason) state.pendingStopReason = stop.reason;
-      if (stop?.error) state.pendingError = stop.error;
-      if (state.pendingStopReason === "error") {
-        return [{ kind: "fail", message: state.pendingError ?? "Pi turn failed", raw }];
+    // A pi "turn" is one LLM call: a tool-using run emits several before it
+    // settles. Only `agent_end` ends the klein-kit turn.
+    case "turn_end":
+      recordStop(state, stopReasonFromMessage(recordValue(raw["message"])));
+      return [unknown(raw, type)];
+    case "agent_end": {
+      recordStop(state, stopReasonFromMessage(lastAssistantMessage(raw["messages"])));
+      const stopReason = state.pendingStopReason;
+      const error = state.pendingError;
+      state.pendingStopReason = undefined;
+      state.pendingError = undefined;
+      if (stopReason === "error") {
+        return [{ kind: "fail", message: error ?? "Pi turn failed", raw }];
       }
-      return [
-        {
-          kind: "complete",
-          ...(state.pendingStopReason ? { stopReason: state.pendingStopReason } : {}),
-          raw,
-        },
-      ];
+      return [{ kind: "complete", ...(stopReason ? { stopReason } : {}), raw }];
     }
     case "extension_ui_request":
       return translateExtensionUiRequest(raw);
@@ -212,30 +219,41 @@ function translateResponse(raw: PiRecord, state: PiTranslationState): PiTranslat
   const command = stringValue(raw["command"]);
   const data = recordValue(raw["data"]);
   if (command === "get_state" && data) {
-    const model = recordValue(data["model"]);
-    state.currentProvider = stringValue(model?.["provider"]);
+    rememberModel(state, recordValue(data["model"]));
+    if (state.sessionAnnounced) return [unknown(raw, "response")];
+    state.sessionAnnounced = true;
     return [event(sessionStarted(data, raw))];
   }
   if (command === "get_session_stats" && data) {
     state.usage = usageFromStats(data);
+    if (state.usage.contextWindow !== undefined) state.contextWindow = state.usage.contextWindow;
     return [event({ type: "usage.updated", usage: { ...state.usage }, raw })];
   }
-  if (command === "set_model") {
-    const model = stringValue(data?.["modelId"]) ?? stringValue(data?.["id"]);
+  // `set_model` answers with the resolved Model; `set_thinking_level` answers with
+  // no data at all, so the session emits `mode.changed` from the requested level.
+  if (command === "set_model" && data) {
+    rememberModel(state, data);
+    const model = modelLabel(data);
     if (model) return [event({ type: "model.changed", model, raw })];
-  }
-  if (command === "set_thinking_level") {
-    const mode = stringValue(data?.["thinkingLevel"]) ?? stringValue(data?.["level"]);
-    if (mode) return [event({ type: "mode.changed", mode, raw })];
   }
   return [unknown(raw, "response")];
 }
 
-function sessionStarted(data: PiRecord, raw: unknown): PiNormalizedEvent {
-  const model = recordValue(data["model"]);
-  const modelId = stringValue(model?.["id"]);
+function rememberModel(state: PiTranslationState, model: PiRecord | undefined): void {
+  if (!model) return;
+  state.currentProvider = stringValue(model["provider"]) ?? state.currentProvider;
+  state.contextWindow = numberValue(model["contextWindow"]) ?? state.contextWindow;
+}
+
+function modelLabel(model: PiRecord | undefined): string | undefined {
+  const id = stringValue(model?.["id"]);
+  if (!id) return undefined;
   const provider = stringValue(model?.["provider"]);
-  const displayModel = modelId ? (provider ? `${provider}/${modelId}` : modelId) : undefined;
+  return provider ? `${provider}/${id}` : id;
+}
+
+function sessionStarted(data: PiRecord, raw: unknown): PiNormalizedEvent {
+  const displayModel = modelLabel(recordValue(data["model"]));
   const nativeSessionId = stringValue(data["sessionId"]) ?? stringValue(data["id"]);
   const mode = stringValue(data["thinkingLevel"]);
   return {
@@ -257,12 +275,9 @@ function translateMessageUpdate(raw: PiRecord, state: PiTranslationState): PiTra
       state.text += delta;
       return [event({ type: "message.delta", text: delta, raw })];
     }
-    case "text_end": {
-      const text = stringValue(update["content"]) ?? state.text;
-      state.text = text;
-      state.textCompleted = true;
-      return [event({ type: "message.completed", text, raw })];
-    }
+    case "thinking_start":
+      state.reasoning = "";
+      return [unknown(raw, `message_update.${updateType}`)];
     case "thinking_delta": {
       const delta = stringValue(update["delta"]) ?? "";
       state.reasoning += delta;
@@ -270,23 +285,27 @@ function translateMessageUpdate(raw: PiRecord, state: PiTranslationState): PiTra
     }
     case "thinking_end": {
       const text = stringValue(update["content"]) ?? state.reasoning;
-      state.reasoning = text;
+      state.reasoning = "";
       return [event({ type: "reasoning.completed", ...(text ? { text } : {}), raw })];
     }
     case "error": {
+      // `error` carries the failed AssistantMessage, not a string.
       const reason = stringValue(update["reason"]);
-      state.pendingStopReason = reason === "aborted" ? "interrupted" : "error";
-      state.pendingError = stringValue(update["error"])
-        ?? stringValue(update["errorMessage"])
+      const aborted = reason === "aborted";
+      state.pendingStopReason = aborted ? "interrupted" : "error";
+      state.pendingError = stringValue(recordValue(update["error"])?.["errorMessage"])
         ?? stringValue(recordValue(raw["message"])?.["errorMessage"])
         ?? `Pi generation ${reason ?? "failed"}`;
-      return [event({ type: "notice", level: "error", message: state.pendingError, raw })];
+      return [event({
+        type: "notice",
+        level: aborted ? "warning" : "error",
+        message: state.pendingError,
+        raw,
+      })];
     }
-    case "done": {
-      const reason = stringValue(update["reason"]);
-      if (reason === "length") state.pendingStopReason = "limit";
+    case "done":
+      recordStop(state, stopReason(stringValue(update["reason"])));
       return [unknown(raw, `message_update.${updateType}`)];
-    }
     default:
       return [unknown(raw, `message_update.${updateType}`)];
   }
@@ -296,19 +315,20 @@ function translateMessageEnd(raw: PiRecord, state: PiTranslationState): PiTransl
   const message = recordValue(raw["message"]);
   if (!message) return [unknown(raw, "message_end")];
   const translations: PiTranslation[] = [];
-  const stop = stopReasonFromMessage(message);
-  if (stop?.reason) state.pendingStopReason = stop.reason;
-  if (stop?.error) state.pendingError = stop.error;
+  recordStop(state, stopReasonFromMessage(message));
 
   if (stringValue(message["role"]) === "assistant") {
-    const text = textFromMessage(message) ?? state.text;
-    state.text = text;
-    state.textCompleted = true;
-    translations.push(event({ type: "message.completed", text, raw }));
+    // Tool-call-only messages carry no text; emitting "" would clobber the
+    // turn's final text on the way through BaseSession.
+    const text = textFromMessage(message) ?? (state.text || undefined);
+    if (text !== undefined) {
+      state.text = text;
+      translations.push(event({ type: "message.completed", text, raw }));
+    }
   }
   const nativeUsage = recordValue(message["usage"]);
   if (nativeUsage) {
-    state.usage = addUsage(state.usage, usageFromAssistant(nativeUsage));
+    state.usage = addUsage(state.usage, usageFromAssistant(nativeUsage, state));
     translations.push(event({ type: "usage.updated", usage: { ...state.usage }, raw }));
   }
   if (translations.length === 0) translations.push(unknown(raw, "message_end"));
@@ -395,14 +415,29 @@ function translateExtensionUiRequest(raw: PiRecord): PiTranslation[] {
   const input = recordValue(details?.["input"]);
   const kind = classifyPiTool(toolName);
   const command = kind === "shell" ? stringValue(input?.["command"]) : undefined;
+  const change = kind === "file_edit" ? fileChangeFromTool(toolName, input, undefined) : undefined;
   const request: PermissionRequest = {
     id,
-    kind: kind === "shell" ? "shell" : kind === "file_edit" ? "file_edit" : kind === "file_read" ? "file_read" : "other",
-    title: `Allow Pi tool ${toolName}`,
+    kind: permissionKind(kind),
+    title: command ? `Run ${command}` : `Allow Pi tool ${toolName}`,
     ...(command ? { command } : {}),
+    ...(change ? { changes: [change] } : {}),
     raw,
   };
   return [event({ type: "permission.requested", request, raw })];
+}
+
+function permissionKind(kind: ToolInvocation["kind"]): PermissionRequest["kind"] {
+  switch (kind) {
+    case "shell": return "shell";
+    case "file_edit": return "file_edit";
+    // Pi's grep/find/ls read the filesystem just as `read` does.
+    case "file_read":
+    case "search": return "file_read";
+    case "web": return "network";
+    case "mcp": return "mcp";
+    default: return "other";
+  }
 }
 
 export const PERMISSION_PREFIX = "__KLEIN_KIT_PI_PERMISSION__";
@@ -425,31 +460,74 @@ function fileChangeFromTool(
   };
 }
 
-function stopReasonFromMessage(
-  message: PiRecord | undefined,
-): { reason?: StopReason; error?: string } | undefined {
-  if (!message) return undefined;
-  const stopReason = stringValue(message["stopReason"]);
-  if (stopReason === "length") return { reason: "limit" };
-  if (stopReason === "aborted") {
-    const error = stringValue(message["errorMessage"]);
-    return { reason: "interrupted", ...(error ? { error } : {}) };
+function recordStop(state: PiTranslationState, stop: PiStop | undefined): void {
+  if (stop?.reason) state.pendingStopReason = stop.reason;
+  if (stop?.error) state.pendingError = stop.error;
+}
+
+/**
+ * `agent_end.messages` is every message the run produced, so the final entry is
+ * often a tool result; the outcome lives on the last assistant message.
+ */
+function lastAssistantMessage(messages: unknown): PiRecord | undefined {
+  if (!Array.isArray(messages)) return undefined;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = recordValue(messages[index]);
+    if (message && stringValue(message["role"]) === "assistant") return message;
   }
-  if (stopReason === "error") {
-    return { reason: "error", error: stringValue(message["errorMessage"]) ?? "Pi turn failed" };
-  }
-  if (stopReason === "stop" || stopReason === "toolUse") return { reason: "completed" };
   return undefined;
 }
 
-function usageFromAssistant(usage: PiRecord): Usage {
+interface PiStop {
+  reason?: StopReason;
+  error?: string;
+}
+
+/** Pi's `StopReason` is `stop | length | toolUse | error | aborted`. */
+function stopReason(value: string | undefined): PiStop | undefined {
+  switch (value) {
+    case "stop":
+    case "toolUse": return { reason: "completed" };
+    case "length": return { reason: "limit" };
+    case "aborted": return { reason: "interrupted" };
+    case "error": return { reason: "error", error: "Pi turn failed" };
+    default: return undefined;
+  }
+}
+
+function stopReasonFromMessage(message: PiRecord | undefined): PiStop | undefined {
+  if (!message) return undefined;
+  const stop = stopReason(stringValue(message["stopReason"]));
+  if (!stop) return undefined;
+  const error = stringValue(message["errorMessage"]) ?? stop.error;
+  return { ...stop, ...(error ? { error } : {}) };
+}
+
+/**
+ * Per-message token counts are cumulative spend; the same message's total is
+ * also what Pi treats as the context occupancy of the request that produced it.
+ */
+function usageFromAssistant(usage: PiRecord, state: PiTranslationState): Usage {
   const cost = recordValue(usage["cost"]);
+  const input = numberValue(usage["input"]);
+  const output = numberValue(usage["output"]);
+  const cacheRead = numberValue(usage["cacheRead"]);
+  const cacheWrite = numberValue(usage["cacheWrite"]);
+  const total = numberValue(usage["totalTokens"])
+    ?? sum(input, output, cacheRead, cacheWrite);
   return compactUsage({
-    inputTokens: numberValue(usage["input"]),
-    outputTokens: numberValue(usage["output"]),
-    cachedInputTokens: numberValue(usage["cacheRead"]),
+    inputTokens: input,
+    outputTokens: output,
+    cachedInputTokens: cacheRead,
+    contextUsed: total,
+    contextWindow: state.contextWindow,
     costUSD: numberValue(cost?.["total"]),
   });
+}
+
+function sum(...values: (number | undefined)[]): number | undefined {
+  const present = values.filter((value): value is number => value !== undefined);
+  return present.length > 0 ? present.reduce((left, right) => left + right, 0) : undefined;
 }
 
 function usageFromStats(stats: PiRecord): Usage {
@@ -498,15 +576,16 @@ function compactUsage(usage: UsageCandidates): Usage {
   ) as Usage;
 }
 
+/** Undefined when the message has no text parts at all (e.g. tool calls only). */
 function textFromMessage(message: PiRecord): string | undefined {
   const content = message["content"];
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return undefined;
-  return content
+  const parts = content
     .map((part) => recordValue(part))
-    .filter((part): part is PiRecord => part !== undefined && part["type"] === "text")
-    .map((part) => stringValue(part["text"]) ?? "")
-    .join("");
+    .filter((part): part is PiRecord => part !== undefined && part["type"] === "text");
+  if (parts.length === 0) return undefined;
+  return parts.map((part) => stringValue(part["text"]) ?? "").join("");
 }
 
 function textFromToolResult(value: unknown): string | undefined {

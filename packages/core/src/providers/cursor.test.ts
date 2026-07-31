@@ -1,29 +1,25 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { describe, expect, it } from "vitest";
-import {
-  buildCursorArgs,
-  createCursorAdapter,
-  isCursorAssistantDelta,
-  type CursorRuntime,
-} from "./cursor.js";
+import { describe, expect, it, vi } from "vitest";
+import { buildCursorArgs, createCursorAdapter, type CursorRuntime } from "./cursor.js";
+import { classifyCursorTool, isCursorAssistantDelta } from "./cursor/protocol.js";
 import type { AgentEvent } from "../types/events.js";
-import type { Turn } from "../types/session.js";
+import type { AgentSession, Turn } from "../types/session.js";
 
 class FakeChild extends EventEmitter {
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
   readonly pid = 42;
   readonly signals: string[] = [];
+  /** Models a process that refuses SIGTERM, so only SIGKILL ends it. */
+  ignoreTerm = false;
   #closed = false;
 
   kill(signal = "SIGTERM"): boolean {
     this.signals.push(signal);
-    if (!this.#closed) {
-      this.#closed = true;
-      queueMicrotask(() => this.emit("close", null, signal));
-    }
+    if (this.ignoreTerm && signal === "SIGTERM") return true;
+    this.#close(null, signal);
     return true;
   }
 
@@ -36,8 +32,13 @@ class FakeChild extends EventEmitter {
   }
 
   exitUnexpectedly(code: number): void {
+    this.#close(code, null);
+  }
+
+  #close(code: number | null, signal: string | null): void {
+    if (this.#closed) return;
     this.#closed = true;
-    this.emit("close", code, null);
+    queueMicrotask(() => this.emit("close", code, signal));
   }
 }
 
@@ -48,11 +49,14 @@ interface SpawnCall {
   child: FakeChild;
 }
 
-function createHarness(options?: { authOutput?: string }): {
+interface Harness {
   runtime: CursorRuntime;
   calls: SpawnCall[];
   probes: Array<{ binary: string; args: string[] }>;
-} {
+  child(index?: number): FakeChild;
+}
+
+function createHarness(options?: { authOutput?: string }): Harness {
   const calls: SpawnCall[] = [];
   const probes: Array<{ binary: string; args: string[] }> = [];
   const runtime: CursorRuntime = {
@@ -73,7 +77,16 @@ function createHarness(options?: { authOutput?: string }): {
       (child as unknown as FakeChild).kill(signal);
     },
   };
-  return { runtime, calls, probes };
+  return {
+    runtime,
+    calls,
+    probes,
+    child(index = 0) {
+      const call = calls[index];
+      if (!call) throw new Error(`no spawn call at index ${index}`);
+      return call.child;
+    },
+  };
 }
 
 async function collect(turn: Turn): Promise<AgentEvent[]> {
@@ -82,23 +95,35 @@ async function collect(turn: Turn): Promise<AgentEvent[]> {
   return events;
 }
 
+function notices(events: AgentEvent[]): string[] {
+  return events.flatMap((event) => (event.type === "notice" ? [event.message] : []));
+}
+
+function startSession(
+  harness: Harness,
+  overrides: Parameters<ReturnType<typeof createCursorAdapter>["createSession"]>[0] = {},
+): Promise<AgentSession> {
+  return createCursorAdapter(harness.runtime).createSession({
+    binaryPath: "/fake/bin/agent",
+    permissionMode: "full-auto",
+    ...overrides,
+  });
+}
+
 describe("Cursor stream-json adapter", () => {
   it("translates documented init, assistant, read, write, usage, and result fixtures", async () => {
     const harness = createHarness();
-    const adapter = createCursorAdapter(harness.runtime);
-    const session = await adapter.createSession({
+    const session = await startSession(harness, {
       cwd: "/workspace",
       model: "gpt-5",
       permissionMode: "full-auto",
-      binaryPath: "/fake/bin/agent",
     });
 
     const turn = session.prompt("update the file");
     const eventsPromise = collect(turn);
-    const child = harness.calls[0]?.child;
-    expect(child).toBeDefined();
+    const child = harness.child();
 
-    child?.sendJson({
+    child.sendJson({
       type: "system",
       subtype: "init",
       apiKeySource: "login",
@@ -107,19 +132,19 @@ describe("Cursor stream-json adapter", () => {
       model: "GPT-5",
       permissionMode: "default",
     });
-    child?.sendJson({
+    child.sendJson({
       type: "assistant",
       message: { role: "assistant", content: [{ type: "text", text: "Reading first." }] },
       session_id: "cursor-session-1",
     });
-    child?.sendJson({
+    child.sendJson({
       type: "tool_call",
       subtype: "started",
       call_id: "read-1",
       tool_call: { readToolCall: { args: { path: "file.txt" } } },
       session_id: "cursor-session-1",
     });
-    child?.sendJson({
+    child.sendJson({
       type: "tool_call",
       subtype: "completed",
       call_id: "read-1",
@@ -139,7 +164,7 @@ describe("Cursor stream-json adapter", () => {
       },
       session_id: "cursor-session-1",
     });
-    child?.sendJson({
+    child.sendJson({
       type: "tool_call",
       subtype: "started",
       call_id: "write-1",
@@ -148,7 +173,7 @@ describe("Cursor stream-json adapter", () => {
       },
       session_id: "cursor-session-1",
     });
-    child?.sendJson({
+    child.sendJson({
       type: "tool_call",
       subtype: "completed",
       call_id: "write-1",
@@ -160,10 +185,10 @@ describe("Cursor stream-json adapter", () => {
       },
       session_id: "cursor-session-1",
     });
-    // Usage is not part of the documented CLI stream, but is parsed
-    // defensively in case Cursor adds the SDK-shaped event in the future.
-    child?.sendJson({ type: "usage", usage: { inputTokens: 10, outputTokens: 4 } });
-    child?.sendJson({
+    // Usage is not part of the documented CLI stream, but is parsed defensively
+    // in case Cursor backports the SDK-shaped event.
+    child.sendJson({ type: "usage", usage: { inputTokens: 10, outputTokens: 4 } });
+    child.sendJson({
       type: "result",
       subtype: "success",
       is_error: false,
@@ -180,11 +205,7 @@ describe("Cursor stream-json adapter", () => {
       text: "Updated file.txt.",
       stopReason: "completed",
       filesChanged: [
-        {
-          path: "/workspace/file.txt",
-          kind: "modify",
-          diff: "-old content\n+new content",
-        },
+        { path: "/workspace/file.txt", kind: "modify", diff: "-old content\n+new content" },
       ],
       usage: { inputTokens: 10, outputTokens: 4 },
     });
@@ -208,11 +229,7 @@ describe("Cursor stream-json adapter", () => {
         expect.objectContaining({
           type: "file.changed",
           changes: [
-            {
-              path: "/workspace/file.txt",
-              kind: "modify",
-              diff: "-old content\n+new content",
-            },
+            { path: "/workspace/file.txt", kind: "modify", diff: "-old content\n+new content" },
           ],
         }),
         expect.objectContaining({ type: "tool.completed", toolId: "write-1", outcome: "success" }),
@@ -223,6 +240,8 @@ describe("Cursor stream-json adapter", () => {
         expect.objectContaining({ type: "message.completed", text: "Updated file.txt." }),
       ]),
     );
+    // A login-sourced init in the requested workspace has nothing to warn about.
+    expect(notices(events)).toEqual([]);
     expect(harness.calls[0]?.args).toEqual([
       "-p",
       "--output-format",
@@ -247,29 +266,26 @@ describe("Cursor stream-json adapter", () => {
     expect(isCursorAssistantDelta({ type: "assistant" })).toBe(false);
 
     const harness = createHarness();
-    const session = await createCursorAdapter(harness.runtime).createSession({
-      binaryPath: "/fake/bin/agent",
-      permissionMode: "full-auto",
-    });
+    const session = await startSession(harness);
     const turn = session.prompt("stream");
     const eventsPromise = collect(turn);
-    const child = harness.calls[0]?.child;
-    child?.sendJson({
+    const child = harness.child();
+    child.sendJson({
       type: "assistant",
       timestamp_ms: 1,
       message: { role: "assistant", content: [{ type: "text", text: "real delta" }] },
     });
-    child?.sendJson({
+    child.sendJson({
       type: "assistant",
       timestamp_ms: 2,
       model_call_id: "model-1",
       message: { role: "assistant", content: [{ type: "text", text: "duplicate flush" }] },
     });
-    child?.sendJson({
+    child.sendJson({
       type: "assistant",
       message: { role: "assistant", content: [{ type: "text", text: "final flush" }] },
     });
-    child?.sendJson({ type: "result", subtype: "success", is_error: false, result: "authoritative" });
+    child.sendJson({ type: "result", subtype: "success", is_error: false, result: "authoritative" });
 
     await turn;
     const events = await eventsPromise;
@@ -288,41 +304,58 @@ describe("Cursor stream-json adapter", () => {
     await session.close();
   });
 
-  it("classifies community-observed shell tools and keeps new tool variants generic", async () => {
+  it("classifies tool variants by substring so new ones still land in the right kind", () => {
+    expect(classifyCursorTool("readToolCall")).toBe("file_read");
+    expect(classifyCursorTool("lsToolCall")).toBe("file_read");
+    expect(classifyCursorTool("writeToolCall")).toBe("file_edit");
+    expect(classifyCursorTool("searchReplaceToolCall")).toBe("file_edit");
+    expect(classifyCursorTool("globToolCall")).toBe("search");
+    expect(classifyCursorTool("bashToolCall")).toBe("shell");
+    expect(classifyCursorTool("runTerminalCmdToolCall")).toBe("shell");
+    expect(classifyCursorTool("webSearchToolCall")).toBe("web");
+    expect(classifyCursorTool("mcpToolCall")).toBe("mcp");
+    expect(classifyCursorTool("taskToolCall")).toBe("task");
+    expect(classifyCursorTool("brandNewToolCall")).toBe("other");
+  });
+
+  it("keeps unknown tool variants generic and reports failure and delete arms", async () => {
     const harness = createHarness();
-    const session = await createCursorAdapter(harness.runtime).createSession({
-      binaryPath: "/fake/bin/agent",
-      permissionMode: "full-auto",
-    });
+    const session = await startSession(harness, { cwd: "/workspace" });
     const turn = session.prompt("run checks");
     const eventsPromise = collect(turn);
-    const child = harness.calls[0]?.child;
-    child?.sendJson({
+    const child = harness.child();
+    child.sendJson({
       type: "tool_call",
       subtype: "started",
       call_id: "shell-1",
       tool_call: { shellToolCall: { args: { command: "pnpm test" } } },
     });
-    child?.sendJson({
+    child.sendJson({
       type: "tool_call",
       subtype: "completed",
       call_id: "shell-1",
       tool_call: {
         shellToolCall: {
           args: { command: "pnpm test" },
-          result: { success: { output: "all passed", exitCode: 0 } },
+          result: { error: { message: "exit status 1" } },
         },
       },
     });
-    child?.sendJson({
+    child.sendJson({
+      type: "tool_call",
+      subtype: "completed",
+      call_id: "delete-1",
+      tool_call: { deleteToolCall: { args: { path: "/workspace/stale.ts" }, result: { success: {} } } },
+    });
+    child.sendJson({
       type: "tool_call",
       subtype: "started",
       call_id: "new-1",
       tool_call: { brandNewToolCall: { args: { additive: true } } },
     });
-    child?.sendJson({ type: "result", subtype: "success", is_error: false, result: "done" });
+    child.sendJson({ type: "result", subtype: "success", is_error: false, result: "done" });
 
-    await turn;
+    const result = await turn;
     const events = await eventsPromise;
     expect(events).toEqual(
       expect.arrayContaining([
@@ -330,41 +363,61 @@ describe("Cursor stream-json adapter", () => {
           type: "tool.started",
           tool: expect.objectContaining({ name: "shellToolCall", kind: "shell" }),
         }),
-        expect.objectContaining({ type: "tool.output", toolId: "shell-1", chunk: "all passed" }),
+        // The failure arm of the result union is undocumented; it must not read as success.
+        expect.objectContaining({ type: "tool.output", toolId: "shell-1", chunk: "exit status 1" }),
+        expect.objectContaining({ type: "tool.completed", toolId: "shell-1", outcome: "error" }),
         expect.objectContaining({
           type: "tool.started",
           tool: expect.objectContaining({ name: "brandNewToolCall", kind: "other" }),
         }),
       ]),
     );
+    expect(result.filesChanged).toEqual([{ path: "/workspace/stale.ts", kind: "delete" }]);
     await session.close();
   });
 
-  it("adds --force only for full-auto permission mode", () => {
+  it("maps permission presets onto the flags Cursor actually has", () => {
     const argsFor = (permissionMode: "read-only" | "ask" | "accept-edits" | "full-auto") =>
       buildCursorArgs({ cwd: "/workspace", prompt: "task", permissionMode });
 
-    expect(argsFor("full-auto")).toContain("--force");
-    expect(argsFor("read-only")).not.toContain("--force");
-    expect(argsFor("ask")).not.toContain("--force");
-    expect(argsFor("accept-edits")).not.toContain("--force");
-    expect(argsFor("read-only")).toEqual(
-      expect.arrayContaining(["--mode", "ask"]),
-    );
+    expect(argsFor("full-auto")).toEqual(expect.arrayContaining(["--force", "--approve-mcps"]));
+    expect(argsFor("read-only")).toEqual(expect.arrayContaining(["--mode", "ask"]));
+    for (const mode of ["read-only", "ask", "accept-edits"] as const) {
+      expect(argsFor(mode)).not.toContain("--force");
+    }
+    // Every invocation must be explicitly headless and workspace-trusted.
+    for (const mode of ["read-only", "ask", "accept-edits", "full-auto"] as const) {
+      expect(argsFor(mode)).toEqual(expect.arrayContaining(["-p", "--trust"]));
+      expect(argsFor(mode).at(-1)).toBe("task");
+    }
+  });
+
+  it("builds resume with the = form so the prompt is never read as the chat id", () => {
+    const args = buildCursorArgs({
+      cwd: "/workspace",
+      prompt: "task",
+      permissionMode: "full-auto",
+      resume: "chat-9",
+      streamPartialOutput: true,
+    });
+    expect(args).toContain("--resume=chat-9");
+    expect(args).not.toContain("--resume");
+    expect(args.indexOf("--stream-partial-output")).toBe(3);
   });
 
   it("preserves unknown events and malformed NDJSON without crashing", async () => {
     const harness = createHarness();
-    const session = await createCursorAdapter(harness.runtime).createSession({
-      binaryPath: "/fake/bin/agent",
-      permissionMode: "full-auto",
-    });
+    const session = await startSession(harness);
     const turn = session.prompt("tolerate drift");
     const eventsPromise = collect(turn);
-    const child = harness.calls[0]?.child;
-    child?.sendLine('{"type": definitely-not-json}');
-    child?.sendJson({ type: "future_cursor_event", additive_field: { nested: true } });
-    child?.sendJson({ type: "result", subtype: "success", is_error: false, result: "still alive" });
+    const child = harness.child();
+    child.sendLine('{"type": definitely-not-json}');
+    child.sendLine("[1, 2, 3]");
+    child.sendJson({ type: "future_cursor_event", additive_field: { nested: true } });
+    child.sendJson({ type: "system", subtype: "compacted" });
+    child.sendJson({ type: "tool_call", subtype: "started", tool_call: { readToolCall: "not-an-object" } });
+    child.sendJson({ type: "assistant", message: { role: "assistant", content: [] } });
+    child.sendJson({ type: "result", subtype: "success", is_error: false, result: "still alive" });
 
     const result = await turn;
     const events = await eventsPromise;
@@ -377,11 +430,15 @@ describe("Cursor stream-json adapter", () => {
           raw: '{"type": definitely-not-json}',
         }),
         expect.objectContaining({ type: "unknown", raw: '{"type": definitely-not-json}' }),
+        expect.objectContaining({ type: "unknown", raw: [1, 2, 3] }),
         expect.objectContaining({
           type: "unknown",
           nativeType: "future_cursor_event",
           raw: { type: "future_cursor_event", additive_field: { nested: true } },
         }),
+        expect.objectContaining({ type: "unknown", nativeType: "system.compacted" }),
+        expect.objectContaining({ type: "unknown", nativeType: "tool_call.started" }),
+        expect.objectContaining({ type: "unknown", nativeType: "assistant" }),
       ]),
     );
     await session.close();
@@ -389,73 +446,201 @@ describe("Cursor stream-json adapter", () => {
 
   it("resumes subsequent one-process turns with the init session id", async () => {
     const harness = createHarness();
-    const session = await createCursorAdapter(harness.runtime).createSession({
-      binaryPath: "/fake/bin/agent",
-      cwd: "/workspace",
-      permissionMode: "full-auto",
-    });
+    const session = await startSession(harness, { cwd: "/workspace" });
 
     const first = session.prompt("first");
-    harness.calls[0]?.child.sendJson({
+    harness.child().sendJson({
       type: "system",
       subtype: "init",
       cwd: "/workspace",
       session_id: "captured-session",
     });
-    harness.calls[0]?.child.sendJson({ type: "result", subtype: "success", is_error: false, result: "one" });
+    harness.child().sendJson({ type: "result", subtype: "success", is_error: false, result: "one" });
     await first;
 
     const second = session.prompt("second");
     expect(harness.calls).toHaveLength(2);
-    expect(harness.calls[1]?.args).toContain("--resume");
-    const resumeIndex = harness.calls[1]?.args.indexOf("--resume") ?? -1;
-    expect(harness.calls[1]?.args[resumeIndex + 1]).toBe("captured-session");
-    harness.calls[1]?.child.sendJson({ type: "result", subtype: "success", is_error: false, result: "two" });
+    expect(harness.calls[1]?.args).toContain("--resume=captured-session");
+    harness.child(1).sendJson({ type: "result", subtype: "success", is_error: false, result: "two" });
     await second;
+    await session.close();
+  });
+
+  it("applies setModel and setPermissionMode to the next turn", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness, { cwd: "/workspace", model: "gpt-5" });
+
+    const first = session.prompt("first");
+    harness.child().sendJson({ type: "result", subtype: "success", is_error: false, result: "one" });
+    await first;
+    expect(harness.calls[0]?.args).toEqual(expect.arrayContaining(["--model", "gpt-5", "--force"]));
+
+    await session.setModel("composer-2.5");
+    await session.setPermissionMode("read-only");
+    const second = session.prompt("second");
+    const events = collect(second);
+    harness.child(1).sendJson({ type: "result", subtype: "success", is_error: false, result: "two" });
+    await second;
+
+    expect(harness.calls[1]?.args).toEqual(
+      expect.arrayContaining(["--model", "composer-2.5", "--mode", "ask"]),
+    );
+    expect(harness.calls[1]?.args).not.toContain("--force");
+    // The mode's caveat is re-stated because the mode changed, not repeated blindly.
+    expect(notices(await events)).toEqual([expect.stringContaining("not a security boundary")]);
+    await session.close();
+  });
+
+  it("reports every session option Cursor print mode cannot honor, once", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness, {
+      permissionMode: "ask",
+      onPermissionRequest: () => ({ behavior: "allow" }),
+      systemPrompt: "be terse",
+      mcpServers: [{ name: "docs", command: "docs-mcp" }],
+      reasoningEffort: "high",
+      providerOptions: { streamPartialOutput: true, thinking: "high" },
+    });
+
+    const first = session.prompt("first");
+    const firstEvents = collect(first);
+    harness.child().sendJson({ type: "result", subtype: "success", is_error: false, result: "one" });
+    await first;
+
+    expect(notices(await firstEvents)).toEqual([
+      expect.stringContaining("cannot request interactive approvals"),
+      expect.stringContaining("onPermissionRequest"),
+      expect.stringContaining("systemPrompt"),
+      expect.stringContaining("mcpServers"),
+      expect.stringContaining("reasoningEffort"),
+      expect.stringContaining("providerOptions thinking"),
+    ]);
+    // The recognized provider option still took effect.
+    expect(harness.calls[0]?.args).toContain("--stream-partial-output");
+
+    const second = session.prompt("second");
+    const secondEvents = collect(second);
+    harness.child(1).sendJson({ type: "result", subtype: "success", is_error: false, result: "two" });
+    await second;
+    expect(notices(await secondEvents)).toEqual([]);
+    await session.close();
+  });
+
+  it("warns when Cursor lands in another workspace or authenticates from elsewhere", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness, { cwd: "/workspace" });
+    const turn = session.prompt("check init");
+    const eventsPromise = collect(turn);
+    harness.child().sendJson({
+      type: "system",
+      subtype: "init",
+      cwd: "/somewhere/else",
+      apiKeySource: "env",
+      session_id: "s-1",
+    });
+    harness.child().sendJson({ type: "result", subtype: "success", is_error: false, result: "ok" });
+    await turn;
+
+    expect(notices(await eventsPromise)).toEqual([
+      expect.stringContaining("Cursor initialized in /somewhere/else"),
+      expect.stringContaining("authenticated from env"),
+    ]);
+    await session.close();
+  });
+
+  it("refuses a prompt Cursor would hand off to a Cloud Agent", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness);
+    await expect(session.prompt("  & ship this to the cloud")).rejects.toThrow(
+      "Cloud Agent handoff",
+    );
+    expect(harness.calls).toHaveLength(0);
+    await session.close();
+  });
+
+  it("reports an error result as a failed-but-complete turn", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness);
+    const turn = session.prompt("break something");
+    const eventsPromise = collect(turn);
+    harness.child().sendJson({
+      type: "result",
+      subtype: "error",
+      is_error: true,
+      result: "model refused the request",
+    });
+
+    const result = await turn;
+    expect(result.stopReason).toBe("error");
+    expect(await eventsPromise).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "notice",
+          level: "error",
+          message: "model refused the request",
+        }),
+      ]),
+    );
     await session.close();
   });
 
   it("kills the process group and completes an interrupted turn", async () => {
     const harness = createHarness();
-    const session = await createCursorAdapter(harness.runtime).createSession({
-      binaryPath: "/fake/bin/agent",
-      permissionMode: "full-auto",
-    });
+    const session = await startSession(harness);
     const turn = session.prompt("long task");
-    const child = harness.calls[0]?.child;
+    const child = harness.child();
 
     await turn.interrupt();
     const result = await turn;
-    expect(child?.signals).toEqual(["SIGTERM"]);
+    expect(child.signals).toEqual(["SIGTERM"]);
     expect(result.stopReason).toBe("interrupted");
     await session.close();
   });
 
-  it("routes an unexpected process exit through the backend-exit failure path", async () => {
+  it("escalates to SIGKILL when the process ignores SIGTERM", async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = createHarness();
+      const session = await startSession(harness);
+      session.prompt("stubborn task");
+      const child = harness.child();
+      child.ignoreTerm = true;
+
+      const closing = session.close();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(child.signals).toEqual(["SIGTERM", "SIGKILL"]);
+      await closing;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails the turn on an unexpected exit but keeps the session usable", async () => {
     const harness = createHarness();
-    const session = await createCursorAdapter(harness.runtime).createSession({
-      binaryPath: "/fake/bin/agent",
-      permissionMode: "full-auto",
-    });
+    const session = await startSession(harness);
     const turn = session.prompt("will fail");
     const eventsPromise = collect(turn);
-    const resultPromise = Promise.resolve(turn);
-    harness.calls[0]?.child.stderr.write("native failure");
-    harness.calls[0]?.child.exitUnexpectedly(7);
+    harness.child().stderr.write("native failure");
+    harness.child().exitUnexpectedly(7);
 
-    await expect(resultPromise).rejects.toThrow("Cursor exited with code 7 before a terminal result");
-    const events = await eventsPromise;
-    expect(events).toEqual(
+    await expect(Promise.resolve(turn)).rejects.toThrow(
+      "Cursor exited with code 7 before a terminal result",
+    );
+    expect(await eventsPromise).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           type: "session.error",
-          error: expect.objectContaining({
-            message: expect.stringContaining("native failure"),
-          }),
+          error: expect.objectContaining({ message: expect.stringContaining("native failure") }),
         }),
         expect.objectContaining({ type: "turn.failed" }),
       ]),
     );
+
+    // One process per turn: a crashed turn must not take the session with it.
+    const retry = session.prompt("try again");
+    harness.child(1).sendJson({ type: "result", subtype: "success", is_error: false, result: "recovered" });
+    expect((await retry).text).toBe("recovered");
+    await session.close();
   });
 
   it("detects version and side-effect-free auth status", async () => {
@@ -475,5 +660,17 @@ describe("Cursor stream-json adapter", () => {
       ["--version"],
       ["status", "--format", "json"],
     ]);
+  });
+
+  it("leaves auth undefined when `agent status` returns something unfamiliar", async () => {
+    const harness = createHarness({ authOutput: "not json at all" });
+    const status = await createCursorAdapter(harness.runtime).detect();
+    expect(status.authenticated).toBeUndefined();
+    expect(status.installed).toBe(true);
+
+    const loggedOut = createHarness({ authOutput: JSON.stringify({ status: "logged_out" }) });
+    const loggedOutStatus = await createCursorAdapter(loggedOut.runtime).detect();
+    expect(loggedOutStatus.authenticated).toBe(false);
+    expect(loggedOutStatus.notes).toEqual([expect.stringContaining("agent login")]);
   });
 });
