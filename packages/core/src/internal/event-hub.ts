@@ -44,6 +44,7 @@ export class EventHub {
     let done = this.#ended;
 
     const listener: Listener = (event) => {
+      if (done) return;
       if (event === END) {
         done = true;
       } else if (!options?.filter || options.filter(event)) {

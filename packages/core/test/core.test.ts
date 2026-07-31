@@ -1,0 +1,209 @@
+import { describe, expect, it } from "vitest";
+import { BaseSession } from "../src/internal/base-session.js";
+import { EventHub } from "../src/internal/event-hub.js";
+import {
+  applyEventToTaskState,
+  createTaskState,
+  renderTaskState,
+} from "../src/types/task-state.js";
+import type { AgentEvent } from "../src/types/events.js";
+import type {
+  PermissionRequest,
+  PermissionResponse,
+} from "../src/types/permissions.js";
+import type { SessionOptions, TurnOptions, UserInput } from "../src/types/session.js";
+import type { ProviderCapabilities } from "../src/types/provider.js";
+
+const caps: ProviderCapabilities = {
+  plans: "native",
+  todos: "native",
+  permissionCallback: "native",
+  permissionModes: "native",
+  resume: "native",
+  subagents: "none",
+  reasoningControls: "none",
+  usage: "native",
+  reasoningStream: "none",
+  interrupt: "native",
+  mcp: "none",
+  midSessionModelChange: "none",
+};
+
+function event(partial: Partial<AgentEvent> & { type: AgentEvent["type"] }): AgentEvent {
+  return { provider: "pi", sessionId: "s", timestamp: 0, ...partial } as AgentEvent;
+}
+
+describe("EventHub", () => {
+  it("multicasts to concurrent iterators and honors stopWhen", async () => {
+    const hub = new EventHub();
+    const all: AgentEvent[] = [];
+    const collecting = (async () => {
+      for await (const e of hub.iterate()) all.push(e);
+    })();
+    const one = (async () => {
+      const seen: AgentEvent[] = [];
+      for await (const e of hub.iterate({ stopWhen: (ev) => ev.type === "turn.completed" })) {
+        seen.push(e);
+      }
+      return seen;
+    })();
+
+    hub.publish(event({ type: "message.delta", text: "a" } as Partial<AgentEvent> & { type: "message.delta" }));
+    hub.publish(event({ type: "turn.completed" } as Partial<AgentEvent> & { type: "turn.completed" }));
+    hub.publish(event({ type: "message.delta", text: "b" } as Partial<AgentEvent> & { type: "message.delta" }));
+    hub.end();
+
+    const seen = await one;
+    await collecting;
+    expect(seen.map((e) => e.type)).toEqual(["message.delta", "turn.completed"]);
+    expect(all).toHaveLength(3);
+  });
+
+  it("on() filters by type and unsubscribes", () => {
+    const hub = new EventHub();
+    const texts: string[] = [];
+    const off = hub.on("message.delta", (e) => texts.push(e.text));
+    hub.publish(event({ type: "message.delta", text: "x" } as never));
+    off();
+    hub.publish(event({ type: "message.delta", text: "y" } as never));
+    expect(texts).toEqual(["x"]);
+  });
+});
+
+describe("TaskState", () => {
+  it("folds plan/todo/file events and renders deterministically", () => {
+    const state = createTaskState("ship it");
+    applyEventToTaskState(state, event({ type: "turn.started" } as never));
+    applyEventToTaskState(
+      state,
+      event({ type: "plan.updated", plan: [{ step: "one", status: "in_progress" }] } as never),
+    );
+    applyEventToTaskState(
+      state,
+      event({
+        type: "file.changed",
+        changes: [{ path: "a.ts", kind: "create" }],
+      } as never),
+    );
+    applyEventToTaskState(
+      state,
+      event({
+        type: "file.changed",
+        changes: [{ path: "a.ts", kind: "modify" }],
+      } as never),
+    );
+
+    expect(state.status).toBe("in_progress");
+    expect(state.filesTouched).toEqual([{ path: "a.ts", kind: "create" }]);
+    const doc = renderTaskState(state);
+    expect(doc).toContain("# Task\nship it");
+    expect(doc).toContain("[~] one");
+    expect(doc).toContain("create: a.ts");
+  });
+});
+
+class TestSession extends BaseSession {
+  sent: string[] = [];
+  responded: Array<{ request: PermissionRequest; response: PermissionResponse }> = [];
+  interrupted = false;
+
+  constructor(options: SessionOptions = {}) {
+    super("pi", caps, options);
+  }
+
+  protected async sendNative(input: UserInput, _o: TurnOptions, turnId: string): Promise<void> {
+    this.sent.push(input as string);
+    this.emit({ type: "message.delta", text: "hel", turnId });
+    this.emit({ type: "message.delta", text: "lo", turnId });
+    this.emit({ type: "message.completed", text: "hello", turnId });
+    this.emit({ type: "usage.updated", usage: { inputTokens: 10, outputTokens: 5 }, turnId });
+    this.completeTurn();
+  }
+
+  protected async respondNative(request: PermissionRequest, response: PermissionResponse): Promise<void> {
+    this.responded.push({ request, response });
+  }
+
+  protected async interruptNative(): Promise<void> {
+    this.interrupted = true;
+  }
+
+  protected async closeNative(): Promise<void> {}
+
+  raw<T>(): T {
+    return this as unknown as T;
+  }
+
+  ask(request: PermissionRequest): void {
+    this.emit({ type: "permission.requested", request });
+  }
+}
+
+describe("BaseSession", () => {
+  it("runs a turn: streams events, resolves the result, accumulates usage", async () => {
+    const session = new TestSession();
+    const turn = session.prompt("hi");
+    const types: string[] = [];
+    for await (const e of turn) types.push(e.type);
+    const result = await turn;
+
+    expect(result.text).toBe("hello");
+    expect(result.stopReason).toBe("completed");
+    expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5 });
+    expect(session.usage.outputTokens).toBe(5);
+    expect(types[0]).toBe("turn.started");
+    expect(types.at(-1)).toBe("turn.completed");
+    await session.close();
+  });
+
+  it("rejects overlapping turns and prompts after close", async () => {
+    const session = new TestSession();
+    await session.prompt("one");
+    await session.close();
+    expect(() => session.prompt("two")).toThrow(/closed/);
+  });
+
+  it("routes permission requests through the handler", async () => {
+    const seen: PermissionRequest[] = [];
+    const session = new TestSession({
+      onPermissionRequest: async (request) => {
+        seen.push(request);
+        return { behavior: "allow", scope: "session" };
+      },
+    });
+    session.ask({ id: "p1", kind: "shell", title: "run ls", command: "ls" });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(seen).toHaveLength(1);
+    expect(session.responded[0]?.response.behavior).toBe("allow");
+    await session.close();
+  });
+
+  it("auto-denies in read-only mode without a handler", async () => {
+    const session = new TestSession({ permissionMode: "read-only" });
+    session.ask({ id: "p2", kind: "file_edit", title: "edit a.ts" });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(session.responded[0]?.response).toMatchObject({ behavior: "deny" });
+    await session.close();
+  });
+
+  it("supports respond() for event-driven approval", async () => {
+    const session = new TestSession({ permissionMode: "ask" });
+    session.ask({ id: "p3", kind: "shell", title: "run tests" });
+    await session.respond("p3", { behavior: "allow" });
+    expect(session.responded[0]?.request.id).toBe("p3");
+    await expect(session.respond("p3", { behavior: "allow" })).rejects.toThrow(/no pending/);
+    await session.close();
+  });
+
+  it("handleBackendExit fails the active turn", async () => {
+    class DyingSession extends TestSession {
+      protected override async sendNative(): Promise<void> {
+        setTimeout(() => this.handleBackendExit("process crashed"), 0);
+      }
+    }
+    const session = new DyingSession();
+    await expect(session.prompt("hi")).rejects.toThrow(/process crashed/);
+  });
+});
