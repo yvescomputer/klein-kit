@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Readable, Writable } from "node:stream";
 import { BaseSession } from "../../internal/base-session.js";
+import { ProtocolError } from "../../errors.js";
 import type { FileChange, PlanStep, SubagentInfo, TodoItem, ToolKind } from "../../types/events.js";
 import type {
   PermissionKind,
@@ -91,10 +92,25 @@ export class ClaudeSession extends BaseSession {
   }
 
   override async setPermissionMode(mode: PermissionMode): Promise<void> {
-    await this.sendControlRequest({
-      subtype: "set_permission_mode",
-      mode: toClaudePermissionMode(mode),
-    });
+    try {
+      await this.sendControlRequest({
+        subtype: "set_permission_mode",
+        mode: toClaudePermissionMode(mode),
+      });
+    } catch (error) {
+      if (mode === "full-auto" && /dangerously-skip-permissions/i.test(String(error))) {
+        // CLI predates --allow-dangerously-skip-permissions at launch, or the
+        // session was spawned by an older klein-kit build without it.
+        throw new ProtocolError(
+          "claude",
+          "this Claude Code process cannot escalate to full-auto mid-session; " +
+            "start the session with permissionMode \"full-auto\" (or resume it: " +
+            "resumeSession({ provider: \"claude\", sessionId, permissionMode: \"full-auto\" }))",
+          error,
+        );
+      }
+      throw error;
+    }
     this.permissionMode = mode;
     this.emit({ type: "mode.changed", mode, raw: { mode } });
   }

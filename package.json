@@ -6,6 +6,7 @@
   "scripts": {
     "build": "pnpm -r --filter './packages/*' build",
     "cli": "pnpm --filter klein-kit-cli start --cwd ../..",
+    "demo-ui": "pnpm --filter demo-ui-app start",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test"
   },

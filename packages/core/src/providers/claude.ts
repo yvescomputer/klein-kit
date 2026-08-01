@@ -119,8 +119,11 @@ export function buildClaudeArgs(options: ClaudeSessionOptions): string[] {
   const permissionMode = options.permissionMode
     ?? (options.onPermissionRequest ? "ask" : "accept-edits");
   args.push("--permission-mode", toClaudePermissionMode(permissionMode));
-  // bypassPermissions is rejected unless the CLI is also told the risk is accepted.
-  if (permissionMode === "full-auto") args.push("--allow-dangerously-skip-permissions");
+  // Always keep bypassPermissions *reachable*: the CLI refuses to switch into
+  // it mid-session (setPermissionMode("full-auto")) unless launched with this
+  // flag. It only gates availability — enforcement follows the current mode,
+  // and the control channel that could escalate is klein-kit's own API.
+  args.push("--allow-dangerously-skip-permissions");
   return args;
 }
 

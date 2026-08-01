@@ -113,7 +113,9 @@ describe("Claude CLI setup", () => {
     // A handler implies "ask" even when no mode was named.
     const withHandler = buildClaudeArgs({ onPermissionRequest: () => ({ behavior: "allow" }) });
     expect(flagValue(withHandler, "--permission-mode")).toBe("default");
-    expect(withHandler).not.toContain("--allow-dangerously-skip-permissions");
+    // Reachability flag is always present so setPermissionMode("full-auto")
+    // works mid-session; the launch mode still governs enforcement.
+    expect(withHandler).toContain("--allow-dangerously-skip-permissions");
     expect(buildClaudeArgs({})).not.toContain("--resume");
   });
 
