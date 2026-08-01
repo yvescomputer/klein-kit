@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Protocol-native TypeScript clients for local coding agents: Codex App Server, Claude Agent SDK, OpenCode, Cursor, and Pi behind one unified session API.",
   "license": "MIT",
+  "author": "Yves Computer Company",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

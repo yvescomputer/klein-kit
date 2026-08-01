@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Cross-agent orchestration for klein-kit: task handoffs, DAG dependencies, reviewer loops, retries, and subagents across local coding agents.",
   "license": "MIT",
+  "author": "Yves Computer Company",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
