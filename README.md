@@ -43,6 +43,15 @@ const result = await turn; // { text, usage, filesChanged, stopReason }
 const id = session.nativeSessionId;
 ```
 
+### Message queueing
+
+Prompting a busy session never throws — the turn is queued and starts when its predecessors settle. `turn.queued` events, `session.queuedTurns`, and `session.cancelQueued(turnId)` give a UI everything it needs for a send-while-streaming input box; `turn.interrupt()` on a queued turn cancels just that turn.
+
+```ts
+const first = session.prompt("run the tests");
+const followUp = session.prompt("now fix whatever failed"); // queued, runs next
+```
+
 ### Protocol fidelity, not lowest common denominator
 
 Every backend message becomes a typed `AgentEvent` — plans, todos, tool calls with live output, file diffs, permission requests, reasoning streams, token/context usage — with the untouched native payload always on `event.raw`. Anything klein-kit can't classify still reaches you as an `unknown` event. Per-provider `capabilities` tell you at runtime what's native, emulated, or absent, and `session.raw()` hands you the underlying protocol client when you need provider-only features.

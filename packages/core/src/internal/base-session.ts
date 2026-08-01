@@ -12,6 +12,7 @@ import type {
 import type { ProviderCapabilities, ProviderId } from "../types/provider.js";
 import type {
   AgentSession,
+  QueuedTurn,
   SessionOptions,
   StopReason,
   Turn,
@@ -35,6 +36,12 @@ interface ActiveTurn {
   usage: Usage | undefined;
 }
 
+interface PendingTurn {
+  turnId: string;
+  input: UserInput;
+  options: TurnOptions;
+}
+
 /**
  * Shared session machinery for all adapters: event fan-out, task-state and
  * usage folding, turn lifecycle, and permission plumbing. Adapters implement
@@ -54,6 +61,7 @@ export abstract class BaseSession implements AgentSession {
   protected permissionMode: PermissionMode;
 
   #activeTurn: ActiveTurn | undefined;
+  #queue: PendingTurn[] = [];
   #pendingPermissions = new Map<string, PermissionRequest>();
   #closed = false;
 
@@ -126,6 +134,7 @@ export abstract class BaseSession implements AgentSession {
       ...(extra?.raw !== undefined ? { raw: extra.raw } : {}),
     };
     this.emit({ type: "turn.completed", result, turnId: turn.id });
+    this.#startNext();
   }
 
   /** Finish the active turn with an error. */
@@ -138,19 +147,14 @@ export abstract class BaseSession implements AgentSession {
       error: code !== undefined ? { message, code } : { message },
       turnId: turn.id,
     });
+    this.#startNext();
   }
 
   // ---- AgentSession -------------------------------------------------------
 
   prompt(input: UserInput, options: TurnOptions = {}): Turn {
     if (this.#closed) throw new SessionClosedError(this.provider);
-    if (this.#activeTurn) {
-      throw new Error(
-        "a turn is already running on this session — await it or interrupt() first",
-      );
-    }
     const turnId = randomUUID();
-    this.#activeTurn = { id: turnId, finalText: "", filesChanged: [], usage: undefined };
 
     const iterator = this.hub.iterate({
       filter: (event) => event.turnId === turnId || event.type === "session.error",
@@ -176,18 +180,57 @@ export abstract class BaseSession implements AgentSession {
       };
     });
 
-    this.emit({ type: "turn.started", turnId });
-    void this.sendNative(input, options, turnId).catch((error: unknown) => {
-      this.failTurn(error instanceof Error ? error.message : String(error));
-    });
+    if (this.#activeTurn) {
+      this.#queue.push({ turnId, input, options });
+      this.emit({ type: "turn.queued", position: this.#queue.length, turnId });
+    } else {
+      this.#beginTurn(turnId, input, options);
+    }
 
     const session = this;
     return {
       turnId,
       [Symbol.asyncIterator]: () => iterator,
       then: (onFulfilled, onRejected) => result.then(onFulfilled, onRejected),
-      interrupt: () => session.interrupt(),
+      interrupt: async () => {
+        if (!session.cancelQueued(turnId) && session.#activeTurn?.id === turnId) {
+          await session.interrupt();
+        }
+      },
     };
+  }
+
+  get queuedTurns(): readonly QueuedTurn[] {
+    return this.#queue.map(({ turnId, input }) => ({ turnId, input }));
+  }
+
+  cancelQueued(turnId: string): boolean {
+    const index = this.#queue.findIndex((turn) => turn.turnId === turnId);
+    if (index < 0) return false;
+    this.#queue.splice(index, 1);
+    this.emit({
+      type: "turn.failed",
+      error: { message: "canceled while queued", code: "QUEUE_CANCELED" },
+      turnId,
+    });
+    return true;
+  }
+
+  #beginTurn(turnId: string, input: UserInput, options: TurnOptions): void {
+    this.#activeTurn = { id: turnId, finalText: "", filesChanged: [], usage: undefined };
+    this.emit({ type: "turn.started", turnId });
+    void this.sendNative(input, options, turnId).catch((error: unknown) => {
+      this.failTurn(error instanceof Error ? error.message : String(error));
+    });
+  }
+
+  /** Start the next queued turn once the current one has fully settled. */
+  #startNext(): void {
+    queueMicrotask(() => {
+      if (this.#closed || this.#activeTurn) return;
+      const next = this.#queue.shift();
+      if (next) this.#beginTurn(next.turnId, next.input, next.options);
+    });
   }
 
   async respond(requestId: string, response: PermissionResponse): Promise<void> {
@@ -229,8 +272,9 @@ export abstract class BaseSession implements AgentSession {
     try {
       await this.closeNative();
     } finally {
-      // Settle a still-active turn so awaited prompts never hang on close.
+      // Settle the active turn and every queued one so no awaited prompt hangs.
       this.failTurn("session closed before turn completed");
+      this.#failQueued("session closed before turn started");
       this.emit({ type: "session.ended", reason: "closed" });
       this.hub.end();
     }
@@ -246,8 +290,15 @@ export abstract class BaseSession implements AgentSession {
     this.#closed = true;
     if (error) this.emit({ type: "session.error", error: { message: error } });
     this.failTurn(error ?? "backend exited");
+    this.#failQueued(error ?? "backend exited");
     this.emit({ type: "session.ended", reason: error ? "error" : "exit" });
     this.hub.end();
+  }
+
+  #failQueued(message: string): void {
+    for (const { turnId } of this.#queue.splice(0)) {
+      this.emit({ type: "turn.failed", error: { message, code: "QUEUE_CANCELED" }, turnId });
+    }
   }
 
   // ---- permissions --------------------------------------------------------

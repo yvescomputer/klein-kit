@@ -76,7 +76,8 @@ export interface SessionOptions {
 }
 
 /**
- * A running turn: iterate it for this turn's events, await it for the result.
+ * A running or queued turn: iterate it for this turn's events, await it for
+ * the result.
  *
  * ```ts
  * const turn = session.prompt("fix the failing test");
@@ -86,7 +87,17 @@ export interface SessionOptions {
  */
 export interface Turn extends AsyncIterable<AgentEvent>, PromiseLike<TurnResult> {
   readonly turnId: string;
+  /**
+   * Stop this turn: a running turn is interrupted natively; a still-queued
+   * turn is removed from the queue (its result rejects).
+   */
   interrupt(): Promise<void>;
+}
+
+/** A turn waiting in the session's queue. */
+export interface QueuedTurn {
+  turnId: string;
+  input: UserInput;
 }
 
 /**
@@ -107,8 +118,22 @@ export interface AgentSession extends AsyncIterable<AgentEvent> {
   /** Latest cumulative usage snapshot. */
   readonly usage: Usage;
 
-  /** Send user input; returns immediately with a streaming {@link Turn}. */
+  /**
+   * Send user input; returns immediately with a streaming {@link Turn}.
+   * If a turn is already running, the new turn is queued (a `turn.queued`
+   * event fires) and starts automatically when its predecessors settle —
+   * prompting a busy session never throws.
+   */
   prompt(input: UserInput, options?: TurnOptions): Turn;
+
+  /** Turns waiting behind the active one, in start order. */
+  readonly queuedTurns: readonly QueuedTurn[];
+
+  /**
+   * Remove a queued turn before it starts; its result rejects. Returns false
+   * when the turn is not in the queue (already started, finished, or unknown).
+   */
+  cancelQueued(turnId: string): boolean;
 
   /** Answer a pending permission request by id (alternative to the callback). */
   respond(requestId: string, response: PermissionResponse): Promise<void>;

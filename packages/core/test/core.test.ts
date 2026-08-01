@@ -133,6 +133,9 @@ class TestSession extends BaseSession {
 
   protected async sendNative(input: UserInput, _o: TurnOptions, turnId: string): Promise<void> {
     this.sent.push(input as string);
+    // Real backends answer asynchronously; without this, turns complete
+    // synchronously inside prompt() and queueing is unobservable.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     this.emit({ type: "message.delta", text: "hel", turnId });
     this.emit({ type: "message.delta", text: "lo", turnId });
     this.emit({ type: "message.completed", text: "hello", turnId });
@@ -176,11 +179,74 @@ describe("BaseSession", () => {
     await session.close();
   });
 
-  it("rejects overlapping turns and prompts after close", async () => {
+  it("rejects prompts after close", async () => {
     const session = new TestSession();
     await session.prompt("one");
     await session.close();
     expect(() => session.prompt("two")).toThrow(/closed/);
+  });
+
+  it("queues a prompt sent while a turn is running and runs turns in order", async () => {
+    const session = new TestSession();
+    const events: Array<{ type: string; turnId?: string }> = [];
+    session.on("turn.queued", (e) => events.push({ type: e.type, turnId: e.turnId }));
+    session.on("turn.started", (e) => events.push({ type: e.type, turnId: e.turnId }));
+
+    const first = session.prompt("one");
+    const second = session.prompt("two");
+    expect(session.queuedTurns).toEqual([{ turnId: second.turnId, input: "two" }]);
+
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1.text).toBe("hello");
+    expect(r2.text).toBe("hello");
+    expect(session.sent).toEqual(["one", "two"]);
+    expect(session.queuedTurns).toEqual([]);
+    expect(events).toEqual([
+      { type: "turn.started", turnId: first.turnId },
+      { type: "turn.queued", turnId: second.turnId },
+      { type: "turn.started", turnId: second.turnId },
+    ]);
+    await session.close();
+  });
+
+  it("cancelQueued removes only the targeted turn; the rest still run", async () => {
+    const session = new TestSession();
+    const first = session.prompt("one");
+    const second = session.prompt("two");
+    const third = session.prompt("three");
+
+    expect(session.cancelQueued(second.turnId)).toBe(true);
+    expect(session.cancelQueued(second.turnId)).toBe(false);
+    await expect(second).rejects.toThrow(/canceled while queued/);
+
+    await expect(first).resolves.toMatchObject({ text: "hello" });
+    await expect(third).resolves.toMatchObject({ text: "hello" });
+    expect(session.sent).toEqual(["one", "three"]);
+    await session.close();
+  });
+
+  it("turn.interrupt() on a queued turn cancels it without touching the active turn", async () => {
+    const session = new TestSession();
+    const first = session.prompt("one");
+    const second = session.prompt("two");
+    await second.interrupt();
+
+    await expect(second).rejects.toThrow(/canceled while queued/);
+    await expect(first).resolves.toMatchObject({ text: "hello" });
+    expect(session.interrupted).toBe(false);
+    await session.close();
+  });
+
+  it("close() settles queued turns too", async () => {
+    class SilentSession extends TestSession {
+      protected override async sendNative(): Promise<void> {}
+    }
+    const session = new SilentSession();
+    const active = session.prompt("one");
+    const queued = session.prompt("two");
+    await session.close();
+    await expect(active).rejects.toThrow(/session closed/);
+    await expect(queued).rejects.toThrow(/session closed before turn started/);
   });
 
   it("routes permission requests through the handler", async () => {

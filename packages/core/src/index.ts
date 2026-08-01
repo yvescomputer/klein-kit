@@ -53,6 +53,7 @@ export type {
 
 export type {
   AgentSession,
+  QueuedTurn,
   SessionOptions,
   Turn,
   TurnOptions,

@@ -91,6 +91,7 @@ export type AgentEvent =
   | (EventBase & { type: "session.ended"; reason: "closed" | "exit" | "error" })
   | (EventBase & { type: "session.error"; error: ErrorInfo })
   | (EventBase & { type: "turn.started" })
+  | (EventBase & { type: "turn.queued"; position: number })
   | (EventBase & { type: "turn.completed"; result: TurnResult })
   | (EventBase & { type: "turn.failed"; error: ErrorInfo })
   | (EventBase & { type: "message.delta"; text: string })
