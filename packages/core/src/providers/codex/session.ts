@@ -346,8 +346,11 @@ export class CodexSession extends BaseSession {
         return;
       }
       case "turn/started":
+        // BaseSession already emitted turn.started when prompt() began; a
+        // second lifecycle event would double-count turns. Keep the native
+        // frame observable without duplicating the lifecycle.
         this.#nativeTurnId = stringValue(objectOrEmpty(params["turn"])["id"]) ?? this.#nativeTurnId;
-        this.emit({ type: "turn.started", raw: message });
+        this.emit({ type: "unknown", nativeType: "turn/started", raw: message });
         return;
       case "turn/completed": {
         const turn = objectOrEmpty(params["turn"]);
