@@ -35,6 +35,8 @@ export interface StartSessionResult {
   cwd: string;
   historyId: string;
   transcript: TranscriptMessage[];
+  /** Whether the provider supports changing model mid-session. */
+  modelChangeSupported: boolean;
 }
 
 /** Event envelope pushed from main to renderer. `raw` is stripped before IPC. */
@@ -51,6 +53,7 @@ export interface KleinApi {
   interrupt(sessionId: string): Promise<void>;
   closeSession(sessionId: string): Promise<void>;
   setPermissionMode(sessionId: string, mode: PermissionMode): Promise<void>;
+  setModel(sessionId: string, model: string): Promise<void>;
   respondPermission(
     sessionId: string,
     requestId: string,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUp, Check, ChevronDown, Eye, Hand, PencilLine, Zap } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, Cpu, Eye, Hand, PencilLine, Zap } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import type { PermissionMode } from "@klein-kit/core";
+import type { PermissionMode, ProviderId } from "@klein-kit/core";
 
 const MULTILINE_HEIGHT_THRESHOLD = 58;
 const COMPACT_FIT_BUFFER = 32;
@@ -36,6 +36,25 @@ const MODES: [ModeOption, ...ModeOption[]] = [
   },
 ];
 
+/** Close an open popover on Escape or on any pointer press outside `wrapRef`. */
+function useDismiss(open: boolean, wrapRef: React.RefObject<HTMLElement>, close: () => void) {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") close();
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (!wrapRef.current?.contains(event.target as Node)) close();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [open, wrapRef, close]);
+}
+
 function ModeMenu({
   mode,
   onModeChange,
@@ -48,21 +67,7 @@ function ModeMenu({
   const active = MODES.find((option) => option.value === mode) ?? MODES[0];
   const ActiveIcon = active.icon;
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("pointerdown", onPointerDown);
-    };
-  }, [open]);
+  useDismiss(open, wrapRef, useCallback(() => setOpen(false), []));
 
   return (
     <div className="mode-wrap" ref={wrapRef}>
@@ -109,18 +114,104 @@ function ModeMenu({
   );
 }
 
+// The valid model set is account-dependent and shifts with provider releases,
+// so these are suggestions, not an enum — the custom row takes any id.
+const MODEL_SUGGESTIONS: Partial<Record<ProviderId, string[]>> = {
+  claude: ["opus", "sonnet", "haiku"],
+  codex: ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
+  cursor: ["auto-smart", "composer-2.5", "gpt-5"],
+  pi: ["openai-codex/gpt-5.5", "anthropic/claude-sonnet-4-5"],
+};
+
+function ModelMenu({
+  provider,
+  model,
+  onModelChange,
+}: {
+  provider: ProviderId;
+  model: string | null;
+  onModelChange: (model: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [custom, setCustom] = useState("");
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useDismiss(open, wrapRef, useCallback(() => setOpen(false), []));
+
+  const choose = (next: string) => {
+    onModelChange(next);
+    setCustom("");
+    setOpen(false);
+  };
+
+  return (
+    <div className="mode-wrap" ref={wrapRef}>
+      <button
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        aria-label={`Model: ${model ?? "provider default"}`}
+        className="mode-trigger"
+        onClick={() => setOpen((current) => !current)}
+      >
+        <Cpu size={13} strokeWidth={2} />
+        <span className="model-trigger-label">{model ?? "Model"}</span>
+        <ChevronDown className="mode-caret" size={12} />
+      </button>
+      {open && (
+        <div className="mode-menu model-menu" role="listbox">
+          {(MODEL_SUGGESTIONS[provider] ?? []).map((option) => {
+            const selected = option === model;
+            return (
+              <button
+                aria-selected={selected}
+                className="mode-option"
+                data-selected={selected ? "true" : "false"}
+                key={option}
+                role="option"
+                onClick={() => choose(option)}
+              >
+                <span className="mode-option-text">
+                  <span className="mode-option-label">{option}</span>
+                </span>
+                {selected && <Check className="mode-option-check" size={14} strokeWidth={2.5} />}
+              </button>
+            );
+          })}
+          <input
+            className="model-input"
+            placeholder="Custom model id…"
+            value={custom}
+            onChange={(event) => setCustom(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && custom.trim()) choose(custom.trim());
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function Composer({
   running,
   mode,
+  provider,
+  model,
+  modelChangeSupported,
   onSend,
   onInterrupt,
   onModeChange,
+  onModelChange,
 }: {
   running: boolean;
   mode: PermissionMode;
+  provider: ProviderId;
+  model: string | null;
+  modelChangeSupported: boolean;
   onSend: (text: string) => void;
   onInterrupt: () => void;
   onModeChange: (mode: PermissionMode) => void;
+  onModelChange: (model: string) => void;
 }) {
   const [value, setValue] = useState("");
   const [multiline, setMultiline] = useState(false);
@@ -209,6 +300,9 @@ export function Composer({
           <div className="pearl-controls">
             <div className="pearl-leading" ref={leadingRef}>
               <ModeMenu mode={mode} onModeChange={onModeChange} />
+              {modelChangeSupported && (
+                <ModelMenu model={model} provider={provider} onModelChange={onModelChange} />
+              )}
             </div>
             <div className="pearl-trailing" ref={trailingRef}>
               {running ? (

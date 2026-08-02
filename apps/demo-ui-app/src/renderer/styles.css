@@ -769,6 +769,10 @@ button {
   position: relative;
 }
 
+.pearl-leading {
+  gap: 2px;
+}
+
 .pearl-trailing {
   gap: 4px;
   justify-content: flex-end;
@@ -891,6 +895,32 @@ button {
   color: var(--foreground);
   flex: none;
   margin-top: 2px;
+}
+
+.model-trigger-label {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-menu {
+  width: 232px;
+}
+
+.model-input {
+  background: var(--faint);
+  border: none;
+  border-radius: 10px;
+  color: var(--foreground);
+  font-size: 12px;
+  margin-top: 2px;
+  outline: none;
+  padding: 8px 9px;
+  width: 100%;
+}
+
+.model-input::placeholder {
+  color: var(--muted);
 }
 
 .send-button {

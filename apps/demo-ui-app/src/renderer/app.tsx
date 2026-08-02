@@ -20,6 +20,7 @@ interface ActiveSession {
   provider: ProviderId;
   cwd: string;
   historyId: string;
+  modelChangeSupported: boolean;
 }
 
 function seedTimeline(transcript: TranscriptMessage[]): TimelineItem[] {
@@ -54,6 +55,8 @@ export function App() {
   const [starting, setStarting] = useState<ProviderId | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
   const [mode, setMode] = useState<PermissionMode>("ask");
+  // null = provider default, until a model.changed event names the real one.
+  const [model, setModel] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
 
@@ -61,12 +64,23 @@ export function App() {
   sessionRef.current = session;
   const modeRef = useRef<PermissionMode>(mode);
   modeRef.current = mode;
+  const modelRef = useRef<string | null>(model);
+  modelRef.current = model;
+  // Resolved model per session id. session.started often arrives before
+  // startSession() resolves, so start() reads the map to catch up.
+  const modelBySession = useRef(new Map<string, string>());
   const threadRef = useRef<HTMLDivElement>(null);
   const pinnedToBottom = useRef(true);
 
   useEffect(() => {
     if (new URLSearchParams(window.location.search).has("fixture")) {
-      setSession({ sessionId: "fixture", provider: "claude", cwd: "~/Dev/demo", historyId: "fixture" });
+      setSession({
+        sessionId: "fixture",
+        provider: "claude",
+        cwd: "~/Dev/demo",
+        historyId: "fixture",
+        modelChangeSupported: true,
+      });
       setItems(fixtureItems());
       setRunning(true);
     }
@@ -79,8 +93,17 @@ export function App() {
 
   useEffect(() => {
     return window.klein.onEvent(({ sessionId, event }) => {
+      if (
+        (event.type === "session.started" || event.type === "model.changed") &&
+        event.model !== undefined
+      ) {
+        modelBySession.current.set(sessionId, event.model);
+      }
       if (sessionRef.current?.sessionId !== sessionId) return;
       setItems((current) => applyEvent(current, event));
+      if (event.type === "session.started" || event.type === "model.changed") {
+        setModel(modelBySession.current.get(sessionId) ?? null);
+      }
       if (event.type === "turn.started") setRunning(true);
       if (
         event.type === "turn.completed" ||
@@ -104,6 +127,7 @@ export function App() {
       setStartError(null);
       try {
         if (sessionRef.current) {
+          modelBySession.current.delete(sessionRef.current.sessionId);
           void window.klein.closeSession(sessionRef.current.sessionId);
         }
         const request = historyId !== undefined ? { provider, cwd, historyId } : { provider, cwd };
@@ -111,12 +135,18 @@ export function App() {
         setItems(seedTimeline(result.transcript));
         setRunning(false);
         setMode("ask");
-        setSession({
+        setModel(modelBySession.current.get(result.sessionId) ?? null);
+        const next: ActiveSession = {
           sessionId: result.sessionId,
           provider: result.provider,
           cwd: result.cwd,
           historyId: result.historyId,
-        });
+          modelChangeSupported: result.modelChangeSupported,
+        };
+        setSession(next);
+        // Update the ref now: events for the new session can arrive before
+        // the re-render that would otherwise refresh it.
+        sessionRef.current = next;
         pinnedToBottom.current = true;
       } catch (error) {
         setSession(null);
@@ -189,6 +219,27 @@ export function App() {
     setMode(next);
     void window.klein.setPermissionMode(current.sessionId, next).catch((error: unknown) => {
       setMode(previous);
+      setItems((existing) => [
+        ...existing,
+        {
+          kind: "notice",
+          id: nextId(),
+          level: "warning",
+          message: error instanceof Error ? error.message : String(error),
+        },
+      ]);
+    });
+  }, []);
+
+  const changeModel = useCallback((next: string) => {
+    const current = sessionRef.current;
+    if (!current) return;
+    const previous = modelRef.current;
+    setModel(next);
+    void window.klein.setModel(current.sessionId, next).catch((error: unknown) => {
+      // A newer selection or a different session supersedes this failure.
+      if (sessionRef.current?.sessionId !== current.sessionId || modelRef.current !== next) return;
+      setModel(previous);
       setItems((existing) => [
         ...existing,
         {
@@ -277,12 +328,16 @@ export function App() {
           </div>
           <Composer
             mode={mode}
+            model={model}
+            modelChangeSupported={session.modelChangeSupported}
+            provider={session.provider}
             running={running}
             onInterrupt={() => {
               const current = sessionRef.current;
               if (current) void window.klein.interrupt(current.sessionId);
             }}
             onModeChange={changeMode}
+            onModelChange={changeModel}
             onSend={send}
           />
         </div>

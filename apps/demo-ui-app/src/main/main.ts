@@ -111,7 +111,14 @@ async function startSession(request: StartSessionRequest): Promise<StartSessionR
     }
   })();
 
-  return { sessionId: session.id, provider, cwd, historyId, transcript: entry.transcript };
+  return {
+    sessionId: session.id,
+    provider,
+    cwd,
+    historyId,
+    transcript: entry.transcript,
+    modelChangeSupported: session.capabilities.midSessionModelChange !== "none",
+  };
 }
 
 function requireLive(sessionId: string): Live {
@@ -155,6 +162,12 @@ function registerIpc(): void {
     "session:set-mode",
     (_event, { sessionId, mode }: { sessionId: string; mode: PermissionMode }) =>
       requireLive(sessionId).session.setPermissionMode(mode),
+  );
+
+  ipcMain.handle(
+    "session:set-model",
+    (_event, { sessionId, model }: { sessionId: string; model: string }) =>
+      requireLive(sessionId).session.setModel(model),
   );
 
   ipcMain.handle(

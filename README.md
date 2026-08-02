@@ -98,4 +98,19 @@ Inside the interactive CLI, use `/switch claude` (or any installed provider) to 
 
 ## Status
 
-Early. Protocol research for each provider lives in `docs/research/` — each adapter is built against that contract, with fixture-based tests that replay recorded protocol traffic. The Cursor adapter is the most defensive of the five (headless Cursor churns fastest); OpenCode is pinned behaviorally to v1.3.0 quirks documented in research.
+Early (0.1). Protocol research for each provider lives in `docs/research/` — each adapter is built against that contract, with fixture-based tests that replay recorded protocol traffic, plus a live smoke suite (`pnpm --filter klein-kit-reference smoke`).
+
+| Provider | Built against | Live-verified end to end |
+|---|---|---|
+| codex | 0.146.0 | ✅ turn, tools, usage, resume |
+| claude | 2.1.220 | ✅ incl. permission round-trip |
+| pi | latest | ✅ incl. permission gate |
+| opencode | 1.3.0 | protocol verified; end-to-end pending a configured model provider |
+| cursor | docs only | ⚠️ **experimental — never run against the real binary** |
+
+Known limits for 0.1:
+
+- **macOS/Linux only.** Windows spawn/kill paths are untested.
+- **`full-auto` maps to each backend's bypass mode** (e.g. Claude's `bypassPermissions`, Codex `approval_policy: never`). Only expose it in trusted contexts.
+- Codex's `ask` mode inherits its sandbox semantics: in-workspace file edits are auto-approved natively and won't reach your permission handler; shell commands outside the sandbox will.
+- Provider CLIs churn. Adapters emit anything unrecognized as `unknown` events rather than breaking, but pin the CLI versions above for best results.
