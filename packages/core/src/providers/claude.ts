@@ -9,8 +9,7 @@ import { ClaudeSession, toClaudePermissionMode } from "./claude/protocol.js";
 
 export const CLAUDE_CAPABILITIES: ProviderCapabilities = {
   // ExitPlanMode supplies native plan text; normalization into status-bearing steps is parsed.
-  plans: "emulated",
-  todos: "native",
+  checklist: "native",
   permissionCallback: "native",
   permissionModes: "native",
   resume: "native",

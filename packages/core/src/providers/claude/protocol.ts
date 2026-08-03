@@ -3,7 +3,7 @@ import type { Readable, Writable } from "node:stream";
 import { BaseSession } from "../../internal/base-session.js";
 import { terminateProcessTree, type TerminableProcess } from "../../internal/process.js";
 import { ProtocolError } from "../../errors.js";
-import type { FileChange, PlanStep, SubagentInfo, TodoItem, ToolKind } from "../../types/events.js";
+import type { ChecklistItem, FileChange, SubagentInfo, ToolKind } from "../../types/events.js";
 import type {
   PermissionKind,
   PermissionMode,
@@ -59,7 +59,7 @@ export class ClaudeSession extends BaseSession {
   readonly #subagents = new Map<string, SubagentInfo>();
   /** task_started bridges the task id used by task events to the Agent tool_use id. */
   readonly #subagentToolByTaskId = new Map<string, string>();
-  readonly #tasks = new Map<string, TodoItem>();
+  readonly #tasks = new Map<string, ChecklistItem>();
   readonly #ready: Promise<void>;
   #stdoutBuffer = "";
   #stderrTail = "";
@@ -426,7 +426,9 @@ export class ClaudeSession extends BaseSession {
     switch (name) {
       case "TodoWrite": {
         const todos = todosFromArray(input["todos"]);
-        if (Array.isArray(input["todos"])) this.emit({ type: "todo.updated", todos, raw: message });
+        if (Array.isArray(input["todos"])) {
+          this.emit({ type: "checklist.updated", items: todos, source: "todo", raw: message });
+        }
         break;
       }
       case "TaskCreate":
@@ -719,7 +721,9 @@ export class ClaudeSession extends BaseSession {
     switch (tool.name) {
       case "TodoWrite": {
         const todos = todosFromArray(result["newTodos"] ?? result["todos"]);
-        if (todos.length > 0) this.emit({ type: "todo.updated", todos, raw });
+        if (todos.length > 0) {
+          this.emit({ type: "checklist.updated", items: todos, source: "todo", raw });
+        }
         return;
       }
       case "TaskCreate": {
@@ -768,12 +772,19 @@ export class ClaudeSession extends BaseSession {
   }
 
   #emitTasks(raw: Record<string, unknown>): void {
-    this.emit({ type: "todo.updated", todos: [...this.#tasks.values()], raw });
+    this.emit({
+      type: "checklist.updated",
+      items: [...this.#tasks.values()],
+      source: "todo",
+      raw,
+    });
   }
 
   #emitPlan(value: unknown, raw: Record<string, unknown>): void {
     const plan = planFromUnknown(value);
-    if (plan.length > 0) this.emit({ type: "plan.updated", plan, raw });
+    if (plan.length > 0) {
+      this.emit({ type: "checklist.updated", items: plan, source: "plan", raw });
+    }
   }
 }
 
@@ -882,8 +893,8 @@ function errorTextForResult(message: Record<string, unknown>): string {
   return terminalReason ? `Claude turn failed: ${terminalReason}` : "Claude turn failed";
 }
 
-function todosFromArray(value: unknown): TodoItem[] {
-  const todos: TodoItem[] = [];
+function todosFromArray(value: unknown): ChecklistItem[] {
+  const todos: ChecklistItem[] = [];
   for (const item of arrayValue(value)) {
     if (!isRecord(item)) continue;
     const text = stringValue(item["content"] ?? item["subject"] ?? item["text"]);
@@ -896,31 +907,31 @@ function todosFromArray(value: unknown): TodoItem[] {
 }
 
 /** ExitPlanMode delivers markdown, but older/agent variants deliver step arrays. */
-function planFromUnknown(value: unknown): PlanStep[] {
+function planFromUnknown(value: unknown): ChecklistItem[] {
   if (Array.isArray(value)) {
     return value.flatMap((item) => {
-      if (typeof item === "string") return [{ step: item, status: "pending" as const }];
+      if (typeof item === "string") return [{ text: item, status: "pending" as const }];
       if (!isRecord(item)) return [];
-      const step = stringValue(item["step"] ?? item["text"] ?? item["content"]);
-      if (!step) return [];
-      return [{ step, status: normalizeStatus(item["status"]) ?? "pending" }];
+      const text = stringValue(item["step"] ?? item["text"] ?? item["content"]);
+      if (!text) return [];
+      return [{ text, status: normalizeStatus(item["status"]) ?? "pending" }];
     });
   }
   if (typeof value !== "string" || !value.trim()) return [];
-  const steps: PlanStep[] = [];
+  const steps: ChecklistItem[] = [];
   for (const line of value.split(/\r?\n/)) {
     const match = line.match(/^\s*(?:[-*]|\d+[.)])\s+(?:\[([ xX~])\]\s*)?(.+?)\s*$/);
     if (!match?.[2]) continue;
     const marker = match[1];
     steps.push({
-      step: match[2],
+      text: match[2],
       status: marker?.toLowerCase() === "x" ? "completed" : marker === "~" ? "in_progress" : "pending",
     });
   }
-  return steps.length > 0 ? steps : [{ step: value.trim(), status: "pending" }];
+  return steps.length > 0 ? steps : [{ text: value.trim(), status: "pending" }];
 }
 
-function normalizeStatus(value: unknown): TodoItem["status"] | undefined {
+function normalizeStatus(value: unknown): ChecklistItem["status"] | undefined {
   if (value === "pending" || value === "in_progress" || value === "completed") return value;
   return undefined;
 }

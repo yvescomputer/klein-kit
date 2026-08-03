@@ -1,4 +1,4 @@
-import type { AgentEvent, FileChange, PlanStep, TodoItem } from "./events.js";
+import type { AgentEvent, ChecklistItem, ChecklistItemStatus, FileChange } from "./events.js";
 import type { ProviderId } from "./provider.js";
 
 /**
@@ -12,8 +12,8 @@ export interface TaskState {
   /** What the task is trying to achieve. Set by the caller, refined by agents. */
   goal: string;
   status: "pending" | "in_progress" | "blocked" | "completed" | "failed";
-  plan: PlanStep[];
-  todos: TodoItem[];
+  /** The agent's own checklist, replaced wholesale by each update. */
+  checklist: ChecklistItem[];
   /** Notable decisions made along the way, newest last. */
   decisions: string[];
   /** Questions a later agent (or the user) still needs to answer. */
@@ -38,8 +38,7 @@ export function createTaskState(goal: string): TaskState {
   return {
     goal,
     status: "pending",
-    plan: [],
-    todos: [],
+    checklist: [],
     decisions: [],
     openQuestions: [],
     filesTouched: [],
@@ -56,11 +55,8 @@ export function applyEventToTaskState(state: TaskState, event: AgentEvent): Task
     case "turn.started":
       if (state.status === "pending") state.status = "in_progress";
       break;
-    case "plan.updated":
-      state.plan = event.plan;
-      break;
-    case "todo.updated":
-      state.todos = event.todos;
+    case "checklist.updated":
+      state.checklist = event.items;
       break;
     case "file.changed":
       for (const change of event.changes) upsertFileChange(state.filesTouched, change);
@@ -101,13 +97,9 @@ export function renderTaskState(state: TaskState): string {
       lines.push(`- ${h.role} (${h.provider})${summary}`);
     }
   }
-  if (state.plan.length > 0) {
-    lines.push("\n## Plan");
-    for (const step of state.plan) lines.push(`- [${marker(step.status)}] ${step.step}`);
-  }
-  if (state.todos.length > 0) {
-    lines.push("\n## Todos");
-    for (const todo of state.todos) lines.push(`- [${marker(todo.status)}] ${todo.text}`);
+  if (state.checklist.length > 0) {
+    lines.push("\n## Checklist");
+    for (const item of state.checklist) lines.push(`- [${marker(item.status)}] ${item.text}`);
   }
   if (state.decisions.length > 0) {
     lines.push("\n## Decisions");
@@ -124,6 +116,6 @@ export function renderTaskState(state: TaskState): string {
   return lines.join("\n");
 }
 
-function marker(status: PlanStep["status"]): string {
+function marker(status: ChecklistItemStatus): string {
   return status === "completed" ? "x" : status === "in_progress" ? "~" : " ";
 }

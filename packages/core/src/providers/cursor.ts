@@ -20,8 +20,7 @@ import { isRecord, translateCursorEvent, type CursorRecord } from "./cursor/prot
  * project allow/deny files are deliberately never rewritten.
  */
 export const cursorCapabilities: ProviderCapabilities = {
-  plans: "none",
-  todos: "none",
+  checklist: "none",
   permissionCallback: "none",
   permissionModes: "emulated",
   resume: "native",

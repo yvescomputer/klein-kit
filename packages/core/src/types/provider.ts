@@ -39,10 +39,8 @@ export type Support = "native" | "emulated" | "none";
  * throw {@link CapabilityUnsupportedError}.
  */
 export interface ProviderCapabilities {
-  /** Structured plan updates (step list with statuses). */
-  plans: Support;
-  /** Structured todo-list updates. */
-  todos: Support;
+  /** Structured task checklist (plan or todo list, whichever the provider has). */
+  checklist: Support;
   /** Per-request permission interception (not just preset modes). */
   permissionCallback: Support;
   /** Preset permission modes. */

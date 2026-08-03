@@ -4,9 +4,8 @@ import type {
   FileChange,
   PermissionRequest,
   PermissionResponse,
-  PlanStep,
+  ChecklistItem,
   RateLimit,
-  TodoItem,
   ToolInvocation,
   Usage,
 } from "@klein-kit/core";
@@ -34,8 +33,7 @@ export interface Message {
 export interface SessionSnapshot {
   status: SessionStatus;
   messages: Message[];
-  plan: PlanStep[];
-  todos: TodoItem[];
+  checklist: ChecklistItem[];
   /** Approval requests awaiting a decision. */
   permissions: PermissionRequest[];
   usage: Usage;
@@ -50,8 +48,7 @@ export interface SessionSnapshot {
 const EMPTY: SessionSnapshot = {
   status: "idle",
   messages: [],
-  plan: [],
-  todos: [],
+  checklist: [],
   permissions: [],
   usage: {},
   limits: [],
@@ -164,11 +161,8 @@ export class SessionStore {
       case "reasoning.delta":
         this.#patch({ messages: appendReasoning(snapshot.messages, event.turnId, event.text) });
         break;
-      case "plan.updated":
-        this.#patch({ plan: event.plan });
-        break;
-      case "todo.updated":
-        this.#patch({ todos: event.todos });
+      case "checklist.updated":
+        this.#patch({ checklist: event.items });
         break;
       case "tool.started":
         this.#patch({

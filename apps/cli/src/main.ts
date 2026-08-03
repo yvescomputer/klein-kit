@@ -226,16 +226,9 @@ function render(event: AgentEvent, state: RenderState): void {
     case "reasoning.delta":
       stdout.write(paint("dim", event.text));
       break;
-    case "plan.updated":
-      stdout.write(`\n${paint("yellow", "Plan")}\n`);
-      for (const item of event.plan) {
-        const marker = item.status === "completed" ? paint("green", "✓") : item.status === "in_progress" ? paint("yellow", "◆") : paint("dim", "○");
-        stdout.write(`  ${marker} ${item.step}\n`);
-      }
-      break;
-    case "todo.updated":
-      stdout.write(`\n${paint("yellow", "Todos")}\n`);
-      for (const item of event.todos) {
+    case "checklist.updated":
+      stdout.write(`\n${paint("yellow", event.source === "plan" ? "Plan" : "Todos")}\n`);
+      for (const item of event.items) {
         const marker = item.status === "completed" ? paint("green", "✓") : item.status === "in_progress" ? paint("yellow", "◆") : paint("dim", "○");
         stdout.write(`  ${marker} ${item.text}\n`);
       }

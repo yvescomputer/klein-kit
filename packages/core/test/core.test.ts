@@ -15,8 +15,7 @@ import type { SessionOptions, TurnOptions, UserInput } from "../src/types/sessio
 import type { ProviderCapabilities } from "../src/types/provider.js";
 
 const caps: ProviderCapabilities = {
-  plans: "native",
-  todos: "native",
+  checklist: "native",
   permissionCallback: "native",
   permissionModes: "native",
   resume: "native",
@@ -96,7 +95,11 @@ describe("TaskState", () => {
     applyEventToTaskState(state, event({ type: "turn.started" } as never));
     applyEventToTaskState(
       state,
-      event({ type: "plan.updated", plan: [{ step: "one", status: "in_progress" }] } as never),
+      event({
+        type: "checklist.updated",
+        source: "plan",
+        items: [{ text: "one", status: "in_progress" }],
+      } as never),
     );
     applyEventToTaskState(
       state,

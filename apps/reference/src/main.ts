@@ -68,11 +68,11 @@ function render(event: AgentEvent): void {
     case "reasoning.delta":
       process.stdout.write(`\x1b[2m${event.text}\x1b[0m`);
       break;
-    case "plan.updated":
-      console.log("\n[plan]", event.plan.map((p) => `${p.status === "completed" ? "✓" : "·"} ${p.step}`).join(" | "));
-      break;
-    case "todo.updated":
-      console.log("\n[todos]", event.todos.map((t) => `${t.status === "completed" ? "✓" : "·"} ${t.text}`).join(" | "));
+    case "checklist.updated":
+      console.log(
+        `\n[${event.source}]`,
+        event.items.map((i) => `${i.status === "completed" ? "✓" : "·"} ${i.text}`).join(" | "),
+      );
       break;
     case "tool.started":
       console.log(`\n[tool:${event.tool.kind}] ${event.tool.title ?? event.tool.name}`);

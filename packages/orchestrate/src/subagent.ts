@@ -62,7 +62,9 @@ export async function runSubagent(options: SubagentOptions): Promise<SubagentRes
     return {
       provider: options.provider,
       result,
-      taskState: state.plan.length || state.filesTouched.length ? state : createTaskState(options.task),
+      taskState: state.checklist.length || state.filesTouched.length
+        ? state
+        : createTaskState(options.task),
       ...(session.nativeSessionId !== undefined
         ? { nativeSessionId: session.nativeSessionId }
         : {}),

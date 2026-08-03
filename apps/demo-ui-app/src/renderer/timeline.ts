@@ -1,7 +1,7 @@
 import type {
   AgentEvent,
   PermissionRequest,
-  PlanStepStatus,
+  ChecklistItemStatus,
   ToolKind,
 } from "@klein-kit/core";
 
@@ -33,7 +33,7 @@ export type TimelineItem =
       startedAt: number;
       endedAt?: number;
     }
-  | { kind: "plan"; id: string; steps: { text: string; status: PlanStepStatus }[] }
+  | { kind: "plan"; id: string; steps: { text: string; status: ChecklistItemStatus }[] }
   | { kind: "permission"; id: string; request: PermissionRequest; resolved?: "allow" | "deny" }
   | { kind: "notice"; id: string; level: "info" | "warning" | "error"; message: string };
 
@@ -177,12 +177,8 @@ export function applyEvent(items: TimelineItem[], event: AgentEvent): TimelineIt
           (item) => ({ ...item, status: event.outcome, endedAt: event.timestamp }),
         ) ?? items
       );
-    case "plan.updated":
-    case "todo.updated": {
-      const steps =
-        event.type === "plan.updated"
-          ? event.plan.map((step) => ({ text: step.step, status: step.status }))
-          : event.todos.map((todo) => ({ text: todo.text, status: todo.status }));
+    case "checklist.updated": {
+      const steps = event.items.map((item) => ({ text: item.text, status: item.status }));
       return (
         updateLast(items, "plan", () => true, (item) => ({ ...item, steps })) ??
         [...items, { kind: "plan", id: nextId(), steps }]

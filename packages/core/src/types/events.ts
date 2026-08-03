@@ -18,18 +18,21 @@ export interface EventBase {
   raw?: unknown;
 }
 
-export type PlanStepStatus = "pending" | "in_progress" | "completed";
+export type ChecklistItemStatus = "pending" | "in_progress" | "completed";
 
-export interface PlanStep {
-  step: string;
-  status: PlanStepStatus;
-}
-
-export interface TodoItem {
+export interface ChecklistItem {
+  /** Stable id when the provider supplies one; absent for plan-style lists. */
   id?: string;
   text: string;
-  status: PlanStepStatus;
+  status: ChecklistItemStatus;
 }
+
+/**
+ * Which native mechanism produced a checklist. Providers ship exactly one of
+ * these — Codex a plan, OpenCode a todo list, Claude either — so klein-kit
+ * normalizes them to one event and records the origin here.
+ */
+export type ChecklistSource = "plan" | "todo";
 
 /** Broad classification of a tool invocation; `name` keeps the native name. */
 export type ToolKind =
@@ -113,8 +116,12 @@ export type AgentEvent =
   | (EventBase & { type: "turn.diff"; diff: string })
   /** Current rate-limit state; sparse provider pushes arrive pre-merged. */
   | (EventBase & { type: "limits.updated"; limits: RateLimit[] })
-  | (EventBase & { type: "plan.updated"; plan: PlanStep[] })
-  | (EventBase & { type: "todo.updated"; todos: TodoItem[] })
+  /** The task checklist, in full — providers resend the whole list, never a delta. */
+  | (EventBase & {
+      type: "checklist.updated";
+      items: ChecklistItem[];
+      source: ChecklistSource;
+    })
   | (EventBase & { type: "tool.started"; tool: ToolInvocation })
   | (EventBase & { type: "tool.output"; toolId: string; chunk: string })
   | (EventBase & {

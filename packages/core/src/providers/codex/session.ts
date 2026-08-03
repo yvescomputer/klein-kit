@@ -1,5 +1,5 @@
 import { BaseSession } from "../../internal/base-session.js";
-import type { FileChange, PlanStep, RateLimit, ToolInvocation } from "../../types/events.js";
+import type { ChecklistItem, FileChange, RateLimit, ToolInvocation } from "../../types/events.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../../types/permissions.js";
 import type { ProviderCapabilities } from "../../types/provider.js";
 import type { McpServerConfig, SessionOptions, TurnOptions, UserInput } from "../../types/session.js";
@@ -390,7 +390,12 @@ export class CodexSession extends BaseSession {
         return;
       case "turn/plan/updated":
         // Always the full list, never a delta — replace rather than merge.
-        this.emit({ type: "plan.updated", plan: planSteps(params["plan"]), raw: message });
+        this.emit({
+          type: "checklist.updated",
+          items: planSteps(params["plan"]),
+          source: "plan",
+          raw: message,
+        });
         return;
       case "item/commandExecution/outputDelta":
       case "item/fileChange/outputDelta": {
@@ -744,13 +749,13 @@ function fileChanges(value: unknown): FileChange[] {
   });
 }
 
-function planSteps(value: unknown): PlanStep[] {
+function planSteps(value: unknown): ChecklistItem[] {
   return arrayValue(value).flatMap((entry) => {
     if (!isObject(entry)) return [];
     const step = stringValue(entry["step"]);
     const status = stringValue(entry["status"]);
     if (!step || (status !== "pending" && status !== "inProgress" && status !== "completed")) return [];
-    return [{ step, status: status === "inProgress" ? "in_progress" as const : status }];
+    return [{ text: step, status: status === "inProgress" ? "in_progress" as const : status }];
   });
 }
 

@@ -1,4 +1,4 @@
-import type { AgentEvent, FileChange, SubagentInfo, TodoItem, ToolKind } from "../../types/events.js";
+import type { AgentEvent, ChecklistItem, FileChange, SubagentInfo, ToolKind } from "../../types/events.js";
 import type {
   PermissionKind,
   PermissionMode,
@@ -555,10 +555,10 @@ function translateSessionError(
 
 function todoEvent(value: unknown, raw: unknown): TranslatedOpencodeEvent {
   const todos = Array.isArray(value) ? value.map(todoItem).filter(isDefined) : [];
-  return { type: "todo.updated", todos, raw };
+  return { type: "checklist.updated", items: todos, source: "todo", raw };
 }
 
-function todoItem(value: unknown): TodoItem | undefined {
+function todoItem(value: unknown): ChecklistItem | undefined {
   if (!isRecord(value)) return undefined;
   const text = stringValue(value["content"]) ?? stringValue(value["text"]);
   if (!text) return undefined;

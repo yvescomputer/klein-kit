@@ -14,7 +14,7 @@ import { useAgentSession } from "../src/useAgentSession.js";
 import { useProviders } from "../src/useProviders.js";
 
 const capabilities: ProviderCapabilities = {
-  plans: "native", todos: "native", permissionCallback: "native", permissionModes: "native",
+  checklist: "native", permissionCallback: "native", permissionModes: "native",
   resume: "native", subagents: "none", reasoningControls: "none", usage: "native",
   reasoningStream: "native", interrupt: "native", mcp: "none", midSessionModelChange: "none",
 };

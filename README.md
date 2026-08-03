@@ -10,9 +10,9 @@ Think AI SDK, but for local agent CLIs: no API keys, no cloud proxy. Each adapte
 
 | Package | What it is |
 |---|---|
-| `@klein-kit/core` | Protocol-native clients: unified sessions, streaming events, permissions, plans/todos, usage, resume. Zero runtime dependencies. |
+| `@klein-kit/core` | Protocol-native clients: unified sessions, streaming events, permissions, checklists, usage, resume. Zero runtime dependencies. |
 | `@klein-kit/orchestrate` | Cross-agent workflows: DAG dependencies, task-state handoffs, reviewer loops, verify/repair (CI repair), conflict reconciliation, subagents on every provider. |
-| `@klein-kit/react` | React hooks: stream local coding-agent sessions, permissions, plans, todos, and cross-agent workflows into your UI. |
+| `@klein-kit/react` | React hooks: stream local coding-agent sessions, permissions, checklists, and cross-agent workflows into your UI. |
 
 ## Quick start
 
@@ -35,7 +35,7 @@ const turn = session.prompt("Fix the failing test in src/auth.ts");
 for await (const event of turn) {
   switch (event.type) {
     case "message.delta":   process.stdout.write(event.text); break;
-    case "plan.updated":    renderPlan(event.plan); break;
+    case "checklist.updated": renderChecklist(event.items); break;
     case "tool.started":    console.log(`→ ${event.tool.name}`); break;
     case "usage.updated":   showContextMeter(event.usage); break;
   }
@@ -57,7 +57,7 @@ const followUp = session.prompt("now fix whatever failed"); // queued, runs next
 
 ### Protocol fidelity, not lowest common denominator
 
-Every backend message becomes a typed `AgentEvent` — plans, todos, tool calls with live output, file diffs, permission requests, reasoning streams, token/context usage — with the untouched native payload always on `event.raw`. Anything klein-kit can't classify still reaches you as an `unknown` event. Per-provider `capabilities` tell you at runtime what's native, emulated, or absent, and `session.raw()` hands you the underlying protocol client when you need provider-only features.
+Every backend message becomes a typed `AgentEvent` — checklists, tool calls with live output, file diffs, permission requests, reasoning streams, token/context usage — with the untouched native payload always on `event.raw`. Providers ship one checklist mechanism each (Codex a plan, OpenCode a todo list, Claude either), so all of them arrive as a single `checklist.updated` event carrying `source: "plan" | "todo"` — one subscription renders every provider. Anything klein-kit can't classify still reaches you as an `unknown` event. Per-provider `capabilities` tell you at runtime what's native, emulated, or absent, and `session.raw()` hands you the underlying protocol client when you need provider-only features.
 
 ### Cross-agent workflows
 

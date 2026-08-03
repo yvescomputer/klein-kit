@@ -1,6 +1,6 @@
 # @klein-kit/react
 
-**React hooks for [klein-kit](https://github.com/yvescomputer/klein-kit).** Stream local coding-agent sessions — Codex, Claude Code, OpenCode, Cursor, Pi — straight into your UI: messages, tool runs, plans, todos, approval prompts, token usage, and cross-agent workflows.
+**React hooks for [klein-kit](https://github.com/yvescomputer/klein-kit).** Stream local coding-agent sessions — Codex, Claude Code, OpenCode, Cursor, Pi — straight into your UI: messages, tool runs, checklists, approval prompts, token usage, and cross-agent workflows.
 
 ```bash
 npm install @klein-kit/react @klein-kit/core react
@@ -40,7 +40,7 @@ function Chat() {
 
 ## Hooks
 
-**`useAgentSession(options)`** — creates a session on mount, closes it on unmount, and folds the event stream into render-ready state: `messages` (with nested `tools` carrying live output), `plan`, `todos`, `permissions`, `usage`, `limits`, `filesChanged`, `diff`, `queued`, `status`, `error`. Actions: `send`, `respond`, `interrupt`, `cancelQueued`, `clear`. Pass `resume` to continue a persisted session, `enabled: false` to defer creation, or `onPermissionRequest` to decide approvals in code instead of prompting.
+**`useAgentSession(options)`** — creates a session on mount, closes it on unmount, and folds the event stream into render-ready state: `messages` (with nested `tools` carrying live output), `checklist`, `permissions`, `usage`, `limits`, `filesChanged`, `diff`, `queued`, `status`, `error`. Actions: `send`, `respond`, `interrupt`, `cancelQueued`, `clear`. Pass `resume` to continue a persisted session, `enabled: false` to defer creation, or `onPermissionRequest` to decide approvals in code instead of prompting.
 
 **`useProviders(only?)`** — side-effect-free probe of what's installed and logged in; `available` is the list you'd put in a picker.
 

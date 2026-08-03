@@ -479,7 +479,9 @@ describe("Claude stream-json translation", () => {
     await turn;
     await nextTick();
 
-    const snapshots = events.filter((event) => event.type === "todo.updated").map((event) => event.todos);
+    const snapshots = events
+      .filter((event) => event.type === "checklist.updated")
+      .map((event) => event.items);
     // The optimistic entry is re-keyed once TaskCreate's result reveals the real id.
     expect(snapshots[0]).toEqual([{ id: "tc-1", text: "write tests", status: "pending" }]);
     expect(snapshots[1]).toEqual([{ id: "1", text: "write tests", status: "pending" }]);
@@ -488,7 +490,7 @@ describe("Claude stream-json translation", () => {
       { id: "1", text: "write tests", status: "completed" },
       { id: "2", text: "run CI", status: "pending" },
     ]);
-    expect(session.taskState.todos).toEqual(snapshots.at(-1));
+    expect(session.taskState.checklist).toEqual(snapshots.at(-1));
 
     await session.close();
   });
@@ -520,7 +522,9 @@ describe("Claude stream-json translation", () => {
     await turn;
     await nextTick();
 
-    const snapshots = events.filter((event) => event.type === "todo.updated").map((event) => event.todos);
+    const snapshots = events
+      .filter((event) => event.type === "checklist.updated")
+      .map((event) => event.items);
     expect(snapshots).toEqual([
       [{ text: "legacy task", status: "in_progress" }],
       [{ text: "legacy task", status: "completed" }],
@@ -581,14 +585,15 @@ describe("Claude stream-json translation", () => {
       }),
     }));
     expect(events).toContainEqual(expect.objectContaining({
-      type: "plan.updated",
-      plan: [
-        { step: "Inspect", status: "completed" },
-        { step: "Implement", status: "in_progress" },
-        { step: "Ship", status: "pending" },
+      type: "checklist.updated",
+      source: "plan",
+      items: [
+        { text: "Inspect", status: "completed" },
+        { text: "Implement", status: "in_progress" },
+        { text: "Ship", status: "pending" },
       ],
     }));
-    expect(session.taskState.plan).toHaveLength(3);
+    expect(session.taskState.checklist).toHaveLength(3);
 
     await session.close();
   });

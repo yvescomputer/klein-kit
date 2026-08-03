@@ -291,8 +291,9 @@ describe("Codex App Server adapter", () => {
       ],
     });
     expect(events.some((event) => event.type === "reasoning.delta" && event.text === "Checking")).toBe(true);
-    expect(events.find((event) => event.type === "plan.updated")).toMatchObject({
-      plan: [{ step: "Inspect", status: "in_progress" }, { step: "Edit", status: "pending" }],
+    expect(events.find((event) => event.type === "checklist.updated")).toMatchObject({
+      source: "plan",
+      items: [{ text: "Inspect", status: "in_progress" }, { text: "Edit", status: "pending" }],
     });
     expect(events.filter((event) => event.type === "tool.started").map((event) => event.tool.kind)).toEqual([
       "shell", "file_edit", "mcp", "web",

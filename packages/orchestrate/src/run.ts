@@ -329,8 +329,7 @@ class Runner {
   /** Fold a finished session's task view into the shared document. */
   #mergeSessionState(stepId: string, session: AgentSession, turn: TurnResult): void {
     const local = session.taskState;
-    if (local.plan.length > 0) this.#taskState.plan = local.plan;
-    if (local.todos.length > 0) this.#taskState.todos = local.todos;
+    if (local.checklist.length > 0) this.#taskState.checklist = local.checklist;
     const files = this.#stepFiles.get(stepId) ?? new Set<string>();
     for (const change of [...local.filesTouched, ...turn.filesChanged]) {
       files.add(change.path);

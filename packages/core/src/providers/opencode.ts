@@ -32,8 +32,7 @@ const EVENT_STREAM_RETRY_DELAY_MS = 250;
 const SERVER_READY_TIMEOUT_MS = 60_000;
 
 const capabilities: ProviderCapabilities = {
-  plans: "none",
-  todos: "native",
+  checklist: "native",
   permissionCallback: "native",
   permissionModes: "native",
   resume: "native",

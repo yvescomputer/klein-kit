@@ -20,7 +20,7 @@ for await (const event of turn) {
 const { text, usage, filesChanged } = await turn;
 ```
 
-- **Protocol-native fidelity** — plans, todos, tool calls with live output, file diffs, permission requests, reasoning streams, token/context usage, all as typed events with the untouched native payload on `event.raw`. Unclassifiable messages surface as `unknown` events, never dropped.
+- **Protocol-native fidelity** — checklists (a provider's plan or todo list, normalized to one `checklist.updated` event), tool calls with live output, file diffs, permission requests, reasoning streams, token/context usage, all as typed events with the untouched native payload on `event.raw`. Unclassifiable messages surface as `unknown` events, never dropped.
 - **Permissions** — preset modes (`read-only` / `ask` / `accept-edits` / `full-auto`) plus a callback carrying the full native request.
 - **Sessions that survive restarts** — `session.nativeSessionId` + `resumeSession()` use each backend's own persistence.
 - **Message queueing** — prompting a busy session queues the turn; inspect and cancel via `queuedTurns` / `cancelQueued`.

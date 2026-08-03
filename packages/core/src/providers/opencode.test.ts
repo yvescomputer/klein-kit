@@ -287,7 +287,12 @@ describe("OpenCode protocol translation", () => {
       },
     });
     expect(translateOpencodeEvent(todo, state).events).toEqual(expect.arrayContaining([
-      { type: "todo.updated", todos: [{ text: "Implement", status: "in_progress" }], raw: todo },
+      {
+        type: "checklist.updated",
+        source: "todo",
+        items: [{ text: "Implement", status: "in_progress" }],
+        raw: todo,
+      },
     ]));
   });
 
