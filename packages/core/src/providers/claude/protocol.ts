@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import type { ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { BaseSession } from "../../internal/base-session.js";
+import { terminateProcessTree } from "../../internal/process.js";
 import { ProtocolError } from "../../errors.js";
 import type { FileChange, PlanStep, SubagentInfo, TodoItem, ToolKind } from "../../types/events.js";
 import type {
@@ -240,7 +242,9 @@ export class ClaudeSession extends BaseSession {
     this.#closing = true;
     this.#rejectControls(new Error("Claude session closed"));
     if (!this.#child.stdin.destroyed) this.#child.stdin.end();
-    if (!this.#child.killed) this.#child.kill("SIGTERM");
+    // `killed` only means a signal was requested; it does not prove the child
+    // or its descendants exited, so always run the process-tree backstop.
+    await terminateProcessTree(this.#child as unknown as ChildProcess);
   }
 
   // ---- process plumbing ----------------------------------------------------

@@ -1,0 +1,260 @@
+import { spawn } from "node:child_process";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { extname } from "node:path";
+import { currentPlatform, environmentValue, isWindows } from "./platform.js";
+
+export interface ProcessRuntime {
+  platform: NodeJS.Platform;
+  env: NodeJS.ProcessEnv;
+  spawn(command: string, args: string[], options: SpawnOptions): ChildProcess;
+  kill(pid: number, signal: NodeJS.Signals): void;
+}
+
+export interface SpawnPlan {
+  command: string;
+  args: string[];
+  options: SpawnOptions;
+}
+
+const defaultRuntime: ProcessRuntime = {
+  platform: currentPlatform.platform,
+  env: currentPlatform.env,
+  spawn(command, args, options) {
+    return spawn(command, args, options);
+  },
+  kill(pid, signal) {
+    process.kill(pid, signal);
+  },
+};
+
+const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
+
+/**
+ * Build a shell-free spawn plan. Windows batch shims are routed through
+ * cmd.exe because CreateProcess cannot execute them directly; every argument
+ * is escaped before it reaches cmd's parser. PowerShell launchers use -File,
+ * keeping user-controlled values out of a command string entirely.
+ */
+export function prepareSpawn(
+  binary: string,
+  args: readonly string[],
+  options: SpawnOptions,
+  runtime: Pick<ProcessRuntime, "platform" | "env"> = defaultRuntime,
+): SpawnPlan {
+  if (!isWindows(runtime.platform)) {
+    return { command: binary, args: [...args], options };
+  }
+
+  const extension = extname(binary).toLowerCase();
+  if (extension === ".cmd" || extension === ".bat") {
+    const commandLine = [
+      escapeCmdCommand(binary),
+      ...args.map((argument) => escapeCmdArgument(argument, true)),
+    ].join(" ");
+    return {
+      command: environmentValue(runtime.env, "COMSPEC", runtime.platform) ?? "cmd.exe",
+      args: ["/d", "/s", "/c", `"${commandLine}"`],
+      options: { ...options, windowsVerbatimArguments: true },
+    };
+  }
+
+  if (extension === ".ps1") {
+    return {
+      command: environmentValue(runtime.env, "POWERSHELL_EXE", runtime.platform)
+        ?? "powershell.exe",
+      args: [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        binary,
+        ...args,
+      ],
+      options,
+    };
+  }
+
+  return { command: binary, args: [...args], options };
+}
+
+/** Spawn one long-lived CLI in its own POSIX process group. */
+export function spawnAgentProcess(
+  binary: string,
+  args: readonly string[],
+  options: SpawnOptions,
+  runtime: ProcessRuntime = defaultRuntime,
+): ChildProcess {
+  const plan = prepareSpawn(binary, args, {
+    ...options,
+    detached: !isWindows(runtime.platform),
+  }, runtime);
+  return runtime.spawn(plan.command, plan.args, plan.options);
+}
+
+export interface CommandResult {
+  stdout: string;
+  stderr: string;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+}
+
+/** Run a CLI command without a shell and collect its output. */
+export function runCommand(
+  binary: string,
+  args: readonly string[],
+  options: { env?: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number } = {},
+  runtime: ProcessRuntime = defaultRuntime,
+): Promise<CommandResult | undefined> {
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawnAgentProcess(binary, args, {
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        env: options.env ?? runtime.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      }, runtime);
+    } catch {
+      resolve(undefined);
+      return;
+    }
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let timeout: NodeJS.Timeout | undefined;
+    const finish = (result: CommandResult | undefined): void => {
+      if (settled) return;
+      settled = true;
+      if (timeout !== undefined) clearTimeout(timeout);
+      resolve(result);
+    };
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string | Buffer) => { stdout += chunk.toString(); });
+    child.stderr?.on("data", (chunk: string | Buffer) => { stderr += chunk.toString(); });
+    child.once("error", () => finish(undefined));
+    child.once("close", (code, signal) => finish({ stdout, stderr, code, signal }));
+    timeout = options.timeoutMs === undefined
+      ? undefined
+      : setTimeout(() => {
+          void terminateProcessTree(child, {}, runtime).then(() => finish(undefined));
+        }, options.timeoutMs);
+    timeout?.unref?.();
+  });
+}
+
+export interface TerminationOptions {
+  graceMs?: number;
+  killGraceMs?: number;
+}
+
+/** Terminate a CLI and every descendant without invoking an interpolating shell. */
+export async function terminateProcessTree(
+  child: ChildProcess,
+  options: TerminationOptions = {},
+  runtime: ProcessRuntime = defaultRuntime,
+): Promise<void> {
+  if (hasExited(child)) return;
+
+  if (isWindows(runtime.platform)) {
+    if (child.pid === undefined) {
+      safeChildKill(child, "SIGKILL");
+      return;
+    }
+    if (!(await runTaskkill(child.pid, runtime))) safeChildKill(child, "SIGKILL");
+    return;
+  }
+
+  signalPosixTree(child, "SIGTERM", runtime);
+  if (await waitForExit(child, options.graceMs ?? 1_000)) return;
+  signalPosixTree(child, "SIGKILL", runtime);
+  await waitForExit(child, options.killGraceMs ?? 250);
+}
+
+function escapeCmdCommand(command: string): string {
+  return command.replace(CMD_META, "^$1");
+}
+
+/** Windows CRT quoting followed by cmd metacharacter escaping. */
+function escapeCmdArgument(value: string, doubleEscapeMeta: boolean): string {
+  let argument = value.replace(/(\\*)"/g, "$1$1\\\"");
+  argument = argument.replace(/(\\*)$/, "$1$1");
+  argument = `"${argument}"`;
+  argument = argument.replace(CMD_META, "^$1");
+  if (doubleEscapeMeta) argument = argument.replace(CMD_META, "^$1");
+  return argument;
+}
+
+function runTaskkill(pid: number, runtime: ProcessRuntime): Promise<boolean> {
+  return new Promise((resolve) => {
+    let killer: ChildProcess;
+    try {
+      killer = runtime.spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+    } catch {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    const done = (): void => {
+      if (settled) return;
+      settled = true;
+      resolve(true);
+    };
+    killer.once("error", done);
+    killer.once("close", done);
+  });
+}
+
+function signalPosixTree(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  runtime: ProcessRuntime,
+): void {
+  if (child.pid !== undefined) {
+    try {
+      runtime.kill(-child.pid, signal);
+      return;
+    } catch {
+      // A provider override may not have created a process group; fall back.
+    }
+  }
+  safeChildKill(child, signal);
+}
+
+function safeChildKill(child: ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    child.kill(signal);
+  } catch {
+    // The process may have exited between the liveness check and signal.
+  }
+}
+
+function hasExited(child: ChildProcess): boolean {
+  return (child.exitCode !== undefined && child.exitCode !== null)
+    || (child.signalCode !== undefined && child.signalCode !== null);
+}
+
+function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (hasExited(child)) return Promise.resolve(true);
+  if (typeof child.once !== "function" || typeof child.off !== "function") {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    const done = (exited: boolean): void => {
+      clearTimeout(timeout);
+      child.off("exit", onExit);
+      child.off("close", onExit);
+      resolve(exited);
+    };
+    const onExit = (): void => done(true);
+    const timeout = setTimeout(() => done(false), timeoutMs);
+    timeout.unref?.();
+    child.once("exit", onExit);
+    child.once("close", onExit);
+  });
+}

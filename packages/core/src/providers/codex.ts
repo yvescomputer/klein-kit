@@ -1,7 +1,7 @@
-import { execFile } from "node:child_process";
 import type { ProviderAdapter } from "../adapter.js";
 import type { ProviderCapabilities } from "../types/provider.js";
 import { ProviderNotInstalledError } from "../errors.js";
+import { runCommand } from "../internal/process.js";
 import { probe, which } from "../internal/which.js";
 import { CodexJsonRpcClient } from "./codex/protocol.js";
 import { CodexSession } from "./codex/session.js";
@@ -62,22 +62,20 @@ export function createCodexAdapter(): ProviderAdapter {
 }
 
 function detectAuth(binary: string): Promise<{ authenticated?: boolean; method?: string }> {
-  return new Promise((resolve) => {
-    execFile(binary, ["login", "status"], { timeout: 10_000, env: process.env }, (error, stdout, stderr) => {
-      const output = `${stdout}\n${stderr}`.trim();
+  return runCommand(binary, ["login", "status"], { timeoutMs: 10_000, env: process.env })
+    .then((result) => {
+      if (!result) return {};
+      const output = `${result.stdout}\n${result.stderr}`.trim();
       const methodMatch = output.match(/logged in using\s+(.+)/i);
-      if (!error) {
-        resolve({
+      if (result.code === 0) {
+        return {
           authenticated: true,
           ...(methodMatch?.[1] ? { method: methodMatch[1].trim().toLowerCase() } : {}),
-        });
-        return;
+        };
       }
       if (/not logged in|not authenticated|login required/i.test(output)) {
-        resolve({ authenticated: false });
-        return;
+        return { authenticated: false };
       }
-      resolve({});
+      return {};
     });
-  });
 }

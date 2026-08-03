@@ -1,6 +1,7 @@
-import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import type { ProviderAdapter } from "../adapter.js";
 import { ProviderNotInstalledError } from "../errors.js";
+import { spawnAgentProcess } from "../internal/process.js";
 import { probe, which } from "../internal/which.js";
 import type { ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import type { SessionOptions } from "../types/session.js";
@@ -84,12 +85,16 @@ export function createClaudeAdapter(): ProviderAdapter {
         );
       }
 
-      const child = spawn(path, buildClaudeArgs(options), {
+      const child = spawnAgentProcess(path, buildClaudeArgs(options), {
         cwd: options.cwd ?? process.cwd(),
         env: buildClaudeEnv(options),
         stdio: ["pipe", "pipe", "pipe"],
       });
-      return new ClaudeSession(CLAUDE_CAPABILITIES, options, child);
+      return new ClaudeSession(CLAUDE_CAPABILITIES, options, child as ChildProcess & {
+        stdin: NonNullable<ChildProcess["stdin"]>;
+        stdout: NonNullable<ChildProcess["stdout"]>;
+        stderr: NonNullable<ChildProcess["stderr"]>;
+      });
     },
   };
 }

@@ -73,8 +73,12 @@ function createHarness(options?: { authOutput?: string }): Harness {
       calls.push({ binary, args: [...args], options: spawnOptions, child });
       return child as unknown as ChildProcess;
     },
-    signalProcessGroup(child, signal) {
-      (child as unknown as FakeChild).kill(signal);
+    async terminateProcessTree(child) {
+      const fake = child as unknown as FakeChild;
+      fake.kill("SIGTERM");
+      if (!fake.ignoreTerm) return;
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      fake.kill("SIGKILL");
     },
   };
   return {
@@ -111,6 +115,28 @@ function startSession(
 }
 
 describe("Cursor stream-json adapter", () => {
+  it("parses CRLF-delimited stream-json without leaking carriage returns", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness, { cwd: "C:\\Work" });
+    const turn = session.prompt("hello");
+    const child = harness.child();
+    child.stdout.write(`${JSON.stringify({
+      type: "system",
+      subtype: "init",
+      cwd: "c:/work",
+      session_id: "cursor-crlf",
+    })}\r\n`);
+    child.stdout.write(`${JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "done",
+    })}\r\n`);
+
+    await expect(turn).resolves.toMatchObject({ text: "done", stopReason: "completed" });
+    await session.close();
+  });
+
   it("translates documented init, assistant, read, write, usage, and result fixtures", async () => {
     const harness = createHarness();
     const session = await startSession(harness, {

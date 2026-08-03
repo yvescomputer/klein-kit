@@ -119,9 +119,14 @@ export function opencodePermissionResponseRequest(
  * `id:` field, so the payload is the whole frame.
  */
 export function splitSseFrames(pending: string): { data: string[]; rest: string } {
-  const normalized = pending.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  // Keep a terminal CR buffered: it may be the first byte of CRLF split across
+  // two chunks. Normalizing it early would turn the following LF into a second
+  // newline and falsely end the frame.
+  const trailingCarriageReturn = pending.endsWith("\r");
+  const complete = trailingCarriageReturn ? pending.slice(0, -1) : pending;
+  const normalized = complete.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
   const frames = normalized.split("\n\n");
-  const rest = frames.pop() ?? "";
+  const rest = `${frames.pop() ?? ""}${trailingCarriageReturn ? "\r" : ""}`;
   const data: string[] = [];
   for (const frame of frames) {
     const payload = frame
@@ -625,7 +630,7 @@ function fileChangesFromTool(toolState: Record<string, unknown>): FileChange[] {
 
 function fileChangesFromPatch(patch: string): FileChange[] {
   const changes = new Map<string, FileChange>();
-  for (const line of patch.split("\n")) {
+  for (const line of patch.split(/\r?\n/)) {
     const marker = line.match(/^\*\*\* (Add|Update|Delete) File: (.+)$/);
     if (marker?.[1] && marker[2]) {
       const kind = marker[1] === "Add" ? "create" : marker[1] === "Delete" ? "delete" : "modify";

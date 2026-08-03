@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { spawn, type ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, extname, join, resolve } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ProviderAdapter } from "../adapter.js";
 import { CapabilityUnsupportedError, ProviderNotInstalledError, ProtocolError } from "../errors.js";
 import { BaseSession } from "../internal/base-session.js";
+import { opencodeAuthPath } from "../internal/platform.js";
+import { spawnAgentProcess, terminateProcessTree } from "../internal/process.js";
 import { probe, which } from "../internal/which.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../types/permissions.js";
 import type { ProviderCapabilities, ProviderStatus } from "../types/provider.js";
@@ -374,7 +375,7 @@ async function detectOpencode(): Promise<ProviderStatus> {
   // signal detection needs, and its absence proves nothing (built-in free or
   // local providers work without it), so leave `authenticated` unknown then.
   try {
-    await stat(join(homedir(), ".local", "share", "opencode", "auth.json"));
+    await stat(opencodeAuthPath());
     status.authenticated = true;
     status.authMethod = "local credentials";
   } catch (error) {
@@ -419,10 +420,9 @@ async function startServer(
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): Promise<StartedServer> {
-  const childProcess = spawn(binary, ["serve", "--port=0", "--hostname=127.0.0.1"], {
+  const childProcess = spawnAgentProcess(binary, ["serve", "--port=0", "--hostname=127.0.0.1"], {
     cwd,
     env,
-    detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "";
@@ -484,35 +484,7 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 async function terminateProcess(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  signalProcess(child, "SIGTERM");
-  await waitForExit(child, 1_500);
-  if (child.exitCode === null && child.signalCode === null) {
-    signalProcess(child, "SIGKILL");
-    await waitForExit(child, 1_500);
-  }
-}
-
-function signalProcess(child: ChildProcess, signal: NodeJS.Signals): void {
-  try {
-    if (process.platform !== "win32" && child.pid !== undefined) process.kill(-child.pid, signal);
-    else child.kill(signal);
-  } catch {
-    // The process may have exited between the state check and signal.
-  }
-}
-
-async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise<void>((resolvePromise) => {
-    const timeout = setTimeout(done, timeoutMs);
-    child.once("exit", done);
-    function done() {
-      clearTimeout(timeout);
-      child.off("exit", done);
-      resolvePromise();
-    }
-  });
+  await terminateProcessTree(child, { graceMs: 1_500, killGraceMs: 1_500 });
 }
 
 function sessionIdFromResponse(value: unknown): string {
