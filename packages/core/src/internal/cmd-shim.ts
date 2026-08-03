@@ -26,6 +26,27 @@ const SHIM_DIRECTORY = /%dp0%|%~dp0/gi;
 const HAS_SEPARATOR = /[\\/]/;
 
 /**
+ * Every line shape cmd-shim emits around the invocation. Requiring the whole
+ * file to be boilerplate means a hand-written wrapper that also does real work
+ * — `call setup.cmd`, a copy, a mkdir — is declined instead of having that work
+ * silently skipped. Declining is always safe: the caller just uses cmd.exe.
+ */
+const BOILERPLATE = [
+  /^$/,
+  /^ECHO\s+off$/i,
+  /^GOTO\s+\S+$/i,
+  /^:\S+$/,
+  /^SET\b/i,
+  /^SETLOCAL$/i,
+  /^ENDLOCAL$/i,
+  /^EXIT\s+\/b$/i,
+  /^CALL\s+:find_dp0$/i,
+  /^IF\s+EXIST\s+.*\($/i,
+  /^\)\s*ELSE\s*\($/i,
+  /^\)$/,
+];
+
+/**
  * Read an npm-style Windows `.cmd` shim back into the interpreter and script it
  * would have run, so the caller can spawn that directly instead of routing
  * through cmd.exe. Direct spawning keeps full argv fidelity — no cmd quoting,
@@ -41,6 +62,7 @@ export function resolveCmdShim(
   const text = files.readText(shimPath);
   if (text === undefined || !text.includes("%*")) return undefined;
   if (!assignmentsAreHarmless(text)) return undefined;
+  if (!isOnlyBoilerplateAround(text)) return undefined;
 
   const directory = win32.dirname(shimPath);
   const progValues: string[] = [];
@@ -135,6 +157,16 @@ function parseInvocation(line: string, directory: string): ShimInvocation | unde
     extraArgs.push(expanded);
   }
   return { interpreter, script: win32.normalize(script), extraArgs };
+}
+
+/** True when every line is either shim boilerplate or the invocation itself. */
+function isOnlyBoilerplateAround(text: string): boolean {
+  for (const line of text.split(/\r?\n/)) {
+    const statement = line.trim().replace(/^@/, "");
+    if (statement.includes("%*")) continue;
+    if (!BOILERPLATE.some((shape) => shape.test(statement))) return false;
+  }
+  return true;
 }
 
 function assignmentsAreHarmless(text: string): boolean {

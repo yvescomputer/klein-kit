@@ -110,6 +110,101 @@ describe("resolveCmdShim", () => {
   });
 });
 
+/**
+ * Fixtures below are byte-for-byte what `cmd-shim` writes for the corresponding
+ * shebang; they were regenerated from the package rather than hand-written.
+ */
+describe("resolveCmdShim against generated cmd-shim output", () => {
+  it("keeps interpreter flags the shebang asked for, ahead of the script", () => {
+    // Written for `#!/usr/bin/env node --harmony --max-old-space-size=4096`.
+    const shim = MODERN_SHIM.replace(
+      String.raw`"%_prog%"  "%dp0%\..\pkg\bin.js"`,
+      String.raw`"%_prog%" --harmony --max-old-space-size=4096 "%dp0%\..\pkg\bin.js"`,
+    );
+    const target = resolveCmdShim(String.raw`C:\bin\.bin\tool.cmd`, files(
+      { [String.raw`C:\bin\.bin\tool.cmd`]: shim },
+      [String.raw`C:\bin\.bin\node.exe`, String.raw`C:\bin\pkg\bin.js`],
+    ));
+
+    expect(target).toEqual({
+      command: String.raw`C:\bin\.bin\node.exe`,
+      args: ["--harmony", "--max-old-space-size=4096", String.raw`C:\bin\pkg\bin.js`],
+    });
+  });
+
+  it("runs a no-shebang shim's target directly, with no script argument", () => {
+    // cmd-shim emits this when the bin is a compiled executable, not a script.
+    const shim = String.raw`@ECHO off
+GOTO start
+:find_dp0
+SET dp0=%~dp0
+EXIT /b
+:start
+SETLOCAL
+CALL :find_dp0
+"%dp0%\..\pkg\tool.exe"   %*
+`;
+    const target = resolveCmdShim(String.raw`C:\bin\.bin\tool.cmd`, files(
+      { [String.raw`C:\bin\.bin\tool.cmd`]: shim },
+      [String.raw`C:\bin\pkg\tool.exe`],
+    ));
+
+    expect(target).toEqual({ command: String.raw`C:\bin\pkg\tool.exe`, args: [] });
+  });
+
+  it("declines the env-var shebang form, whose SET lines bypassing would drop", () => {
+    // Written for `#!/usr/bin/env FOO=bar BAZ=qux node`.
+    const shim = MODERN_SHIM.replace(
+      "CALL :find_dp0\n",
+      "CALL :find_dp0\n@SET FOO=bar\n@SET BAZ=qux\n",
+    );
+    expect(shim).toContain("@SET FOO=bar");
+    expect(resolveCmdShim(String.raw`C:\bin\.bin\tool.cmd`, files(
+      { [String.raw`C:\bin\.bin\tool.cmd`]: shim },
+      [String.raw`C:\bin\.bin\node.exe`, String.raw`C:\bin\pkg\bin.js`],
+    ))).toBeUndefined();
+  });
+
+  it("reads the newer template that moves the PATHEXT edit onto the run line", () => {
+    // cmd-shim main emits `... & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%" ...`.
+    const shim = MODERN_SHIM
+      .replace("  SET PATHEXT=%PATHEXT:;.JS;=;%\n", "")
+      .replace(
+        String.raw`title %COMSPEC% & "%_prog%"`,
+        String.raw`title %COMSPEC% & set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"`,
+      );
+    const target = resolveCmdShim(String.raw`C:\bin\.bin\tool.cmd`, files(
+      { [String.raw`C:\bin\.bin\tool.cmd`]: shim },
+      [String.raw`C:\bin\.bin\node.exe`, String.raw`C:\bin\pkg\bin.js`],
+    ));
+
+    expect(target).toEqual({
+      command: String.raw`C:\bin\.bin\node.exe`,
+      args: [String.raw`C:\bin\pkg\bin.js`],
+    });
+  });
+
+  it("declines a wrapper that does work beyond locating the interpreter", () => {
+    // Bypassing would silently skip the setup call.
+    const shim = MODERN_SHIM.replace("CALL :find_dp0\n", "CALL :find_dp0\ncall setup.cmd\n");
+    expect(resolveCmdShim(String.raw`C:\bin\.bin\tool.cmd`, files(
+      { [String.raw`C:\bin\.bin\tool.cmd`]: shim },
+      [String.raw`C:\bin\.bin\node.exe`, String.raw`C:\bin\pkg\bin.js`],
+    ))).toBeUndefined();
+  });
+
+  it("declines interpreter indirection through a variable it cannot resolve", () => {
+    // The npm_config_prefix / NODE_EXE family: guessing here would be wrong.
+    const shim = String.raw`@ECHO off
+"%NODE_EXE%" "%~dp0\..\pkg\cli.js" %*
+`;
+    expect(resolveCmdShim(String.raw`C:\bin\.bin\tool.cmd`, files(
+      { [String.raw`C:\bin\.bin\tool.cmd`]: shim },
+      [String.raw`C:\bin\pkg\cli.js`],
+    ))).toBeUndefined();
+  });
+});
+
 describe("prepareSpawn shim bypass", () => {
   const shimPath = String.raw`C:\tools\node_modules\.bin\claude.cmd`;
   const windows = {
