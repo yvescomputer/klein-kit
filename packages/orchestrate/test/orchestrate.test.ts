@@ -1,3 +1,6 @@
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { loadWorkflow, workflow } from "../src/builder.js";
 import { parseVerdict, renderPrompt } from "../src/prompts.js";
@@ -136,23 +139,27 @@ describe("runWorkflow", () => {
 
   it("verify steps repair with an agent then re-run the command", async () => {
     installFakeProvider("pi", [{ text: "fixed it" }]);
-    // First run fails (file missing), repair agent "fixes", second run passes.
-    let checked = 0;
+    // A command that fails the first time and passes the second, standing in
+    // for a test suite the repair agent fixes. Node keeps it shell-agnostic;
+    // the marker path travels by env var so no quoting/escaping is involved.
+    const marker = join(tmpdir(), `klein-verify-${process.pid}`);
+    process.env["KLEIN_VERIFY_MARKER"] = marker;
+    const command =
+      "node -e \"const fs=require('fs'),m=process.env.KLEIN_VERIFY_MARKER;" +
+      "if(fs.existsSync(m)){process.exit(0)}fs.writeFileSync(m,'');process.exit(1)\"";
     const def = workflow("demo", "feature")
-      .verify("tests", "exit 0", { repairAgent: { provider: "pi" }, retries: 1 })
+      .verify("tests", command, { repairAgent: { provider: "pi" }, retries: 1 })
       .build();
-    // Simulate first failure by using a command file toggled between runs:
-    // simpler: command that fails only once via a temp marker.
-    const marker = `${process.env["TMPDIR"] ?? "/tmp"}/klein-verify-${process.pid}`;
-    def.steps[0]!.command = `test -f ${marker} || { touch ${marker}; exit 1; }`;
     const events: WorkflowEvent[] = [];
-    const result = await runWorkflow(def, { onEvent: (e) => (events.push(e), checked++) });
+    const result = await runWorkflow(def, { onEvent: (e) => events.push(e) });
 
     expect(result.status).toBe("completed");
     const verifies = events.filter((e) => e.type === "verify.result");
     expect(verifies).toHaveLength(2);
     expect((verifies[0] as { passed: boolean }).passed).toBe(false);
     expect((verifies[1] as { passed: boolean }).passed).toBe(true);
+    rmSync(marker, { force: true });
+    delete process.env["KLEIN_VERIFY_MARKER"];
   });
 
   it("skips dependents of failed steps and reports workflow failure", async () => {
