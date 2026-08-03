@@ -81,6 +81,16 @@ export interface ErrorInfo {
   code?: string;
 }
 
+/** One provider rate-limit window, normalized. Values are as reported. */
+export interface RateLimit {
+  /** Window identity (e.g. "primary", "secondary"). */
+  name: string;
+  usedPercent?: number;
+  windowMinutes?: number;
+  /** When the window resets, in the provider's own clock/units. */
+  resetsAt?: number;
+}
+
 /**
  * The normalized event stream. Every variant carries `raw` with the native
  * payload; nothing the backend says is dropped — anything that doesn't map
@@ -96,8 +106,13 @@ export type AgentEvent =
   | (EventBase & { type: "turn.failed"; error: ErrorInfo })
   | (EventBase & { type: "message.delta"; text: string })
   | (EventBase & { type: "message.completed"; text: string })
+  | (EventBase & { type: "reasoning.started" })
   | (EventBase & { type: "reasoning.delta"; text: string })
   | (EventBase & { type: "reasoning.completed"; text?: string })
+  /** Cumulative diff of the turn's working-tree changes so far. */
+  | (EventBase & { type: "turn.diff"; diff: string })
+  /** Current rate-limit state; sparse provider pushes arrive pre-merged. */
+  | (EventBase & { type: "limits.updated"; limits: RateLimit[] })
   | (EventBase & { type: "plan.updated"; plan: PlanStep[] })
   | (EventBase & { type: "todo.updated"; todos: TodoItem[] })
   | (EventBase & { type: "tool.started"; tool: ToolInvocation })

@@ -1,5 +1,5 @@
 import { BaseSession } from "../../internal/base-session.js";
-import type { FileChange, PlanStep, ToolInvocation } from "../../types/events.js";
+import type { FileChange, PlanStep, RateLimit, ToolInvocation } from "../../types/events.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../../types/permissions.js";
 import type { ProviderCapabilities } from "../../types/provider.js";
 import type { McpServerConfig, SessionOptions, TurnOptions, UserInput } from "../../types/session.js";
@@ -32,6 +32,7 @@ export class CodexSession extends BaseSession {
   readonly #cwd: string;
   /** Latest proposed changes per fileChange item; the approval request carries none. */
   readonly #fileChanges = new Map<string, FileChange[]>();
+  readonly #rateLimits = new Map<string, RateLimit>();
   readonly #emittedFileChanges = new Set<string>();
   readonly #streamedToolOutput = new Set<string>();
   /** A named permission profile excludes `sandbox`/`sandboxPolicy` on every call. */
@@ -352,6 +353,16 @@ export class CodexSession extends BaseSession {
         this.#nativeTurnId = stringValue(objectOrEmpty(params["turn"])["id"]) ?? this.#nativeTurnId;
         this.emit({ type: "unknown", nativeType: "turn/started", raw: message });
         return;
+      case "turn/diff/updated":
+        this.emit({
+          type: "turn.diff",
+          diff: stringValue(params["diff"]) ?? "",
+          raw: message,
+        });
+        return;
+      case "account/rateLimits/updated":
+        this.#rateLimitsUpdated(params, message);
+        return;
       case "turn/completed": {
         const turn = objectOrEmpty(params["turn"]);
         const status = stringValue(turn["status"]);
@@ -497,8 +508,34 @@ export class CodexSession extends BaseSession {
     }
   }
 
+  /**
+   * Rate-limit pushes are sparse rolling updates: null means "unknown", never
+   * "cleared", so values merge into the last snapshot instead of replacing it.
+   */
+  #rateLimitsUpdated(params: JsonObject, raw: CodexRpcMessage): void {
+    const snapshot = objectOrEmpty(params["rateLimits"] ?? params);
+    for (const name of ["primary", "secondary"] as const) {
+      const value = snapshot[name];
+      if (value === null || typeof value !== "object") continue;
+      const window = objectOrEmpty(value);
+      const merged: RateLimit = { ...this.#rateLimits.get(name), name };
+      const usedPercent = numberValue(window["usedPercent"]);
+      const windowMinutes = numberValue(window["windowDurationMins"]);
+      const resetsAt = numberValue(window["resetsAt"]);
+      if (usedPercent !== undefined) merged.usedPercent = usedPercent;
+      if (windowMinutes !== undefined) merged.windowMinutes = windowMinutes;
+      if (resetsAt !== undefined) merged.resetsAt = resetsAt;
+      this.#rateLimits.set(name, merged);
+    }
+    this.emit({ type: "limits.updated", limits: [...this.#rateLimits.values()], raw });
+  }
+
   #itemStarted(item: JsonObject, raw: CodexRpcMessage): void {
     const type = stringValue(item["type"]);
+    if (type === "reasoning") {
+      this.emit({ type: "reasoning.started", raw });
+      return;
+    }
     const tool = toolFromItem(item);
     if (!tool) {
       this.#unknown(raw, `item/started:${type ?? "unknown"}`);

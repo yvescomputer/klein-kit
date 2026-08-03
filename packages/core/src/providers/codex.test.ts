@@ -577,6 +577,55 @@ describe("Codex App Server adapter", () => {
     await session.close();
   });
 
+  it("maps reasoning start, turn diffs, and sparse rate-limit pushes to typed events", async () => {
+    const connection = new FakeConnection();
+    const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);
+    await session.initialize();
+    const turn = session.prompt("do something");
+    await requestMade(connection, "turn/start");
+    const events: AgentEvent[] = [];
+    session.on("reasoning.started", (event) => events.push(event));
+    session.on("turn.diff", (event) => events.push(event));
+    session.on("limits.updated", (event) => events.push(event));
+
+    connection.emit(notification("item/started", {
+      threadId: "thread-native-1",
+      turnId: "turn-native-1",
+      item: { type: "reasoning", id: "reason-1", content: [], summary: [] },
+    }));
+    connection.emit(notification("turn/diff/updated", {
+      threadId: "thread-native-1",
+      turnId: "turn-native-1",
+      diff: "--- a/src/a.ts\n+++ b/src/a.ts\n+export {}",
+    }));
+    connection.emit(notification("account/rateLimits/updated", {
+      rateLimits: {
+        limitId: "plan-1",
+        limitName: "Plus",
+        primary: { usedPercent: 40, windowDurationMins: 300, resetsAt: 1_800_000_000 },
+        secondary: null,
+      },
+    }));
+    // Sparse follow-up: only usedPercent changes; earlier values must survive.
+    connection.emit(notification("account/rateLimits/updated", {
+      rateLimits: { primary: { usedPercent: 55, windowDurationMins: null, resetsAt: null } },
+    }));
+    connection.emit(completedTurn());
+    await turn;
+
+    expect(events[0]?.type).toBe("reasoning.started");
+    expect(events[1]).toMatchObject({ type: "turn.diff", diff: expect.stringContaining("+export {}") });
+    expect(events[2]).toMatchObject({
+      type: "limits.updated",
+      limits: [{ name: "primary", usedPercent: 40, windowMinutes: 300, resetsAt: 1_800_000_000 }],
+    });
+    expect(events[3]).toMatchObject({
+      type: "limits.updated",
+      limits: [{ name: "primary", usedPercent: 55, windowMinutes: 300, resetsAt: 1_800_000_000 }],
+    });
+    await session.close();
+  });
+
   it("keeps a retrying turn alive and fails it with the Codex error code otherwise", async () => {
     const connection = new FakeConnection();
     const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);

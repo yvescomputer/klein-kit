@@ -41,6 +41,7 @@ export type {
   FileChangeKind,
   SubagentInfo,
   ErrorInfo,
+  RateLimit,
 } from "./types/events.js";
 
 export type {
