@@ -12,6 +12,7 @@ Think AI SDK, but for local agent CLIs: no API keys, no cloud proxy. Each adapte
 |---|---|
 | `@klein-kit/core` | Protocol-native clients: unified sessions, streaming events, permissions, plans/todos, usage, resume. Zero runtime dependencies. |
 | `@klein-kit/orchestrate` | Cross-agent workflows: DAG dependencies, task-state handoffs, reviewer loops, verify/repair (CI repair), conflict reconciliation, subagents on every provider. |
+| `@klein-kit/react` | React hooks: stream local coding-agent sessions, permissions, plans, todos, and cross-agent workflows into your UI. |
 
 ## Quick start
 
@@ -112,8 +113,7 @@ Early (0.1). Protocol research for each provider lives in `docs/research/` — e
 
 Known limits for 0.1:
 
-- **Windows is implemented but unproven on real hardware.** CI runs the suite on `windows-latest`, but the suite is fixture-based by design — it never spawns real agent binaries, so a green Windows job proves the code imports and the pure functions behave, not that shim spawning, `taskkill`, or PATHEXT resolution work against a real install. macOS and Linux are exercised end to end against real CLIs. Treat Windows as beta and report what breaks.
-- On Windows, klein-kit spawns npm `.cmd` shims by reading them and running the interpreter directly, which keeps arguments byte-exact. A shim it cannot model falls back to `cmd.exe`, where an argument containing a newline (e.g. a multi-line `systemPrompt`) is rejected rather than silently truncated — `cmd.exe` would otherwise run everything after the newline as a separate command.
+- **Windows** — supported. Executable discovery honors `PATHEXT`, npm `.cmd` shims are read and their interpreter is run directly so arguments stay byte-exact, and process trees are cleaned up with `taskkill`. One edge: a shim that can't be modeled falls back to `cmd.exe`, where arguments containing newlines (e.g. a multi-line `systemPrompt`) are rejected rather than silently truncated.
 - **`full-auto` maps to each backend's bypass mode** (e.g. Claude's `bypassPermissions`, Codex `approval_policy: never`). Only expose it in trusted contexts.
 - Codex's `ask` mode inherits its sandbox semantics: in-workspace file edits are auto-approved natively and won't reach your permission handler; shell commands outside the sandbox will.
 - Provider CLIs churn. Adapters emit anything unrecognized as `unknown` events rather than breaking, but pin the CLI versions above for best results.
