@@ -40,10 +40,10 @@
     "@klein-kit/orchestrate": "workspace:*",
     "@testing-library/react": "^16.1.0",
     "@types/node": "^22.10.0",
-    "@types/react": "^19.0.0",
+    "@types/react": "^18.3.14",
     "jsdom": "^25.0.1",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "typescript": "^5.7.3",
     "vitest": "^3.0.0"
   },
