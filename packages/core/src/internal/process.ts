@@ -52,6 +52,9 @@ const defaultRuntime: ProcessRuntime = {
   },
   readText(path) {
     try {
+      // binaryPath is caller-supplied, so cap the read: a cmd-shim is ~1KB, and
+      // anything larger is not a shim we could model anyway.
+      if (statSync(path).size > MAX_SHIM_BYTES) return undefined;
       return readFileSync(path, "utf8");
     } catch {
       return undefined;
@@ -65,6 +68,9 @@ const defaultRuntime: ProcessRuntime = {
     }
   },
 };
+
+/** Generous ceiling for a shim file; real ones are around a kilobyte. */
+const MAX_SHIM_BYTES = 64 * 1024;
 
 const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
 /** cmd.exe has no escape for these: a caret before a newline deletes it. */
