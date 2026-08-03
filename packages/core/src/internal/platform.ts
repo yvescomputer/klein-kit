@@ -33,49 +33,80 @@ export function environmentValue(
 }
 
 export function userHome(context: PlatformContext = currentPlatform): string {
-  if (isWindows(context.platform)) {
-    return environmentValue(context.env, "USERPROFILE", context.platform) ?? context.home();
-  }
-  return context.env["HOME"] ?? context.home();
+  // `os.homedir()` already prefers USERPROFILE on Windows and HOME on POSIX;
+  // reading them here only exists so an injected context can override it.
+  const name = isWindows(context.platform) ? "USERPROFILE" : "HOME";
+  return environmentValue(context.env, name, context.platform) || context.home();
 }
 
-/** OpenCode follows XDG_DATA_HOME, then LOCALAPPDATA on native Windows. */
+/**
+ * OpenCode resolves its data directory through `xdg-basedir`, which has no
+ * Windows branch: XDG_DATA_HOME, else `~/.local/share` on every platform. A
+ * LOCALAPPDATA guess here would report every logged-in Windows user as unknown.
+ */
 export function opencodeAuthPath(context: PlatformContext = currentPlatform): string {
   const path = pathForPlatform(context.platform);
-  const xdgData = environmentValue(context.env, "XDG_DATA_HOME", context.platform);
-  if (xdgData) return path.join(xdgData, "opencode", "auth.json");
-  if (isWindows(context.platform)) {
-    const localAppData = environmentValue(context.env, "LOCALAPPDATA", context.platform)
-      ?? environmentValue(context.env, "APPDATA", context.platform)
-      ?? path.join(userHome(context), "AppData", "Local");
-    return path.join(localAppData, "opencode", "auth.json");
-  }
-  return path.join(userHome(context), ".local", "share", "opencode", "auth.json");
+  const dataHome = environmentValue(context.env, "XDG_DATA_HOME", context.platform)
+    || path.join(userHome(context), ".local", "share");
+  return path.join(dataHome, "opencode", "auth.json");
 }
 
-/** Pi documents its default as ~/.pi/agent on every OS; USERPROFILE is Windows' home. */
+/** Pi defaults to ~/.pi/agent on every OS and tilde-expands PI_CODING_AGENT_DIR. */
 export function piAgentDirectory(context: PlatformContext = currentPlatform): string {
+  const path = pathForPlatform(context.platform);
   const configured = environmentValue(context.env, "PI_CODING_AGENT_DIR", context.platform);
-  return configured
-    ?? pathForPlatform(context.platform).join(userHome(context), ".pi", "agent");
+  if (!configured) return path.join(userHome(context), ".pi", "agent");
+  if (configured === "~") return userHome(context);
+  if (configured.startsWith("~/")) return path.join(userHome(context), configured.slice(2));
+  return configured;
 }
 
+/**
+ * Cursor's Windows installer unpacks into %LOCALAPPDATA%\cursor-agent and puts
+ * it on PATH, shipping agent.exe next to .cmd and .ps1 shims. Candidates stay
+ * extension-less so PATHEXT ordering prefers the native .exe over a shim.
+ */
 export function cursorBinaryFallbacks(context: PlatformContext = currentPlatform): string[] {
   const path = pathForPlatform(context.platform);
   if (isWindows(context.platform)) {
-    // Cursor's native Windows installer writes PowerShell launchers here. npm
-    // .cmd shims are found through PATH/PATHEXT before these fallbacks are tried.
     const installRoot = environmentValue(context.env, "LOCALAPPDATA", context.platform)
-      ?? path.join(userHome(context), "AppData", "Local");
+      || path.join(userHome(context), "AppData", "Local");
     return [
-      path.join(installRoot, "cursor-agent", "agent.ps1"),
-      path.join(installRoot, "cursor-agent", "cursor-agent.ps1"),
+      path.join(installRoot, "cursor-agent", "agent"),
+      path.join(installRoot, "cursor-agent", "cursor-agent"),
     ];
   }
   return [
     path.join(userHome(context), ".local", "bin", "agent"),
     path.join(userHome(context), ".local", "bin", "cursor-agent"),
   ];
+}
+
+/**
+ * Layer environment objects, later layers winning. Windows variable names are
+ * case-insensitive but a spread of `process.env` is not, so `{ PATH }` over an
+ * inherited `Path` would reach the child as two entries — and libuv sorts the
+ * block without deduplicating, leaving which one wins up to an unstable sort.
+ */
+export function mergeEnvironment(
+  layers: ReadonlyArray<NodeJS.ProcessEnv | undefined>,
+  platform: NodeJS.Platform = currentPlatform.platform,
+): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = {};
+  if (!isWindows(platform)) {
+    for (const layer of layers) Object.assign(merged, layer);
+    return merged;
+  }
+  const spellings = new Map<string, string>();
+  for (const layer of layers) {
+    for (const [name, value] of Object.entries(layer ?? {})) {
+      const previous = spellings.get(name.toLowerCase());
+      if (previous !== undefined && previous !== name) delete merged[previous];
+      spellings.set(name.toLowerCase(), name);
+      merged[name] = value;
+    }
+  }
+  return merged;
 }
 
 export function pathsEqual(

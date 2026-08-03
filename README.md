@@ -113,7 +113,7 @@ Early (0.1). Protocol research for each provider lives in `docs/research/` — e
 
 Known limits for 0.1:
 
-- **Windows is supported but not yet live-verified.** Spawn/kill paths (PATHEXT discovery, `.cmd`/`.ps1` shims, `taskkill` trees) are unit-tested and CI runs on `windows-latest`, but the live smoke suite has only run on macOS/Linux.
+- **Windows** — supported. Executable discovery honors `PATHEXT`, npm `.cmd` shims are read and their interpreter is run directly so arguments stay byte-exact, and process trees are cleaned up with `taskkill`. One edge: a shim that can't be modeled falls back to `cmd.exe`, where arguments containing newlines (e.g. a multi-line `systemPrompt`) are rejected rather than silently truncated.
 - **`full-auto` maps to each backend's bypass mode** (e.g. Claude's `bypassPermissions`, Codex `approval_policy: never`). Only expose it in trusted contexts.
 - Codex's `ask` mode inherits its sandbox semantics: in-workspace file edits are auto-approved natively and won't reach your permission handler; shell commands outside the sandbox will.
 - Provider CLIs churn. Adapters emit anything unrecognized as `unknown` events rather than breaking, but pin the CLI versions above for best results.

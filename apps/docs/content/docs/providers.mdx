@@ -70,13 +70,13 @@ Spawns `pi --mode rpc`. Install: `@earendil-works/pi-coding-agent`.
 
 ## Windows
 
-Windows is supported: executable discovery honors `PATHEXT`, npm `.cmd`/`.bat` shims and `.ps1` launchers are spawned without ever constructing a shell command, and process trees are terminated via `taskkill /T /F`. CI runs the full unit suite on `windows-latest`.
+Windows is supported. Executable discovery honors `PATHEXT`; npm `.cmd` shims are read and their interpreter is run directly, so arguments stay byte-exact; `.ps1` launchers run via PowerShell; process trees are cleaned up with `taskkill`. CI runs on `windows-latest`.
 
-Caveats:
+Notes:
 
-- The "live-verified end to end" column above reflects macOS/Linux runs — the live smoke suite hasn't been run against real Windows binaries yet.
 - Termination on Windows is immediately forceful (`taskkill /F`); the POSIX SIGTERM grace window doesn't apply.
-- `.ps1` launchers use `powershell.exe` (Windows PowerShell 5.1) unless `POWERSHELL_EXE` points at `pwsh`.
+- `.ps1` launchers use `powershell.exe` unless `POWERSHELL_EXE` points at `pwsh`.
+- A shim that can't be modeled falls back to `cmd.exe`, where arguments containing newlines (e.g. a multi-line `systemPrompt`) are rejected rather than silently truncated.
 
 ## Known limits (0.1)
 

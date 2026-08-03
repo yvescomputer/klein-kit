@@ -1,13 +1,38 @@
 import { spawn } from "node:child_process";
-import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { extname } from "node:path";
-import { currentPlatform, environmentValue, isWindows } from "./platform.js";
+import { readFileSync, statSync } from "node:fs";
+import type {
+  ChildProcess,
+  ChildProcessWithoutNullStreams,
+  SpawnOptions,
+} from "node:child_process";
+import { resolveCmdShim, type CmdShimTarget } from "./cmd-shim.js";
+import { currentPlatform, environmentValue, isWindows, pathForPlatform } from "./platform.js";
 
 export interface ProcessRuntime {
   platform: NodeJS.Platform;
   env: NodeJS.ProcessEnv;
   spawn(command: string, args: string[], options: SpawnOptions): ChildProcess;
   kill(pid: number, signal: NodeJS.Signals): void;
+  /** Reading a Windows shim is optional: without it, shims route through cmd.exe. */
+  readText?(path: string): string | undefined;
+  isFile?(path: string): boolean;
+}
+
+/** What `prepareSpawn` needs; the file accessors stay optional so POSIX callers can omit them. */
+type SpawnContext = Pick<ProcessRuntime, "platform" | "env" | "readText" | "isFile">;
+
+/**
+ * The child-process surface `terminateProcessTree` needs. Adapters declare
+ * their own narrow process interfaces so tests can fake them; this keeps those
+ * usable here without casting away the type system.
+ */
+export interface TerminableProcess {
+  readonly pid?: number | undefined;
+  readonly exitCode?: number | null | undefined;
+  readonly signalCode?: NodeJS.Signals | null | undefined;
+  kill(signal?: NodeJS.Signals | number): boolean;
+  once(event: "exit" | "close", listener: () => void): unknown;
+  off(event: "exit" | "close", listener: () => void): unknown;
 }
 
 export interface SpawnPlan {
@@ -25,9 +50,31 @@ const defaultRuntime: ProcessRuntime = {
   kill(pid, signal) {
     process.kill(pid, signal);
   },
+  readText(path) {
+    try {
+      // binaryPath is caller-supplied, so cap the read: a cmd-shim is ~1KB, and
+      // anything larger is not a shim we could model anyway.
+      if (statSync(path).size > MAX_SHIM_BYTES) return undefined;
+      return readFileSync(path, "utf8");
+    } catch {
+      return undefined;
+    }
+  },
+  isFile(path) {
+    try {
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  },
 };
 
+/** Generous ceiling for a shim file; real ones are around a kilobyte. */
+const MAX_SHIM_BYTES = 64 * 1024;
+
 const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
+/** cmd.exe has no escape for these: a caret before a newline deletes it. */
+const CMD_UNREPRESENTABLE = /[\r\n\0]/;
 
 /**
  * Build a shell-free spawn plan. Windows batch shims are routed through
@@ -39,20 +86,39 @@ export function prepareSpawn(
   binary: string,
   args: readonly string[],
   options: SpawnOptions,
-  runtime: Pick<ProcessRuntime, "platform" | "env"> = defaultRuntime,
+  runtime: SpawnContext = defaultRuntime,
 ): SpawnPlan {
   if (!isWindows(runtime.platform)) {
     return { command: binary, args: [...args], options };
   }
 
-  const extension = extname(binary).toLowerCase();
+  // win32 rules, not the host's: a POSIX extname would read `v1.2\claude` as
+  // an extension and route an npm shim straight into CreateProcess.
+  const extension = pathForPlatform(runtime.platform).extname(binary).toLowerCase();
   if (extension === ".cmd" || extension === ".bat") {
+    // An npm shim exists only to locate an interpreter and hand it a script.
+    // Running that pair directly keeps argv byte-exact and skips cmd entirely.
+    const shim = readCmdShim(binary, runtime);
+    if (shim) return { command: shim.command, args: [...shim.args, ...args], options };
+
+    for (const argument of args) {
+      if (!CMD_UNREPRESENTABLE.test(argument)) continue;
+      throw new Error(
+        `cannot pass an argument containing a newline or NUL byte to the Windows shim ` +
+          `"${binary}": it is not an npm shim klein-kit can bypass, so the arguments must ` +
+          `go through cmd.exe, which would run everything after the newline as a separate ` +
+          `command. Use a single-line value, or point SessionOptions.binaryPath at a ` +
+          `native .exe.`,
+      );
+    }
+    // Arguments are escaped twice: cmd resolves one layer of carets before the
+    // shim runs, and npm-style shims forward `%*` into a second cmd parse.
     const commandLine = [
       escapeCmdCommand(binary),
       ...args.map((argument) => escapeCmdArgument(argument, true)),
     ].join(" ");
     return {
-      command: environmentValue(runtime.env, "COMSPEC", runtime.platform) ?? "cmd.exe",
+      command: comspec(runtime),
       args: ["/d", "/s", "/c", `"${commandLine}"`],
       options: { ...options, windowsVerbatimArguments: true },
     };
@@ -60,8 +126,7 @@ export function prepareSpawn(
 
   if (extension === ".ps1") {
     return {
-      command: environmentValue(runtime.env, "POWERSHELL_EXE", runtime.platform)
-        ?? "powershell.exe",
+      command: "powershell.exe",
       args: [
         "-NoLogo",
         "-NoProfile",
@@ -79,6 +144,26 @@ export function prepareSpawn(
   return { command: binary, args: [...args], options };
 }
 
+/**
+ * `windowsVerbatimArguments` joins argv with plain spaces, so a COMSPEC holding
+ * whitespace or a quote would corrupt cmd's parse of its own command line.
+ * Falling back to the bare name lets CreateProcess resolve it through PATH.
+ */
+function comspec(runtime: SpawnContext): string {
+  const configured = environmentValue(runtime.env, "COMSPEC", runtime.platform);
+  return configured && !/[\s"]/.test(configured) ? configured : "cmd.exe";
+}
+
+/** Bypass an npm shim when the runtime can read it and the shim shape is one we model. */
+function readCmdShim(binary: string, runtime: SpawnContext): CmdShimTarget | undefined {
+  const { readText, isFile } = runtime;
+  if (!readText || !isFile) return undefined;
+  return resolveCmdShim(binary, {
+    readText: (path) => readText(path),
+    isFile: (path) => isFile(path),
+  });
+}
+
 /** Spawn one long-lived CLI in its own POSIX process group. */
 export function spawnAgentProcess(
   binary: string,
@@ -91,6 +176,19 @@ export function spawnAgentProcess(
     detached: !isWindows(runtime.platform),
   }, runtime);
   return runtime.spawn(plan.command, plan.args, plan.options);
+}
+
+/** Spawn one long-lived CLI with all three stdio streams piped, hence non-null. */
+export function spawnPipedAgentProcess(
+  binary: string,
+  args: readonly string[],
+  options: Omit<SpawnOptions, "stdio">,
+  runtime: ProcessRuntime = defaultRuntime,
+): ChildProcessWithoutNullStreams {
+  return spawnAgentProcess(binary, args, {
+    ...options,
+    stdio: ["pipe", "pipe", "pipe"],
+  }, runtime) as ChildProcessWithoutNullStreams;
 }
 
 export interface CommandResult {
@@ -152,7 +250,7 @@ export interface TerminationOptions {
 
 /** Terminate a CLI and every descendant without invoking an interpolating shell. */
 export async function terminateProcessTree(
-  child: ChildProcess,
+  child: TerminableProcess,
   options: TerminationOptions = {},
   runtime: ProcessRuntime = defaultRuntime,
 ): Promise<void> {
@@ -163,6 +261,10 @@ export async function terminateProcessTree(
       safeChildKill(child, "SIGKILL");
       return;
     }
+    // Windows has no SIGTERM: `taskkill /F` is the only reliable way to reach
+    // descendants, and it is unconditional. Callers close stdin first, so spend
+    // the same grace POSIX gets letting the CLI shut itself down and flush.
+    if (await waitForExit(child, options.graceMs ?? 1_000)) return;
     if (!(await runTaskkill(child.pid, runtime))) safeChildKill(child, "SIGKILL");
     return;
   }
@@ -211,7 +313,7 @@ function runTaskkill(pid: number, runtime: ProcessRuntime): Promise<boolean> {
 }
 
 function signalPosixTree(
-  child: ChildProcess,
+  child: TerminableProcess,
   signal: NodeJS.Signals,
   runtime: ProcessRuntime,
 ): void {
@@ -226,7 +328,7 @@ function signalPosixTree(
   safeChildKill(child, signal);
 }
 
-function safeChildKill(child: ChildProcess, signal: NodeJS.Signals): void {
+function safeChildKill(child: TerminableProcess, signal: NodeJS.Signals): void {
   try {
     child.kill(signal);
   } catch {
@@ -234,16 +336,13 @@ function safeChildKill(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
-function hasExited(child: ChildProcess): boolean {
+function hasExited(child: TerminableProcess): boolean {
   return (child.exitCode !== undefined && child.exitCode !== null)
     || (child.signalCode !== undefined && child.signalCode !== null);
 }
 
-function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+function waitForExit(child: TerminableProcess, timeoutMs: number): Promise<boolean> {
   if (hasExited(child)) return Promise.resolve(true);
-  if (typeof child.once !== "function" || typeof child.off !== "function") {
-    return Promise.resolve(false);
-  }
   return new Promise((resolve) => {
     const done = (exited: boolean): void => {
       clearTimeout(timeout);

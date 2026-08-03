@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import type { ProviderAdapter } from "../adapter.js";
 import { CapabilityUnsupportedError, ProviderNotInstalledError, ProtocolError } from "../errors.js";
 import { BaseSession } from "../internal/base-session.js";
-import { opencodeAuthPath } from "../internal/platform.js";
+import { mergeEnvironment, opencodeAuthPath } from "../internal/platform.js";
 import { spawnAgentProcess, terminateProcessTree } from "../internal/process.js";
 import { probe, which } from "../internal/which.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../types/permissions.js";
@@ -84,15 +84,17 @@ export function createOpencodeAdapter(): ProviderAdapter {
       const permission = opencodePermissionConfig(mode);
       const inlineConfig = inlineConfigFromOptions(options, providerOptions, permission);
       const password = randomBytes(24).toString("base64url");
-      const server = await startServer(binary, cwd, {
-        ...process.env,
-        ...options.env,
-        OPENCODE_CONFIG_CONTENT: JSON.stringify(inlineConfig),
-        // Merged into config.permission after every config layer, so it holds
-        // even on a machine with managed/MDM config.
-        OPENCODE_PERMISSION: JSON.stringify(permission),
-        OPENCODE_SERVER_PASSWORD: password,
-      });
+      const server = await startServer(binary, cwd, mergeEnvironment([
+        process.env,
+        options.env,
+        {
+          OPENCODE_CONFIG_CONTENT: JSON.stringify(inlineConfig),
+          // Merged into config.permission after every config layer, so it holds
+          // even on a machine with managed/MDM config.
+          OPENCODE_PERMISSION: JSON.stringify(permission),
+          OPENCODE_SERVER_PASSWORD: password,
+        },
+      ]));
 
       let session: OpencodeSession | undefined;
       try {

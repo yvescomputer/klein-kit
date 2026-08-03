@@ -73,6 +73,9 @@ function executableExtensions(binary: string, runtime: WhichRuntime): string[] {
   if (!isWindows(runtime.platform)) return [""];
   const path = pathForPlatform(runtime.platform);
   if (path.extname(binary)) return [""];
+  // PATHEXT is set on every real Windows install; the fallback deliberately
+  // lists only what `prepareSpawn` knows how to launch, not the OS default
+  // (which also carries .VBS/.JS and friends that need a script host).
   const configured = environmentValue(runtime.env, "PATHEXT", runtime.platform)
     ?? ".COM;.EXE;.BAT;.CMD;.PS1";
   const extensions = configured

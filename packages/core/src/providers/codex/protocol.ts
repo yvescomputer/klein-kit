@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { ProtocolError } from "../../errors.js";
-import { spawnAgentProcess, terminateProcessTree } from "../../internal/process.js";
+import { spawnPipedAgentProcess, terminateProcessTree } from "../../internal/process.js";
 
 export type CodexRequestId = string | number;
 
@@ -74,10 +74,9 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
   }
 
   static spawn(binary: string, options: SpawnOptionsWithoutStdio): CodexJsonRpcClient {
-    return new CodexJsonRpcClient(spawnAgentProcess(binary, ["app-server", "--stdio"], {
-      ...options,
-      stdio: ["pipe", "pipe", "pipe"],
-    }) as ChildProcessWithoutNullStreams);
+    return new CodexJsonRpcClient(
+      spawnPipedAgentProcess(binary, ["app-server", "--stdio"], options),
+    );
   }
 
   request(method: string, params: unknown): Promise<unknown> {

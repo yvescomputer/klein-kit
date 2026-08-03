@@ -2,7 +2,7 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ProviderAdapter } from "../adapter.js";
 import { CapabilityUnsupportedError, ProviderNotInstalledError } from "../errors.js";
 import { BaseSession } from "../internal/base-session.js";
-import { cursorBinaryFallbacks } from "../internal/platform.js";
+import { cursorBinaryFallbacks, mergeEnvironment } from "../internal/platform.js";
 import { spawnAgentProcess, terminateProcessTree } from "../internal/process.js";
 import { probe, resolveExecutable } from "../internal/which.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../types/permissions.js";
@@ -206,7 +206,7 @@ export class CursorSession extends BaseSession {
     });
     const child = this.#runtime.spawn(this.#binary, args, {
       cwd: this.#cwd,
-      env: { ...process.env, ...this.options.env },
+      env: mergeEnvironment([process.env, this.options.env]),
       stdio: ["ignore", "pipe", "pipe"],
     });
     const run = new CursorRun(child, this.#binary, args, turnId);

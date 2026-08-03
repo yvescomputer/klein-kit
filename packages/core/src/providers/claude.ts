@@ -1,7 +1,7 @@
-import type { ChildProcess } from "node:child_process";
 import type { ProviderAdapter } from "../adapter.js";
 import { ProviderNotInstalledError } from "../errors.js";
-import { spawnAgentProcess } from "../internal/process.js";
+import { mergeEnvironment } from "../internal/platform.js";
+import { spawnPipedAgentProcess } from "../internal/process.js";
 import { probe, which } from "../internal/which.js";
 import type { ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import type { SessionOptions } from "../types/session.js";
@@ -85,16 +85,11 @@ export function createClaudeAdapter(): ProviderAdapter {
         );
       }
 
-      const child = spawnAgentProcess(path, buildClaudeArgs(options), {
+      const child = spawnPipedAgentProcess(path, buildClaudeArgs(options), {
         cwd: options.cwd ?? process.cwd(),
         env: buildClaudeEnv(options),
-        stdio: ["pipe", "pipe", "pipe"],
       });
-      return new ClaudeSession(CLAUDE_CAPABILITIES, options, child as ChildProcess & {
-        stdin: NonNullable<ChildProcess["stdin"]>;
-        stdout: NonNullable<ChildProcess["stdout"]>;
-        stderr: NonNullable<ChildProcess["stderr"]>;
-      });
+      return new ClaudeSession(CLAUDE_CAPABILITIES, options, child);
     },
   };
 }
@@ -138,7 +133,7 @@ export function buildClaudeArgs(options: ClaudeSessionOptions): string[] {
  * that would outrank the machine's `/login` session.
  */
 export function buildClaudeEnv(options: SessionOptions): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...options.env };
+  const env = mergeEnvironment([process.env, options.env]);
   const providerOptions = asClaudeProviderOptions(options.providerOptions);
   if (providerOptions.subscriptionAuth === true || providerOptions.auth === "subscription") {
     for (const name of NON_SUBSCRIPTION_AUTH_ENV) delete env[name];
