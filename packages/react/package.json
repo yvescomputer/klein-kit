@@ -1,0 +1,71 @@
+{
+  "name": "@klein-kit/react",
+  "version": "0.1.0",
+  "description": "React hooks for klein-kit: stream local coding-agent sessions, permissions, plans, todos, and cross-agent workflows into your UI.",
+  "license": "MIT",
+  "author": "Yves Computer Company",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./workflow": {
+      "types": "./dist/workflow.d.ts",
+      "default": "./dist/workflow.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "peerDependencies": {
+    "@klein-kit/core": "workspace:^",
+    "@klein-kit/orchestrate": "workspace:^",
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "@klein-kit/orchestrate": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@klein-kit/core": "workspace:*",
+    "@klein-kit/orchestrate": "workspace:*",
+    "@testing-library/react": "^16.1.0",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "jsdom": "^25.0.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yvescomputer/klein-kit.git",
+    "directory": "packages/react"
+  },
+  "homepage": "https://github.com/yvescomputer/klein-kit#readme",
+  "bugs": "https://github.com/yvescomputer/klein-kit/issues",
+  "keywords": [
+    "react",
+    "hooks",
+    "ai",
+    "coding-agent",
+    "sdk",
+    "klein-kit"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

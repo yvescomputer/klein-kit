@@ -1,6 +1,6 @@
-![Klein Kit by Yves Computer](./assets/klein-kit-banner.png)
-
-# klein-kit
+<p align="center">
+  <img src="./assets/klein-kit-banner.png" alt="Klein Kit by Yves Computer Co." width="600">
+</p>
 
 **One TypeScript SDK for every local coding agent.** klein-kit drives the coding agents already installed and logged in on your machine — Codex, Claude Code, OpenCode, Cursor, and Pi — through a single, protocol-native session API. Build your own AI coding product without picking a vendor or re-implementing five protocols.
 

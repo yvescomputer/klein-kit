@@ -1,0 +1,56 @@
+---
+title: Quickstart
+description: Detect providers and run your first turn
+icon: Rocket
+---
+
+## Install
+
+```sh
+pnpm add @klein-kit/core
+```
+
+Requires macOS or Linux, and at least one supported agent CLI installed and logged in (Codex, Claude Code, OpenCode, or Pi).
+
+## Detect, prompt, stream
+
+```ts
+import { createAgent, detectProviders } from "@klein-kit/core";
+
+// What's installed and logged in on this machine?
+console.log(await detectProviders());
+
+const session = await createAgent({
+  provider: "codex",
+  permissionMode: "ask",
+  onPermissionRequest: async (req) => {
+    // Your UI decides. req carries the native payload on req.raw.
+    return { behavior: req.kind === "shell" ? "deny" : "allow" };
+  },
+});
+
+const turn = session.prompt("Fix the failing test in src/auth.ts");
+for await (const event of turn) {
+  switch (event.type) {
+    case "message.delta":   process.stdout.write(event.text); break;
+    case "plan.updated":    renderPlan(event.plan); break;
+    case "tool.started":    console.log(`→ ${event.tool.name}`); break;
+    case "usage.updated":   showContextMeter(event.usage); break;
+  }
+}
+const result = await turn; // { text, usage, filesChanged, stopReason }
+
+// Resume later, even after your app restarts:
+const id = session.nativeSessionId;
+```
+
+A `Turn` is both an async iterable of [events](/docs/events) and a promise of the final result — iterate it for streaming UI, await it for the outcome.
+
+## Next steps
+
+<Cards>
+  <Card title="Sessions & turns" href="/docs/sessions" description="The full session API" />
+  <Card title="Events" href="/docs/events" description="Every AgentEvent type" />
+  <Card title="Permissions" href="/docs/permissions" description="Approval modes and the permission round-trip" />
+  <Card title="Workflows" href="/docs/workflows" description="Multi-agent pipelines with @klein-kit/orchestrate" />
+</Cards>

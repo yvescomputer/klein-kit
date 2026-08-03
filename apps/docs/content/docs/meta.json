@@ -1,0 +1,20 @@
+{
+  "title": "Documentation",
+  "pages": [
+    "index",
+    "quickstart",
+    "---Core---",
+    "sessions",
+    "events",
+    "permissions",
+    "queueing",
+    "resume",
+    "capabilities",
+    "---Orchestrate---",
+    "workflows",
+    "task-document",
+    "---Reference---",
+    "providers",
+    "cli"
+  ]
+}
