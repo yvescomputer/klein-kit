@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { BaseSession } from "../../internal/base-session.js";
-import { terminateProcessTree } from "../../internal/process.js";
+import { terminateProcessTree, type TerminableProcess } from "../../internal/process.js";
 import { ProtocolError } from "../../errors.js";
 import type { FileChange, PlanStep, SubagentInfo, TodoItem, ToolKind } from "../../types/events.js";
 import type {
@@ -21,7 +20,7 @@ import type {
 } from "../../types/session.js";
 
 /** The slice of the spawned CLI process the session drives; lets tests inject a fake. */
-export interface ClaudeProcess {
+export interface ClaudeProcess extends TerminableProcess {
   stdin: Writable;
   stdout: Readable;
   stderr: Readable;
@@ -244,7 +243,7 @@ export class ClaudeSession extends BaseSession {
     if (!this.#child.stdin.destroyed) this.#child.stdin.end();
     // `killed` only means a signal was requested; it does not prove the child
     // or its descendants exited, so always run the process-tree backstop.
-    await terminateProcessTree(this.#child as unknown as ChildProcess);
+    await terminateProcessTree(this.#child);
   }
 
   // ---- process plumbing ----------------------------------------------------

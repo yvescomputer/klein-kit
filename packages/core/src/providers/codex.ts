@@ -1,6 +1,7 @@
 import type { ProviderAdapter } from "../adapter.js";
 import type { ProviderCapabilities } from "../types/provider.js";
 import { ProviderNotInstalledError } from "../errors.js";
+import { mergeEnvironment } from "../internal/platform.js";
 import { runCommand } from "../internal/process.js";
 import { probe, which } from "../internal/which.js";
 import { CodexJsonRpcClient } from "./codex/protocol.js";
@@ -47,7 +48,7 @@ export function createCodexAdapter(): ProviderAdapter {
       if (!path) throw new ProviderNotInstalledError("codex", "install: npm i -g @openai/codex");
       const client = CodexJsonRpcClient.spawn(path, {
         cwd: options.cwd ?? process.cwd(),
-        env: { ...process.env, ...options.env },
+        env: mergeEnvironment([process.env, options.env]),
       });
       const session = new CodexSession(capabilities, options, client);
       try {

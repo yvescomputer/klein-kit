@@ -1,4 +1,4 @@
-import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import type { ProviderCapabilities } from "../../types/provider.js";
@@ -16,7 +16,8 @@ import type {
   UserInputPart,
 } from "../../types/session.js";
 import { BaseSession } from "../../internal/base-session.js";
-import { spawnAgentProcess, terminateProcessTree } from "../../internal/process.js";
+import { mergeEnvironment } from "../../internal/platform.js";
+import { spawnPipedAgentProcess, terminateProcessTree } from "../../internal/process.js";
 import { ProtocolError } from "../../errors.js";
 import { GATE_COMMAND } from "./permission-gate.js";
 import {
@@ -90,18 +91,17 @@ export class PiSession extends BaseSession {
       ...spawnOptions,
       permissionMode: this.permissionMode,
     });
-    this.#child = spawnAgentProcess(binary, args, {
+    this.#child = spawnPipedAgentProcess(binary, args, {
       cwd: options.cwd ?? process.cwd(),
-      env: {
+      env: mergeEnvironment([
         // Startup update/telemetry checks add latency and network I/O a library
         // driving Pi never wants; the user's own setting still wins.
-        PI_OFFLINE: "1",
-        ...process.env,
-        ...options.env,
-        KLEIN_KIT_PI_PERMISSION_MODE: this.permissionMode,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    }) as ChildProcessWithoutNullStreams;
+        { PI_OFFLINE: "1" },
+        process.env,
+        options.env,
+        { KLEIN_KIT_PI_PERMISSION_MODE: this.permissionMode },
+      ]),
+    });
     this.#bindProcess();
   }
 
@@ -177,7 +177,7 @@ export class PiSession extends BaseSession {
     this.#pending.clear();
     if (this.#child.exitCode !== null || this.#child.signalCode !== null) return;
     this.#child.stdin.end();
-    await terminateProcessTree(this.#child as ChildProcess);
+    await terminateProcessTree(this.#child);
   }
 
   #handle(): PiRpcHandle {
