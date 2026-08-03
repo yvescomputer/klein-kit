@@ -63,6 +63,9 @@ describe("OpenCode protocol translation", () => {
       .toEqual(['{"type":"session.idle"}']);
 
     expect(splitSseFrames("data: a\r\ndata: b\r\n\r\n").data).toEqual(["a\nb"]);
+    const splitCrLf = splitSseFrames("data: split\r");
+    expect(splitCrLf.data).toEqual([]);
+    expect(splitSseFrames(`${splitCrLf.rest}\n\r\n`).data).toEqual(["split"]);
     expect(splitSseFrames(": keep-alive\n\ndata:{}\n\n").data).toEqual(["{}"]);
     expect(splitSseFrames('data: {"partial":').data).toEqual([]);
   });

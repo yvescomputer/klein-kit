@@ -12,8 +12,9 @@ class FakeClaudeProcess extends EventEmitter implements ClaudeProcess {
   readonly stderr = new PassThrough();
   killed = false;
 
-  kill(): boolean {
+  kill(signal: NodeJS.Signals | number = "SIGTERM"): boolean {
     this.killed = true;
+    queueMicrotask(() => this.emit("exit", null, typeof signal === "string" ? signal : null));
     return true;
   }
 

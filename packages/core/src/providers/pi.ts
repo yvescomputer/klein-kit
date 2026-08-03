@@ -1,10 +1,10 @@
 import { stat } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderAdapter } from "../adapter.js";
 import type { ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import { ProtocolError, ProviderNotInstalledError } from "../errors.js";
+import { piAgentDirectory } from "../internal/platform.js";
 import { probe, which } from "../internal/which.js";
 import { PiSession } from "./pi/session.js";
 
@@ -89,7 +89,7 @@ interface AuthInspection {
  * and size are read — never its contents.
  */
 async function inspectPiAuth(): Promise<AuthInspection> {
-  const agentDirectory = process.env["PI_CODING_AGENT_DIR"] ?? join(homedir(), ".pi", "agent");
+  const agentDirectory = piAgentDirectory();
   const authPath = join(agentDirectory, "auth.json");
   const envProviders = PROVIDER_KEY_VARS.filter((name) => (process.env[name] ?? "") !== "");
   const envNote = envProviders.length > 0

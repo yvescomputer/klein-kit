@@ -1,5 +1,6 @@
 import type { AgentEventOf, AgentEventType, FileChange, ToolKind } from "../../types/events.js";
 import type { Usage } from "../../types/session.js";
+import { pathsEqual } from "../../internal/platform.js";
 
 /**
  * One parsed `stream-json` line. Cursor documents that *"field additions may
@@ -92,7 +93,7 @@ function translateInit(raw: CursorRecord, emit: CursorEmit, context: CursorTrans
   });
 
   const nativeCwd = stringField(raw, "cwd");
-  if (nativeCwd && nativeCwd !== context.cwd) {
+  if (nativeCwd && !pathsEqual(nativeCwd, context.cwd)) {
     emit({
       type: "notice",
       level: "warning",

@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { ProtocolError } from "../../errors.js";
+import { spawnAgentProcess, terminateProcessTree } from "../../internal/process.js";
 
 export type CodexRequestId = string | number;
 
@@ -74,10 +74,10 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
   }
 
   static spawn(binary: string, options: SpawnOptionsWithoutStdio): CodexJsonRpcClient {
-    return new CodexJsonRpcClient(spawn(binary, ["app-server", "--stdio"], {
+    return new CodexJsonRpcClient(spawnAgentProcess(binary, ["app-server", "--stdio"], {
       ...options,
       stdio: ["pipe", "pipe", "pipe"],
-    }));
+    }) as ChildProcessWithoutNullStreams);
   }
 
   request(method: string, params: unknown): Promise<unknown> {
@@ -132,10 +132,7 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
     }
     if (this.process.stdin.writable) this.process.stdin.end();
     if (await this.#waitForExit(500)) return;
-    this.process.kill("SIGTERM");
-    if (await this.#waitForExit(1_000)) return;
-    this.process.kill("SIGKILL");
-    await this.#waitForExit(500);
+    await terminateProcessTree(this.process, { graceMs: 1_000, killGraceMs: 500 });
     this.#finish();
   }
 

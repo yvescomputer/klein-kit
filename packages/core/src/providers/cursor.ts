@@ -1,12 +1,10 @@
-import { spawn } from "node:child_process";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { access, constants } from "node:fs/promises";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
 import type { ProviderAdapter } from "../adapter.js";
 import { CapabilityUnsupportedError, ProviderNotInstalledError } from "../errors.js";
 import { BaseSession } from "../internal/base-session.js";
-import { probe, which } from "../internal/which.js";
+import { cursorBinaryFallbacks } from "../internal/platform.js";
+import { spawnAgentProcess, terminateProcessTree } from "../internal/process.js";
+import { probe, resolveExecutable } from "../internal/which.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../types/permissions.js";
 import type { ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import type { SessionOptions, TurnOptions, UserInput, UserInputPart } from "../types/session.js";
@@ -36,19 +34,14 @@ export const cursorCapabilities: ProviderCapabilities = {
   midSessionModelChange: "emulated",
 };
 
-/** How long a terminated turn gets to exit before SIGTERM escalates to SIGKILL. */
-const TERMINATE_GRACE_MS = 1_000;
-const KILL_GRACE_MS = 250;
 /** Cap on retained stderr; it is only ever used to annotate a failure message. */
 const STDERR_LIMIT = 8_192;
-
-type CursorSignal = "SIGTERM" | "SIGKILL";
 
 export interface CursorRuntime {
   resolveBinary(override?: string): Promise<string | undefined>;
   probe(binary: string, args: string[]): Promise<string | undefined>;
   spawn(binary: string, args: string[], options: SpawnOptions): ChildProcess;
-  signalProcessGroup(child: ChildProcess, signal: CursorSignal): void;
+  terminateProcessTree(child: ChildProcess): Promise<void>;
 }
 
 /** Per-turn options Cursor understands. Anything else is reported and ignored. */
@@ -102,22 +95,10 @@ const defaultRuntime: CursorRuntime = {
   resolveBinary: resolveCursorBinary,
   probe,
   spawn(binary, args, options) {
-    return spawn(binary, args, options);
+    return spawnAgentProcess(binary, args, options);
   },
-  signalProcessGroup(child, signal) {
-    if (child.pid !== undefined && process.platform !== "win32") {
-      try {
-        process.kill(-child.pid, signal);
-        return;
-      } catch {
-        // Not a group leader after all; fall through to the plain signal.
-      }
-    }
-    try {
-      child.kill(signal);
-    } catch {
-      // Exiting between the liveness check and the kill is harmless.
-    }
+  async terminateProcessTree(child) {
+    await terminateProcessTree(child);
   },
 };
 
@@ -226,7 +207,6 @@ export class CursorSession extends BaseSession {
     const child = this.#runtime.spawn(this.#binary, args, {
       cwd: this.#cwd,
       env: { ...process.env, ...this.options.env },
-      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
     const run = new CursorRun(child, this.#binary, args, turnId);
@@ -266,7 +246,7 @@ export class CursorSession extends BaseSession {
       buffer += chunk.toString();
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
-      for (const line of lines) this.#consumeLine(line, run);
+      for (const line of lines) this.#consumeLine(stripCarriageReturn(line), run);
     });
 
     child.stderr?.setEncoding("utf8");
@@ -284,7 +264,7 @@ export class CursorSession extends BaseSession {
     });
 
     child.once("close", (code, signal) => {
-      this.#consumeLine(buffer, run);
+      this.#consumeLine(stripCarriageReturn(buffer), run);
       buffer = "";
       run.markExited();
       this.#forget(run);
@@ -311,14 +291,11 @@ export class CursorSession extends BaseSession {
     if (this.#run === run) this.#run = undefined;
   }
 
-  /** Signal the whole process group, escalating to SIGKILL, and forget the run. */
+  /** Terminate the whole process tree and forget the run. */
   async #terminate(run: CursorRun): Promise<void> {
     this.#forget(run);
     run.expectedExit = true;
-    this.#runtime.signalProcessGroup(run.child, "SIGTERM");
-    if (await settledWithin(run.exited, TERMINATE_GRACE_MS)) return;
-    this.#runtime.signalProcessGroup(run.child, "SIGKILL");
-    await settledWithin(run.exited, KILL_GRACE_MS);
+    await this.#runtime.terminateProcessTree(run.child);
   }
 
   #consumeLine(line: string, run: CursorRun): void {
@@ -459,18 +436,6 @@ function renderUserInputPart(part: UserInputPart): string {
   return part.type === "file" ? `Read the file at: ${part.path}` : `Inspect the image at: ${part.path}`;
 }
 
-/** Resolve when `promise` settles, or with `false` once `ms` elapses. Never leaks the timer. */
-function settledWithin(promise: Promise<void>, ms: number): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => resolve(false), ms);
-    timer.unref?.();
-    void promise.then(() => {
-      clearTimeout(timer);
-      resolve(true);
-    });
-  });
-}
-
 async function resolveCursorBinary(override?: string): Promise<string | undefined> {
   // An explicit SessionOptions.binaryPath is an instruction, not another probe
   // hint: never silently fall back to a different installation.
@@ -484,8 +449,7 @@ async function resolveCursorBinary(override?: string): Promise<string | undefine
     process.env["CURSOR_AGENT_EXECUTABLE"],
     "agent",
     "cursor-agent",
-    join(homedir(), ".local", "bin", "agent"),
-    join(homedir(), ".local", "bin", "cursor-agent"),
+    ...cursorBinaryFallbacks(),
   ].filter((candidate): candidate is string => Boolean(candidate));
 
   for (const candidate of new Set(candidates)) {
@@ -495,16 +459,8 @@ async function resolveCursorBinary(override?: string): Promise<string | undefine
   return undefined;
 }
 
-async function resolveExecutable(candidate: string): Promise<string | undefined> {
-  if (isAbsolute(candidate) || /[\\/]/.test(candidate)) {
-    try {
-      await access(candidate, constants.X_OK);
-      return candidate;
-    } catch {
-      return undefined;
-    }
-  }
-  return which(candidate);
+function stripCarriageReturn(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
 }
 
 function applyAuthenticationStatus(status: ProviderStatus, output: string): void {
