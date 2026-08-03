@@ -12,6 +12,7 @@ Think AI SDK, but for local agent CLIs: no API keys, no cloud proxy. Each adapte
 |---|---|
 | `@klein-kit/core` | Protocol-native clients: unified sessions, streaming events, permissions, plans/todos, usage, resume. Zero runtime dependencies. |
 | `@klein-kit/orchestrate` | Cross-agent workflows: DAG dependencies, task-state handoffs, reviewer loops, verify/repair (CI repair), conflict reconciliation, subagents on every provider. |
+| `@klein-kit/react` | React hooks: stream local coding-agent sessions, permissions, plans, todos, and cross-agent workflows into your UI. |
 
 ## Quick start
 
@@ -112,7 +113,7 @@ Early (0.1). Protocol research for each provider lives in `docs/research/` — e
 
 Known limits for 0.1:
 
-- **macOS/Linux only.** Windows spawn/kill paths are untested.
+- **Windows is supported but not yet live-verified.** Spawn/kill paths (PATHEXT discovery, `.cmd`/`.ps1` shims, `taskkill` trees) are unit-tested and CI runs on `windows-latest`, but the live smoke suite has only run on macOS/Linux.
 - **`full-auto` maps to each backend's bypass mode** (e.g. Claude's `bypassPermissions`, Codex `approval_policy: never`). Only expose it in trusted contexts.
 - Codex's `ask` mode inherits its sandbox semantics: in-workspace file edits are auto-approved natively and won't reach your permission handler; shell commands outside the sandbox will.
 - Provider CLIs churn. Adapters emit anything unrecognized as `unknown` events rather than breaking, but pin the CLI versions above for best results.

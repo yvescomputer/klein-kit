@@ -68,8 +68,17 @@ Spawns `pi --mode rpc`. Install: `@earendil-works/pi-coding-agent`.
 - Auth detected from `~/.pi/agent/auth.json` or provider env keys.
 - `mcpServers` produce a `notice` warning (not attached).
 
+## Windows
+
+Windows is supported: executable discovery honors `PATHEXT`, npm `.cmd`/`.bat` shims and `.ps1` launchers are spawned without ever constructing a shell command, and process trees are terminated via `taskkill /T /F`. CI runs the full unit suite on `windows-latest`.
+
+Caveats:
+
+- The "live-verified end to end" column above reflects macOS/Linux runs — the live smoke suite hasn't been run against real Windows binaries yet.
+- Termination on Windows is immediately forceful (`taskkill /F`); the POSIX SIGTERM grace window doesn't apply.
+- `.ps1` launchers use `powershell.exe` (Windows PowerShell 5.1) unless `POWERSHELL_EXE` points at `pwsh`.
+
 ## Known limits (0.1)
 
-- **macOS/Linux only.** Windows spawn/kill paths are untested.
 - **`full-auto` maps to each backend's bypass mode.** Only expose it in trusted contexts.
 - Provider CLIs churn. Adapters emit anything unrecognized as `unknown` events rather than breaking, but pin the versions each adapter was built against: codex 0.146.0, claude 2.1.220, opencode 1.3.0, pi latest.
