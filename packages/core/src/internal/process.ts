@@ -1,9 +1,11 @@
 import { spawn } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
 import type {
   ChildProcess,
   ChildProcessWithoutNullStreams,
   SpawnOptions,
 } from "node:child_process";
+import { resolveCmdShim, type CmdShimTarget } from "./cmd-shim.js";
 import { currentPlatform, environmentValue, isWindows, pathForPlatform } from "./platform.js";
 
 export interface ProcessRuntime {
@@ -11,7 +13,13 @@ export interface ProcessRuntime {
   env: NodeJS.ProcessEnv;
   spawn(command: string, args: string[], options: SpawnOptions): ChildProcess;
   kill(pid: number, signal: NodeJS.Signals): void;
+  /** Reading a Windows shim is optional: without it, shims route through cmd.exe. */
+  readText?(path: string): string | undefined;
+  isFile?(path: string): boolean;
 }
+
+/** What `prepareSpawn` needs; the file accessors stay optional so POSIX callers can omit them. */
+type SpawnContext = Pick<ProcessRuntime, "platform" | "env" | "readText" | "isFile">;
 
 /**
  * The child-process surface `terminateProcessTree` needs. Adapters declare
@@ -42,6 +50,20 @@ const defaultRuntime: ProcessRuntime = {
   kill(pid, signal) {
     process.kill(pid, signal);
   },
+  readText(path) {
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      return undefined;
+    }
+  },
+  isFile(path) {
+    try {
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  },
 };
 
 const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
@@ -58,7 +80,7 @@ export function prepareSpawn(
   binary: string,
   args: readonly string[],
   options: SpawnOptions,
-  runtime: Pick<ProcessRuntime, "platform" | "env"> = defaultRuntime,
+  runtime: SpawnContext = defaultRuntime,
 ): SpawnPlan {
   if (!isWindows(runtime.platform)) {
     return { command: binary, args: [...args], options };
@@ -68,11 +90,17 @@ export function prepareSpawn(
   // an extension and route an npm shim straight into CreateProcess.
   const extension = pathForPlatform(runtime.platform).extname(binary).toLowerCase();
   if (extension === ".cmd" || extension === ".bat") {
+    // An npm shim exists only to locate an interpreter and hand it a script.
+    // Running that pair directly keeps argv byte-exact and skips cmd entirely.
+    const shim = readCmdShim(binary, runtime);
+    if (shim) return { command: shim.command, args: [...shim.args, ...args], options };
+
     for (const argument of args) {
       if (!CMD_UNREPRESENTABLE.test(argument)) continue;
       throw new Error(
         `cannot pass an argument containing a newline or NUL byte to the Windows shim ` +
-          `"${binary}": cmd.exe would run everything after the newline as a separate ` +
+          `"${binary}": it is not an npm shim klein-kit can bypass, so the arguments must ` +
+          `go through cmd.exe, which would run everything after the newline as a separate ` +
           `command. Use a single-line value, or point SessionOptions.binaryPath at a ` +
           `native .exe.`,
       );
@@ -115,9 +143,19 @@ export function prepareSpawn(
  * whitespace or a quote would corrupt cmd's parse of its own command line.
  * Falling back to the bare name lets CreateProcess resolve it through PATH.
  */
-function comspec(runtime: Pick<ProcessRuntime, "platform" | "env">): string {
+function comspec(runtime: SpawnContext): string {
   const configured = environmentValue(runtime.env, "COMSPEC", runtime.platform);
   return configured && !/[\s"]/.test(configured) ? configured : "cmd.exe";
+}
+
+/** Bypass an npm shim when the runtime can read it and the shim shape is one we model. */
+function readCmdShim(binary: string, runtime: SpawnContext): CmdShimTarget | undefined {
+  const { readText, isFile } = runtime;
+  if (!readText || !isFile) return undefined;
+  return resolveCmdShim(binary, {
+    readText: (path) => readText(path),
+    isFile: (path) => isFile(path),
+  });
 }
 
 /** Spawn one long-lived CLI in its own POSIX process group. */
