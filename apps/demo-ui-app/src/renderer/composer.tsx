@@ -1,7 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ArrowUp, Check, ChevronDown, Cpu, Eye, Hand, PencilLine, Zap } from "lucide-react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { ArrowUp, Check, ChevronDown, Eye, Hand, PencilLine, Zap } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { PermissionMode, ProviderId } from "@klein-kit/core";
+import { BrandIcon, modelBrand } from "./brand-icons.js";
+import {
+  buildComposerPayload,
+  ComposerContextStack,
+  type ComposerContextItem,
+} from "./composer-context.js";
+import { useDismiss } from "./hooks.js";
+import { formatModelName } from "./state.js";
 
 const MULTILINE_HEIGHT_THRESHOLD = 58;
 const COMPACT_FIT_BUFFER = 32;
@@ -36,25 +44,6 @@ const MODES: [ModeOption, ...ModeOption[]] = [
   },
 ];
 
-/** Close an open popover on Escape or on any pointer press outside `wrapRef`. */
-function useDismiss(open: boolean, wrapRef: React.RefObject<HTMLElement>, close: () => void) {
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      if (!wrapRef.current?.contains(event.target as Node)) close();
-    };
-    document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("pointerdown", onPointerDown);
-    };
-  }, [open, wrapRef, close]);
-}
-
 function ModeMenu({
   mode,
   onModeChange,
@@ -75,12 +64,11 @@ function ModeMenu({
         aria-expanded={open}
         aria-haspopup="listbox"
         aria-label={`Permission mode: ${active.label}`}
-        className="mode-trigger"
+        className="mode-trigger mode-trigger-icon-only"
         onClick={() => setOpen((current) => !current)}
+        title={active.label}
       >
         <ActiveIcon size={13} strokeWidth={2} />
-        <span>{active.label}</span>
-        <ChevronDown className="mode-caret" size={12} />
       </button>
       {open && (
         <div className="mode-menu" role="listbox">
@@ -152,9 +140,12 @@ function ModelMenu({
         aria-label={`Model: ${model ?? "provider default"}`}
         className="mode-trigger"
         onClick={() => setOpen((current) => !current)}
+        title={model ?? undefined}
       >
-        <Cpu size={13} strokeWidth={2} />
-        <span className="model-trigger-label">{model ?? "Model"}</span>
+        <BrandIcon brand={modelBrand(provider, model)} size={13} />
+        <span className="model-trigger-label">
+          {model === null ? "Model" : formatModelName(model)}
+        </span>
         <ChevronDown className="mode-caret" size={12} />
       </button>
       {open && (
@@ -169,9 +160,15 @@ function ModelMenu({
                 key={option}
                 role="option"
                 onClick={() => choose(option)}
+                title={option}
               >
+                <BrandIcon
+                  brand={modelBrand(provider, option)}
+                  className="mode-option-icon"
+                  size={15}
+                />
                 <span className="mode-option-text">
-                  <span className="mode-option-label">{option}</span>
+                  <span className="mode-option-label">{formatModelName(option)}</span>
                 </span>
                 {selected && <Check className="mode-option-check" size={14} strokeWidth={2.5} />}
               </button>
@@ -198,7 +195,14 @@ export function Composer({
   provider,
   model,
   modelChangeSupported,
+  disabled,
+  focused,
+  focusRequest,
+  contextItems,
   onSend,
+  onClearContext,
+  onRemoveContext,
+  onHeightChange,
   onInterrupt,
   onModeChange,
   onModelChange,
@@ -208,13 +212,24 @@ export function Composer({
   provider: ProviderId;
   model: string | null;
   modelChangeSupported: boolean;
+  /** No live session behind this composer: input is inert. */
+  disabled: boolean;
+  /** Take focus — set on the active tab only, so every pane doesn't fight for it. */
+  focused: boolean;
+  /** Incremented when an outside action, such as Reference, should return focus here. */
+  focusRequest: number;
+  contextItems: readonly ComposerContextItem[];
   onSend: (text: string) => void;
+  onClearContext: () => void;
+  onRemoveContext: (id: string) => void;
+  onHeightChange: (height: number) => void;
   onInterrupt: () => void;
   onModeChange: (mode: PermissionMode) => void;
   onModelChange: (model: string) => void;
 }) {
   const [value, setValue] = useState("");
   const [multiline, setMultiline] = useState(false);
+  const shellRef = useRef<HTMLDivElement>(null);
   const pearlRef = useRef<HTMLElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const leadingRef = useRef<HTMLDivElement>(null);
@@ -269,22 +284,44 @@ export function Composer({
     );
   }, [value, fitsCompactLine]);
 
+  useLayoutEffect(() => {
+    if (focused) textareaRef.current?.focus();
+  }, [focused, focusRequest]);
+
+  useLayoutEffect(() => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const sync = () => onHeightChange(Math.ceil(shell.getBoundingClientRect().height));
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(shell);
+    return () => observer.disconnect();
+  }, [onHeightChange]);
+
   const submit = () => {
-    const text = value.trim();
-    if (!text || running) return;
+    const text = buildComposerPayload(contextItems, value);
+    if (!text || running || disabled) return;
     setValue("");
+    onClearContext();
     onSend(text);
   };
 
   return (
-    <div className="composer-shell">
+    <div className="composer-shell" ref={shellRef}>
       <div className="composer-fade" />
       <div className="composer-content">
-        <section className="pearl" data-multiline={multiline ? "true" : "false"} ref={pearlRef}>
+        <ComposerContextStack items={contextItems} onRemove={onRemoveContext} />
+        <section
+          className="pearl"
+          data-context={contextItems.length > 0 ? "true" : "false"}
+          data-disabled={disabled ? "true" : "false"}
+          data-multiline={multiline ? "true" : "false"}
+          ref={pearlRef}
+        >
           <div className="pearl-editor">
             <textarea
-              autoFocus
-              placeholder="What are we cooking today?"
+              disabled={disabled}
+              placeholder={disabled ? "No live session" : "What are we cooking today?"}
               ref={textareaRef}
               rows={1}
               value={value}
@@ -313,7 +350,7 @@ export function Composer({
                 <button
                   aria-label="Send"
                   className="send-button"
-                  disabled={value.trim().length === 0}
+                  disabled={disabled || (value.trim().length === 0 && contextItems.length === 0)}
                   onClick={submit}
                 >
                   <ArrowUp size={18} strokeWidth={2.25} />

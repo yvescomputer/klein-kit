@@ -4,14 +4,35 @@
   --muted: #8b8b8b;
   --faint: color-mix(in oklab, var(--foreground) 6%, transparent);
   --border: color-mix(in oklab, var(--foreground) 11%, transparent);
+  --strip: #dfe2e7;
+  --overlay: color-mix(in oklab, #000000 32%, transparent);
+
+  --p-blue: #2f6df6;
+  --p-violet: #7a5af5;
+  --p-teal: #0f9b9b;
+  --p-green: #2f9e44;
+  --p-amber: #cf8109;
+  --p-rose: #dd4278;
+  --p-slate: #74828f;
+
   color-scheme: light dark;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --background: #101010;
+    --background: #151515;
     --foreground: #ececec;
-    --muted: #808080;
+    --muted: #838383;
+    --strip: #070707;
+    --overlay: color-mix(in oklab, #000000 55%, transparent);
+
+    --p-blue: #6b9bff;
+    --p-violet: #a58bff;
+    --p-teal: #35bdbd;
+    --p-green: #5fc46f;
+    --p-amber: #eaa63c;
+    --p-rose: #ff7aa5;
+    --p-slate: #97a3af;
   }
 }
 
@@ -28,7 +49,7 @@ body,
 }
 
 body {
-  background: var(--background);
+  background: var(--strip);
   color: var(--foreground);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 14px;
@@ -46,44 +67,23 @@ button {
   cursor: pointer;
 }
 
+input {
+  font: inherit;
+}
+
 .app {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  /* Without an explicit second column the implicit one sizes to max-content, and
+     a full tab strip would stretch the window instead of shrinking its tabs.
+     The first column is the history sidebar, and collapses when it is hidden. */
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   height: 100%;
 }
 
-/* ---------- header ---------- */
-
-.header {
-  -webkit-app-region: drag;
-  align-items: center;
-  display: flex;
-  flex: none;
-  gap: 8px;
-  height: 52px;
-  padding: 0 14px 0 84px;
-  position: relative;
-  z-index: 40;
-}
-
-.header-title {
-  font-size: 13px;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.header-sub {
-  color: var(--muted);
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.header-spacer {
-  flex: 1;
+.icon-button[data-on="true"] {
+  background: var(--faint);
+  color: var(--foreground);
 }
 
 .icon-button {
@@ -92,10 +92,11 @@ button {
   border-radius: 8px;
   color: var(--muted);
   display: inline-flex;
-  height: 30px;
+  flex: none;
+  height: 28px;
   justify-content: center;
   transition: background-color 120ms ease, color 120ms ease;
-  width: 30px;
+  width: 28px;
 }
 
 .icon-button:hover {
@@ -103,121 +104,945 @@ button {
   color: var(--foreground);
 }
 
-/* ---------- home ---------- */
+/* ---------- tab strip ---------- */
 
-.home {
-  align-items: center;
+.strip {
+  -webkit-app-region: drag;
+  align-items: flex-end;
+  display: flex;
+  grid-column: 1 / -1;
+  height: 40px;
+  padding: 0 8px;
+}
+
+body[data-platform="darwin"] .strip {
+  padding-left: 84px;
+}
+
+.strip-tabs {
+  align-items: flex-end;
   display: flex;
   flex: 1;
-  flex-direction: column;
-  justify-content: center;
-  padding: 24px;
+  gap: 3px;
+  min-width: 0;
+  /* Past the per-tab minimum the strip scrolls, like Chrome's does. */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
 }
 
-.home-mark {
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+.strip-tabs::-webkit-scrollbar {
+  display: none;
 }
 
-.home-hint {
-  color: var(--muted);
-  font-size: 13px;
-  margin-top: 4px;
+/*
+ * A grid, not a flex row: the tab track is `minmax(0, --row-basis)`, so the
+ * group's own intrinsic width is the chip plus the width its tabs actually
+ * want. As a flex row it was intrinsically sized from its contents, and a flex
+ * item that can shrink contributes only its *content* width — tabs came out as
+ * wide as their titles, each a different size, never reaching the 188px they
+ * ask for. The track still shrinks to zero under pressure.
+ */
+.tab-group {
+  align-items: end;
+  background: color-mix(in oklab, var(--project) 15%, transparent);
+  border-radius: 11px 11px 0 0;
+  display: grid;
+  flex: 0 1 auto;
+  grid-template-columns: auto minmax(var(--row-min, 0), var(--row-basis, auto));
+  /*
+   * Room for an ellipsised chip plus the row's floor, so a crowded strip can
+   * never squeeze a group until its chip laps over its neighbour's. Stated as
+   * a constant on purpose: `min-content` would make the minimum depend on
+   * whether the close buttons are showing, which is itself decided by the
+   * measured width — the two chased each other every frame.
+   */
+  min-width: calc(44px + var(--row-min, 0px));
+  /* Belt and braces: whatever squeezes a group, its chip is clipped inside it
+     rather than painted over its neighbour. Clips nothing otherwise — the
+     active tab's corner curves sit inside the row's padding. */
+  overflow: hidden;
+  position: relative;
 }
 
-.home-cwd {
+.tab-group[data-collapsed="true"] {
+  flex: 0 0 auto;
+  grid-template-columns: auto 0;
+  min-width: 0;
+}
+
+.group-chip {
+  -webkit-app-region: no-drag;
   align-items: center;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  color: var(--muted);
-  display: flex;
-  font-size: 12px;
-  gap: 8px;
-  margin-top: 28px;
-  max-width: 420px;
-  padding: 7px 12px;
-  transition: color 120ms ease, border-color 120ms ease;
+  border-radius: 7px;
+  color: var(--project);
+  display: inline-flex;
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  gap: 2px;
+  height: 24px;
+  letter-spacing: -0.005em;
+  /* Symmetric: the group is sized by this chip while collapsed, so a
+     right-hand gap is the only thing keeping the tab count off its edge. */
+  margin: 0 5px 5px;
+  max-width: 160px;
+  min-width: 0;
+  padding: 0 6px 0 3px;
+  transition: background-color 120ms ease;
 }
 
-.home-cwd:hover {
-  border-color: color-mix(in oklab, var(--foreground) 24%, transparent);
-  color: var(--foreground);
+.group-chip:hover {
+  background: color-mix(in oklab, var(--project) 18%, transparent);
 }
 
-.home-cwd span {
+.group-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.home-providers {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 16px;
-  width: 320px;
+.group-count {
+  background: color-mix(in oklab, var(--project) 22%, transparent);
+  border-radius: 999px;
+  font-size: 10px;
+  margin-left: 2px;
+  padding: 0 5px;
 }
 
-.provider-row {
+.group-caret {
+  flex: none;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tab-group[data-collapsed="false"] .group-caret {
+  transform: rotate(90deg);
+}
+
+/*
+ * Collapsing animates the row's own width, measured and driven from tabs.tsx.
+ * Anything else animates a quantity that is not the one on screen: a max-width
+ * big enough for any tab count spends most of its travel on empty space, and a
+ * flex-basis of 188px is four times the width a crowded tab actually occupies —
+ * both read as a pause and then a snap. The row clips its tabs as it narrows;
+ * clipping happens at the padding edge, which is where the active tab's corner
+ * curves live, so they survive.
+ */
+/* The track's own floor (`--row-min`) is what stops tabs being ground down to
+   nothing; past it the strip scrolls, the way Chrome's does. */
+.group-tabs {
+  align-items: flex-end;
+  display: flex;
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 9px;
+  transition: padding 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.tab-group[data-collapsed="true"] .group-tabs {
+  padding: 0;
+  pointer-events: none;
+}
+
+.tab {
+  -webkit-app-region: no-drag;
+  align-items: center;
+  background-image: linear-gradient(var(--border), var(--border));
+  background-position: left 45%;
+  background-repeat: no-repeat;
+  background-size: 1px 16px;
+  border-radius: 10px 10px 0 0;
+  color: var(--muted);
+  display: flex;
+  /* Even shares of the row's width — see --row-basis above. */
+  flex: 1 1 0;
+  gap: 7px;
+  height: 34px;
+  min-width: 46px;
+  padding: 0 7px 0 8px;
+  position: relative;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    flex-basis 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    transform 200ms cubic-bezier(0.32, 0.72, 0, 1);
+  user-select: none;
+}
+
+.tab:first-child,
+.tab:hover,
+.tab[data-active="true"],
+.tab[data-active="true"] + .tab {
+  background-image: none;
+}
+
+.tab:not([data-active="true"]):hover {
+  background-color: color-mix(in oklab, var(--foreground) 7%, transparent);
+  color: var(--foreground);
+}
+
+.tab[data-active="true"] {
+  background-color: var(--background);
+  color: var(--foreground);
+}
+
+/* The two concave corners that fuse the active tab into the toolbar below. */
+.tab[data-active="true"]::before,
+.tab[data-active="true"]::after {
+  bottom: 0;
+  content: "";
+  height: 9px;
+  position: absolute;
+  width: 9px;
+}
+
+.tab[data-active="true"]::before {
+  background: radial-gradient(circle at 0 0, transparent 9px, var(--background) 9.5px);
+  left: -9px;
+}
+
+.tab[data-active="true"]::after {
+  background: radial-gradient(circle at 100% 0, transparent 9px, var(--background) 9.5px);
+  right: -9px;
+}
+
+.tab[data-instant="true"] {
+  transition: none;
+  z-index: 5;
+}
+
+.tab-mark {
+  align-items: center;
+  color: var(--muted);
+  display: inline-flex;
+  flex: none;
+  height: 16px;
+  justify-content: center;
+  position: relative;
+  width: 16px;
+}
+
+.tab[data-active="true"] .tab-mark {
+  color: var(--foreground);
+}
+
+.tab-mark[data-status="error"] {
+  color: var(--p-rose);
+}
+
+/* A finished turn in a background tab, badged onto the mark rather than
+   replacing it — which agent it is stays readable. */
+.tab-unread {
+  background: var(--p-blue);
+  border-radius: 999px;
+  bottom: -1px;
+  height: 7px;
+  position: absolute;
+  right: -3px;
+  width: 7px;
+}
+
+.tab-title {
+  flex: 1;
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab-close {
+  align-items: center;
+  border-radius: 5px;
+  color: var(--muted);
+  display: inline-flex;
+  flex: none;
+  height: 18px;
+  justify-content: center;
+  opacity: 0;
+  transition: background-color 120ms ease, opacity 120ms ease;
+  width: 18px;
+}
+
+.tab:hover .tab-close,
+.tab[data-active="true"] .tab-close {
+  opacity: 1;
+}
+
+.tab-close:hover {
+  background: color-mix(in oklab, var(--foreground) 12%, transparent);
+  color: var(--foreground);
+}
+
+/* Crowded strip: the close button crowds out the title on tabs you are not
+   looking at, so only the active one keeps it; tighter still, titles go too and
+   the brand mark carries the tab. `data-size` is measured in tabs.tsx — a
+   container query would need `container-type` on the tab, which zeroes its
+   max-content contribution and squeezes every tab to its min-width. */
+.tab-group[data-size="narrow"] .tab:not([data-active="true"]) .tab-close,
+.tab-group[data-size="tiny"] .tab:not([data-active="true"]) .tab-close {
+  display: none;
+}
+
+.tab-group[data-size="tiny"] .tab:not([data-active="true"]) .tab-title {
+  display: none;
+}
+
+.strip-new {
+  -webkit-app-region: no-drag;
+  align-items: center;
+  border-radius: 8px;
+  color: var(--muted);
+  display: inline-flex;
+  flex: none;
+  height: 28px;
+  justify-content: center;
+  margin: 0 0 3px 4px;
+  transition: background-color 120ms ease, color 120ms ease;
+  width: 28px;
+}
+
+.strip-new:hover {
+  background: color-mix(in oklab, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+}
+
+/* ---------- toolbar ---------- */
+
+.toolbar {
+  -webkit-app-region: drag;
+  align-items: center;
+  background: var(--background);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  gap: 4px;
+  grid-column: 2;
+  height: 40px;
+  padding: 0 10px;
+}
+
+.toolbar-project {
+  -webkit-app-region: no-drag;
+  align-items: baseline;
+  border-radius: 8px;
+  display: flex;
+  gap: 8px;
+  max-width: 60%;
+  min-width: 0;
+  padding: 5px 9px;
+  transition: background-color 120ms ease;
+}
+
+.toolbar-project:hover {
+  background: var(--faint);
+}
+
+.toolbar-project svg {
+  align-self: center;
+  color: var(--muted);
+  flex: none;
+}
+
+/* Both halves have to be able to give, or a narrow window leaves the project
+   name at full width and the connection chip printed on top of it. */
+.toolbar-name {
+  font-size: 12.5px;
+  font-weight: 550;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toolbar-path {
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.toolbar-spacer {
+  flex: 1;
+}
+
+.conn-chip {
+  -webkit-app-region: no-drag;
   align-items: center;
   border: 1px solid var(--border);
-  border-radius: 12px;
-  display: flex;
-  gap: 10px;
-  padding: 11px 14px;
-  text-align: left;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.provider-row:not(:disabled):hover {
-  background: var(--faint);
-  border-color: color-mix(in oklab, var(--foreground) 22%, transparent);
-}
-
-.provider-row:disabled {
-  cursor: default;
-  opacity: 0.4;
-}
-
-.provider-name {
-  flex: 1;
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.provider-meta {
+  border-radius: 999px;
   color: var(--muted);
-  font-size: 11px;
+  display: inline-flex;
+  flex: 0 1 auto;
+  font-size: 11.5px;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 10px;
+  transition: border-color 120ms ease, color 120ms ease;
+  white-space: nowrap;
 }
 
-.provider-dot {
-  background: var(--muted);
+.conn-chip > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.conn-chip:hover {
+  border-color: color-mix(in oklab, var(--foreground) 24%, transparent);
+  color: var(--foreground);
+}
+
+.conn-dot {
+  background: var(--p-green);
   border-radius: 999px;
   flex: none;
   height: 6px;
   width: 6px;
 }
 
-.provider-dot[data-ok="true"] {
-  background: var(--foreground);
+.conn-dot[data-status="connecting"],
+.conn-dot[data-status="reconnecting"] {
+  animation: shimmer 1.2s ease-in-out infinite;
+  background: var(--p-amber);
 }
 
-.home-status {
+.conn-dot[data-status="closed"] {
+  background: var(--muted);
+}
+
+.conn-dot[data-status="blocked"] {
+  background: var(--p-rose);
+}
+
+/* ---------- history sidebar ---------- */
+
+.history {
+  animation: history-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  background: color-mix(in oklab, var(--background) 92%, var(--strip));
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  grid-column: 1;
+  grid-row: 2 / 4;
+  min-height: 0;
+  width: 264px;
+}
+
+@keyframes history-in {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.history-head {
+  -webkit-app-region: drag;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  gap: 2px;
+  height: 40px;
+  padding: 0 6px 0 12px;
+}
+
+.history-heading {
+  flex: 1;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.history-search {
+  align-items: center;
+  color: var(--muted);
+  display: flex;
+  gap: 7px;
+  margin: 8px 10px 4px;
+  padding: 5px 8px;
+  background: var(--faint);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  transition: border-color 120ms ease;
+}
+
+.history-search:focus-within {
+  border-color: color-mix(in oklab, var(--foreground) 20%, transparent);
+}
+
+.history-search input {
+  background: none;
+  border: none;
+  color: var(--foreground);
+  flex: 1;
+  font-size: 12.5px;
+  min-width: 0;
+  outline: none;
+}
+
+.history-clear {
+  align-items: center;
+  color: var(--muted);
+  display: inline-flex;
+}
+
+.history-clear:hover {
+  color: var(--foreground);
+}
+
+.history-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 6px 12px;
+  scrollbar-width: thin;
+}
+
+.history-group {
+  align-items: center;
+  color: var(--muted);
+  display: flex;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 10px 8px 4px;
+  text-transform: uppercase;
+}
+
+.history-group-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-group-count {
+  color: color-mix(in oklab, var(--muted) 70%, transparent);
+  margin-left: auto;
+}
+
+.history-row {
+  align-items: flex-start;
+  border-radius: 9px;
+  display: flex;
+  gap: 8px;
+  padding: 6px 8px;
+  text-align: left;
+  width: 100%;
+}
+
+.history-row[data-cursor="true"] {
+  background: var(--faint);
+}
+
+.history-row[data-active="true"] {
+  background: color-mix(in oklab, var(--foreground) 10%, transparent);
+}
+
+.history-mark {
+  align-items: center;
+  color: var(--muted);
+  display: inline-flex;
+  flex: none;
+  height: 18px;
+  justify-content: center;
+  width: 15px;
+}
+
+.history-row[data-open="true"] .history-mark {
+  color: var(--foreground);
+}
+
+.history-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.history-title {
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-row[data-active="true"] .history-title {
+  font-weight: 600;
+}
+
+.history-meta {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-snippet {
+  color: var(--muted);
+  display: -webkit-box;
+  font-size: 11px;
+  line-height: 1.4;
+  margin-top: 2px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.history-snippet mark {
+  background: color-mix(in oklab, var(--p-amber) 34%, transparent);
+  border-radius: 3px;
+  color: var(--foreground);
+}
+
+.history-empty {
   color: var(--muted);
   font-size: 12px;
-  margin-top: 24px;
+  padding: 22px 12px;
+  text-align: center;
 }
 
-/* ---------- chat ---------- */
+/* ---------- panes ---------- */
 
-.chat {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
+.panes {
+  background: var(--background);
+  grid-column: 2;
   min-height: 0;
   position: relative;
 }
+
+.chat,
+.start {
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  left: 0;
+  position: absolute;
+  right: 0;
+  top: 0;
+}
+
+.chat[data-active="false"] {
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.chat[data-active="true"],
+.start {
+  animation: pane-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------- start page ---------- */
+
+.start {
+  overflow-y: auto;
+}
+
+.start-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  margin: 0 auto;
+  max-width: 560px;
+  padding: 8vh 28px 48px;
+  width: 100%;
+}
+
+.start-title {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.start-selects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: -8px;
+}
+
+.start-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.start-label {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.provider-grid {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(164px, 1fr));
+}
+
+.provider-card {
+  align-items: flex-start;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px 14px;
+  text-align: left;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.provider-card:not(:disabled):hover {
+  background: var(--faint);
+  border-color: color-mix(in oklab, var(--foreground) 24%, transparent);
+  transform: translateY(-1px);
+}
+
+.provider-card:not(:disabled):active {
+  transform: none;
+}
+
+.provider-card:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.provider-card-name {
+  align-items: center;
+  display: flex;
+  font-size: 13px;
+  font-weight: 550;
+  gap: 6px;
+}
+
+.provider-card-meta {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.provider-card[data-ready="true"] .provider-card-meta {
+  color: var(--p-green);
+}
+
+.start-recent {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.recent-row {
+  align-items: center;
+  border-radius: 9px;
+  color: var(--muted);
+  display: flex;
+  gap: 9px;
+  padding: 7px 9px;
+  text-align: left;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.recent-row:hover {
+  background: var(--faint);
+  color: var(--foreground);
+}
+
+.recent-title {
+  color: var(--foreground);
+  flex: 1;
+  font-size: 12.5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-meta {
+  flex: none;
+  font-size: 11px;
+}
+
+.start-status {
+  align-items: center;
+  color: var(--muted);
+  display: flex;
+  font-size: 12.5px;
+  gap: 8px;
+}
+
+.start-error {
+  align-items: center;
+  border: 1px solid color-mix(in oklab, var(--p-rose) 45%, transparent);
+  border-radius: 10px;
+  color: var(--p-rose);
+  display: flex;
+  font-size: 12.5px;
+  gap: 8px;
+  padding: 9px 12px;
+}
+
+/* ---------- select popover ---------- */
+
+.select-wrap {
+  position: relative;
+}
+
+.select-trigger {
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--foreground);
+  display: inline-flex;
+  font-size: 12px;
+  gap: 7px;
+  max-width: 300px;
+  padding: 6px 10px 6px 11px;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.select-trigger:hover,
+.select-trigger[aria-expanded="true"] {
+  background: var(--faint);
+  border-color: color-mix(in oklab, var(--foreground) 22%, transparent);
+}
+
+.select-trigger > svg {
+  color: var(--muted);
+  flex: none;
+}
+
+.select-label {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.select-sub {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.select-caret {
+  color: var(--muted);
+  flex: none;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.select-trigger[aria-expanded="true"] .select-caret {
+  transform: rotate(180deg);
+}
+
+.select-menu {
+  animation: pop-in 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 14px 40px rgb(0 0 0 / 16%);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  left: 0;
+  max-height: 340px;
+  overflow-y: auto;
+  padding: 5px;
+  position: absolute;
+  top: calc(100% + 6px);
+  transform-origin: top left;
+  width: 290px;
+  z-index: 60;
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.select-option {
+  align-items: center;
+  border-radius: 9px;
+  display: flex;
+  gap: 9px;
+  padding: 7px 9px;
+  text-align: left;
+  transition: background-color 120ms ease;
+  width: 100%;
+}
+
+.select-option:hover {
+  background: var(--faint);
+}
+
+.select-option > svg {
+  color: var(--muted);
+  flex: none;
+}
+
+.select-option-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.select-option-label {
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.select-option-sub {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.select-footer {
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 9px 9px;
+  color: var(--muted);
+  margin-top: 4px;
+  padding-top: 10px;
+}
+
+.select-swatch {
+  border-radius: 999px;
+  flex: none;
+  height: 8px;
+  width: 8px;
+}
+
+/* ---------- chat ---------- */
 
 .thread {
   flex: 1;
@@ -232,23 +1057,105 @@ button {
   gap: 14px;
   margin: 0 auto;
   max-width: 768px;
-  padding: 12px 24px 140px;
+  padding: 18px 24px 150px;
 }
 
-.thread-empty {
+.pane-status {
   align-items: center;
   color: var(--muted);
   display: flex;
-  flex: 1;
+  flex-direction: column;
   font-size: 13px;
+  gap: 10px;
+  height: 100%;
   justify-content: center;
+  padding: 0 24px 90px;
+  text-align: center;
+}
+
+.pane-status > span {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+}
+
+.pane-error {
+  color: var(--foreground);
+  max-width: 420px;
+}
+
+.pane-retry {
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  display: inline-flex;
+  font-size: 12px;
+  gap: 6px;
+  padding: 6px 12px;
+  transition: background-color 120ms ease;
+}
+
+.pane-retry:hover {
+  background: var(--faint);
+}
+
+.ended-bar {
+  align-items: center;
+  background: var(--background);
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  display: flex;
+  font-size: 12px;
+  gap: 10px;
+  justify-content: center;
+  padding: 8px;
+  position: relative;
+  z-index: 12;
+}
+
+.ended-bar button {
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--foreground);
+  display: inline-flex;
+  gap: 5px;
+  padding: 3px 10px;
+}
+
+.ended-bar button:hover {
+  background: var(--faint);
+}
+
+.message-row {
+  margin-bottom: 12px;
+  position: relative;
+}
+
+/* Keep the row hovered while the pointer crosses from content into the
+   absolutely-positioned action bar below it. */
+.message-row::after {
+  content: "";
+  height: 28px;
+  left: -4px;
+  position: absolute;
+  right: -4px;
+  top: 100%;
+  z-index: 1;
+}
+
+.message-row[data-role="user"] {
+  align-self: flex-end;
+  max-width: 85%;
+}
+
+.message-row[data-role="assistant"] {
+  width: 100%;
 }
 
 .msg-user {
-  align-self: flex-end;
   background: var(--faint);
   border-radius: 16px 16px 4px 16px;
-  max-width: 85%;
   padding: 8px 14px;
   white-space: pre-wrap;
   word-break: break-word;
@@ -257,6 +1164,65 @@ button {
 .msg-assistant {
   max-width: 100%;
   word-break: break-word;
+}
+
+.message-actions {
+  align-items: center;
+  bottom: -27px;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  transform: translateY(-2px);
+  transition: opacity 120ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  z-index: 2;
+}
+
+.message-row[data-role="assistant"] .message-actions {
+  left: -4px;
+}
+
+.message-row[data-role="user"] .message-actions {
+  right: -4px;
+}
+
+.message-row:hover .message-actions,
+.message-row:focus-within .message-actions {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.message-action {
+  align-items: center;
+  border-radius: 7px;
+  color: var(--muted);
+  display: inline-flex;
+  font-size: 11px;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.message-action:hover,
+.message-action:focus-visible {
+  background: var(--faint);
+  color: var(--foreground);
+  outline: none;
+}
+
+.message-action[data-copied="true"] {
+  color: var(--p-green);
+}
+
+@media (hover: none) {
+  .message-actions {
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
 }
 
 .msg-assistant.streaming > .markdown > *:last-child::after {
@@ -436,7 +1402,7 @@ button {
 }
 
 .tool-status[data-status="error"] {
-  color: var(--foreground);
+  color: var(--p-rose);
 }
 
 .spin {
@@ -510,8 +1476,8 @@ button {
   border-radius: 10px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
   font-size: 12.5px;
+  gap: 6px;
   padding: 10px 12px;
 }
 
@@ -608,7 +1574,7 @@ button {
 }
 
 .notice[data-level="error"] {
-  border-left-color: var(--foreground);
+  border-left-color: var(--p-rose);
   color: var(--foreground);
 }
 
@@ -641,6 +1607,66 @@ button {
   position: relative;
 }
 
+.composer-context-stack {
+  --context-surface: color-mix(in oklab, var(--background) 97%, var(--foreground));
+
+  background: var(--context-surface);
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: 15px 15px 0 0;
+  box-shadow: 0 -6px 24px rgb(0 0 0 / 3%);
+  max-height: 148px;
+  overflow-y: auto;
+  pointer-events: auto;
+  position: relative;
+  z-index: 1;
+}
+
+.composer-context-row {
+  align-items: center;
+  display: flex;
+  gap: 9px;
+  min-height: 34px;
+  padding: 4px 6px 4px 12px;
+}
+
+.composer-context-row + .composer-context-row {
+  border-top: 1px solid var(--border);
+}
+
+.composer-context-row > svg {
+  color: var(--muted);
+  flex: none;
+}
+
+.composer-context-row > span {
+  flex: 1;
+  font-size: 12.5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-context-remove {
+  align-items: center;
+  border-radius: 7px;
+  color: var(--muted);
+  display: inline-flex;
+  flex: none;
+  height: 26px;
+  justify-content: center;
+  transition: background-color 120ms ease, color 120ms ease;
+  width: 26px;
+}
+
+.composer-context-remove:hover,
+.composer-context-remove:focus-visible {
+  background: var(--faint);
+  color: var(--foreground);
+  outline: none;
+}
+
 .pearl {
   --pearl-surface: color-mix(in oklab, var(--background) 97%, var(--foreground));
   --pearl-controls-row: 46px;
@@ -665,11 +1691,24 @@ button {
     border-radius 300ms cubic-bezier(0.22, 1, 0.36, 1),
     border-color 180ms ease,
     box-shadow 180ms ease,
-    background-color 180ms ease;
+    background-color 180ms ease,
+    opacity 180ms ease;
+}
+
+.pearl[data-disabled="true"] {
+  opacity: 0.55;
 }
 
 .pearl[data-multiline="true"] {
   border-radius: 28px;
+}
+
+.pearl[data-context="true"] {
+  border-radius: 0 0 25px 25px;
+}
+
+.pearl[data-context="true"][data-multiline="true"] {
+  border-radius: 0 0 28px 28px;
 }
 
 .pearl::before {
@@ -805,6 +1844,12 @@ button {
   color: var(--foreground);
 }
 
+.mode-trigger-icon-only {
+  justify-content: center;
+  padding: 0;
+  width: 34px;
+}
+
 .mode-caret {
   opacity: 0.7;
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -907,6 +1952,15 @@ button {
   width: 232px;
 }
 
+/* Model rows are one line, so the brand mark centers rather than top-aligns. */
+.model-menu .mode-option {
+  align-items: center;
+}
+
+.model-menu .mode-option-icon {
+  margin-top: 0;
+}
+
 .model-input {
   background: var(--faint);
   border: none;
@@ -961,83 +2015,354 @@ button {
   width: 13px;
 }
 
-/* ---------- history popup ---------- */
+/* ---------- context menu ---------- */
 
-.popover-backdrop {
-  inset: 0;
-  position: fixed;
-  z-index: 50;
-}
-
-.history-pop {
+.menu {
+  animation: pop-in 120ms cubic-bezier(0.22, 1, 0.36, 1);
   background: var(--background);
   border: 1px solid var(--border);
-  border-radius: 14px;
-  box-shadow: 0 12px 40px rgb(0 0 0 / 14%);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 5%), 0 16px 44px rgb(0 0 0 / 20%);
   display: flex;
   flex-direction: column;
-  max-height: 420px;
+  gap: 1px;
+  min-width: 208px;
+  padding: 5px;
+  position: fixed;
+  transform-origin: top left;
+  z-index: 200;
+}
+
+.menu-item {
+  border-radius: 8px;
+  font-size: 12.5px;
+  padding: 6px 9px;
+  text-align: left;
+  transition: background-color 100ms ease;
+}
+
+.menu-item:hover:not(:disabled) {
+  background: var(--faint);
+}
+
+.menu-item:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.menu-item[data-danger="true"] {
+  color: var(--p-rose);
+}
+
+.menu-swatches {
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  gap: 5px;
+  margin-bottom: 4px;
+  padding: 4px 5px 9px;
+}
+
+.menu-swatch {
+  border-radius: 999px;
+  height: 15px;
+  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+  width: 15px;
+}
+
+.menu-swatch:hover {
+  transform: scale(1.18);
+}
+
+.menu-swatch[data-selected="true"] {
+  box-shadow: 0 0 0 2px var(--background), 0 0 0 3.5px currentcolor;
+}
+
+/* ---------- overlays: palette & dialogs ---------- */
+
+.overlay {
+  align-items: flex-start;
+  animation: fade-in 120ms ease;
+  background: var(--overlay);
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  padding: 12vh 24px 24px;
+  position: fixed;
+  z-index: 300;
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.palette,
+.dialog {
+  animation: lift-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  box-shadow: 0 24px 70px rgb(0 0 0 / 34%);
+  display: flex;
+  flex-direction: column;
+  max-height: 100%;
+  overflow: hidden;
+  width: 100%;
+}
+
+.palette {
+  max-width: 560px;
+}
+
+.dialog {
+  max-width: 480px;
+  padding: 14px;
+}
+
+.dialog-compact {
+  gap: 12px;
+  max-width: 380px;
+}
+
+@keyframes lift-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.99);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.palette-input {
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  display: flex;
+  gap: 10px;
+  padding: 12px 16px;
+}
+
+.palette-input input {
+  background: none;
+  border: none;
+  color: var(--foreground);
+  flex: 1;
+  font-size: 14px;
+  outline: none;
+}
+
+.palette-list {
+  max-height: 52vh;
   overflow-y: auto;
   padding: 6px;
-  position: fixed;
-  right: 14px;
-  top: 50px;
-  width: 300px;
-  z-index: 60;
 }
 
-.history-empty {
+.palette-group {
   color: var(--muted);
-  font-size: 12.5px;
-  padding: 18px;
-  text-align: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 8px 9px 4px;
+  text-transform: uppercase;
 }
 
-.history-row {
+.palette-row {
   align-items: center;
   border-radius: 9px;
   display: flex;
-  gap: 8px;
-  padding: 8px 10px;
+  gap: 9px;
+  padding: 7px 9px;
   text-align: left;
   width: 100%;
 }
 
-.history-row:hover {
+.palette-row[data-cursor="true"] {
   background: var(--faint);
 }
 
-.history-main {
+.palette-label {
   flex: 1;
-  min-width: 0;
-}
-
-.history-title {
   font-size: 12.5px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.history-meta {
+.palette-hint {
+  color: var(--muted);
+  flex: none;
+  font-size: 11px;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-empty {
+  color: var(--muted);
+  font-size: 12.5px;
+  padding: 22px;
+  text-align: center;
+}
+
+.dialog-head {
+  align-items: center;
+  color: var(--muted);
+  display: flex;
+  gap: 8px;
+  padding: 2px 2px 10px;
+}
+
+.dialog-title {
+  color: var(--foreground);
+  flex: 1;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.dialog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.server-row {
+  align-items: center;
+  border-radius: 10px;
+  display: flex;
+  gap: 9px;
+  padding: 8px 9px;
+}
+
+.server-row:hover {
+  background: var(--faint);
+}
+
+.server-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.server-label {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.server-meta {
   color: var(--muted);
   font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.history-delete {
-  border-radius: 6px;
+.server-badge {
+  border: 1px solid var(--border);
+  border-radius: 999px;
   color: var(--muted);
-  display: none;
-  flex: none;
-  padding: 4px;
+  font-size: 10px;
+  padding: 1px 7px;
 }
 
-.history-row:hover .history-delete {
-  display: inline-flex;
+.dialog-form {
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 12px;
 }
 
-.history-delete:hover {
+.field-row {
+  display: flex;
+  gap: 8px;
+}
+
+.field {
+  background: var(--faint);
+  border: 1px solid transparent;
+  border-radius: 10px;
   color: var(--foreground);
+  flex: 1;
+  font-size: 12.5px;
+  min-width: 0;
+  outline: none;
+  padding: 8px 10px;
+  transition: border-color 120ms ease;
+}
+
+.field:focus {
+  border-color: color-mix(in oklab, var(--foreground) 24%, transparent);
+}
+
+.field::placeholder {
+  color: var(--muted);
+}
+
+.dialog-error {
+  color: var(--p-rose);
+  font-size: 11.5px;
+}
+
+.dialog-actions {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.dialog-hint {
+  color: var(--muted);
+  flex: 1;
+  font-size: 11.5px;
+}
+
+.dialog-hint code {
+  background: var(--faint);
+  border-radius: 5px;
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 10.5px;
+  padding: 1px 5px;
+}
+
+.dialog-actions button {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 13px;
+  transition: background-color 120ms ease;
+}
+
+.dialog-actions button:hover {
+  background: var(--faint);
+}
+
+.primary-button {
+  align-items: center;
+  background: var(--foreground);
+  border-color: var(--foreground) !important;
+  color: var(--background);
+  display: inline-flex;
+  gap: 6px;
+}
+
+.primary-button:hover {
+  background: var(--foreground);
+  opacity: 0.86;
+}
+
+.primary-button:disabled {
+  cursor: default;
+  opacity: 0.5;
 }
 
 /* ---------- scrollbars ---------- */

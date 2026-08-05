@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import {
@@ -9,10 +9,12 @@ import {
   ChevronRight,
   Circle,
   CircleDot,
+  Copy,
   FilePen,
   FileText,
   Globe,
   Loader2,
+  Quote,
   Search,
   Terminal,
   Wrench,
@@ -29,6 +31,87 @@ export function Markdown({ text }: { text: string }) {
     [text],
   );
   return <div className="markdown" dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.append(textarea);
+    textarea.select();
+    const copied = document.execCommand("copy");
+    textarea.remove();
+    return copied;
+  }
+}
+
+export function Message({
+  role,
+  text,
+  streaming = false,
+  onReference,
+}: {
+  role: "user" | "assistant";
+  text: string;
+  streaming?: boolean;
+  onReference: (text: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(
+    () => () => {
+      if (copiedTimer.current !== undefined) clearTimeout(copiedTimer.current);
+    },
+    [],
+  );
+
+  const copy = async () => {
+    if (!(await copyToClipboard(text))) return;
+    setCopied(true);
+    if (copiedTimer.current !== undefined) clearTimeout(copiedTimer.current);
+    copiedTimer.current = setTimeout(() => setCopied(false), 1600);
+  };
+
+  return (
+    <div className="message-row" data-role={role}>
+      {role === "user" ? (
+        <div className="msg-user">{text}</div>
+      ) : (
+        <div className={`msg-assistant${streaming ? " streaming" : ""}`}>
+          <Markdown text={text} />
+        </div>
+      )}
+      <div className="message-actions" role="group" aria-label="Message actions">
+        <button
+          aria-label={copied ? "Copied" : "Copy message"}
+          className="message-action"
+          data-copied={copied ? "true" : "false"}
+          onClick={() => void copy()}
+          title={copied ? "Copied" : "Copy"}
+          type="button"
+        >
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+        <button
+          aria-label="Reference message"
+          className="message-action"
+          onClick={() => onReference(text)}
+          title="Reference"
+          type="button"
+        >
+          <Quote size={12} />
+          <span>Reference</span>
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export function Reasoning({ item }: { item: Extract<TimelineItem, { kind: "reasoning" }> }) {

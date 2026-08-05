@@ -2,26 +2,29 @@
   "name": "demo-ui-app",
   "private": true,
   "version": "0.1.0",
-  "description": "Ultra-minimal desktop chat UI for klein-kit coding agents.",
+  "description": "Desktop chat UI for klein-kit coding agents, with Chrome-style tabs grouped by project.",
   "type": "module",
   "main": "dist/main.js",
   "scripts": {
-    "build": "pnpm --filter @klein-kit/core build && node build.mjs",
-    "start": "pnpm --filter @klein-kit/core build && node build.mjs && electron .",
+    "build": "pnpm --filter \"@klein-kit/client...\" build && node build.mjs",
+    "start": "pnpm --filter \"@klein-kit/client...\" build && node build.mjs && electron .",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@klein-kit/client": "workspace:*",
     "@klein-kit/core": "workspace:*",
     "dompurify": "^3.2.3",
     "lucide-react": "^0.469.0",
     "marked": "^15.0.4",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/react": "^18.3.14",
     "@types/react-dom": "^18.3.2",
+    "@types/ws": "^8.5.13",
     "electron": "^34.0.0",
     "esbuild": "^0.24.2",
     "typescript": "^5.7.3"

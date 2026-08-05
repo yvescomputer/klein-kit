@@ -10,7 +10,7 @@ await Promise.all([
     bundle: true,
     platform: "node",
     format: "esm",
-    external: ["electron", "@klein-kit/core"],
+    external: ["electron", "ws", "@klein-kit/core", "@klein-kit/client"],
     sourcemap: true,
   }),
   build({
