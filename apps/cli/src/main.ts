@@ -62,7 +62,12 @@ try {
 }
 
 async function main(): Promise<void> {
-  const options = parseArgs(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  if (argv[0] === "serve") {
+    await runServe(argv.slice(1));
+    return;
+  }
+  const options = parseArgs(argv);
   if (options.help) {
     printHelp();
     return;
@@ -78,6 +83,55 @@ async function main(): Promise<void> {
     await runTurnSafely(options.prompt);
   }
   await repl();
+}
+
+async function runServe(args: string[]): Promise<void> {
+  const { startServer } = await import("@klein-kit/server");
+  let port: number | undefined;
+  let host: string | undefined;
+  let token: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--port" || arg === "-p") port = Number(args[++i]);
+    else if (arg === "--host" || arg === "-H") host = args[++i];
+    else if (arg === "--token") token = args[++i];
+    else if (arg === "--help" || arg === "-h") {
+      console.log(`klein serve — host klein-kit sessions for remote clients
+
+Usage:
+  pnpm cli -- serve [--port <n>] [--host <addr>] [--token <secret>]
+
+Defaults: port 12199 (0x2FA7 — International Klein Blue), host 127.0.0.1,
+token generated and printed below. Reach it from other machines over SSH or
+Tailscale rather than binding wider.`);
+      return;
+    } else {
+      console.error(`unknown option "${arg}" — try: serve --help`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const server = await startServer({
+    ...(port !== undefined ? { port } : {}),
+    ...(host !== undefined ? { host } : {}),
+    ...(token !== undefined ? { token } : {}),
+    // The banner below covers the listening line; log session lifecycle only.
+    log: (line) => {
+      if (!line.startsWith("klein-kit server listening")) console.log(paint("dim", line));
+    },
+  });
+  console.log(`${paint("bold", "klein-kit server")} listening on ${paint("cyan", server.url)}`);
+  console.log(`token: ${paint("bold", server.token)}`);
+  console.log(`\nconnect with:\n  const client = await connect("${server.url}", { token: "${server.token}" });`);
+  console.log(paint("dim", "\nctrl-c to stop"));
+
+  await new Promise<void>((resolve) => {
+    io.on("SIGINT", () => {
+      shuttingDown = true;
+      void server.close().finally(resolve);
+    });
+  });
 }
 
 async function repl(): Promise<void> {
@@ -422,6 +476,7 @@ function printHelp(): void {
 
 Usage:
   pnpm cli -- [options] [task]
+  pnpm cli -- serve [--port <n>] [--host <addr>] [--token <secret>]
 
 Options:
   -p, --provider <id>  codex | claude | opencode | cursor | pi

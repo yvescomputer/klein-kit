@@ -42,7 +42,9 @@ function Chat() {
 
 **`useAgentSession(options)`** — creates a session on mount, closes it on unmount, and folds the event stream into render-ready state: `messages` (with nested `tools` carrying live output), `checklist`, `permissions`, `usage`, `limits`, `filesChanged`, `diff`, `queued`, `status`, `error`. Actions: `send`, `respond`, `interrupt`, `cancelQueued`, `clear`. Pass `resume` to continue a persisted session, `enabled: false` to defer creation, or `onPermissionRequest` to decide approvals in code instead of prompting.
 
-**`useProviders(only?)`** — side-effect-free probe of what's installed and logged in; `available` is the list you'd put in a picker.
+**`useProviders(only?, connector?)`** — side-effect-free probe of what's installed and logged in; `available` is the list you'd put in a picker.
+
+**Remote sessions** — both hooks accept a `connector`. A `KleinClient` from [`@klein-kit/client`](https://github.com/yvescomputer/klein-kit/tree/main/packages/client) satisfies `SessionConnector` as-is, so `useAgentSession({ provider: "codex", connector: client })` drives an agent on a remote [`@klein-kit/server`](https://github.com/yvescomputer/klein-kit/tree/main/packages/server) — same hooks, same UI, agent on another machine.
 
 **`useWorkflow()`** — from `@klein-kit/react/workflow` (keeps `@klein-kit/orchestrate` out of the main entry). Runs a cross-agent workflow and exposes per-step `status`, `provider`, streamed `output`, review verdicts, and the live task document.
 

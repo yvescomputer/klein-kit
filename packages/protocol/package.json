@@ -1,0 +1,45 @@
+{
+  "name": "@klein-kit/protocol",
+  "version": "0.1.0",
+  "description": "Wire types and constants for klein-remote/1, the protocol between @klein-kit/server and @klein-kit/client.",
+  "license": "MIT",
+  "author": "Yves Computer Company",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node -e \"\""
+  },
+  "dependencies": {
+    "@klein-kit/core": "workspace:^",
+    "@klein-kit/orchestrate": "workspace:^"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "@types/node": "^22.10.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yvescomputer/klein-kit.git",
+    "directory": "packages/protocol"
+  },
+  "homepage": "https://github.com/yvescomputer/klein-kit#readme",
+  "bugs": "https://github.com/yvescomputer/klein-kit/issues",
+  "publishConfig": {
+    "access": "public"
+  }
+}

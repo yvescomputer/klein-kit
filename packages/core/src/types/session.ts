@@ -39,6 +39,13 @@ export type UserInputPart =
   | { type: "image"; path: string };
 
 export interface TurnOptions {
+  /**
+   * Advanced: supply the turn id instead of letting the session generate one.
+   * Must be unique for the session's lifetime. Remote transports use this so
+   * ids handed out on one machine match events stamped on another, and to
+   * make prompt retries idempotent.
+   */
+  turnId?: string;
   /** Override the session model for this turn, where supported. */
   model?: string;
   reasoningEffort?: ReasoningEffort;
