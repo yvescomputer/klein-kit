@@ -1,0 +1,58 @@
+{
+  "name": "@klein-kit/server",
+  "version": "0.1.0",
+  "description": "Host klein-kit coding-agent sessions on one machine and drive them from another over klein-remote/1 (WebSocket).",
+  "license": "MIT",
+  "author": "Yves Computer Company",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@klein-kit/core": "workspace:^",
+    "@klein-kit/orchestrate": "workspace:^",
+    "@klein-kit/protocol": "workspace:^",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@klein-kit/client": "workspace:*",
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yvescomputer/klein-kit.git",
+    "directory": "packages/server"
+  },
+  "homepage": "https://github.com/yvescomputer/klein-kit#readme",
+  "bugs": "https://github.com/yvescomputer/klein-kit/issues",
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "sdk",
+    "remote",
+    "websocket",
+    "agent-orchestration"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

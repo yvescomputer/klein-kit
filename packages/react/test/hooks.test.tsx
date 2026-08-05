@@ -12,6 +12,7 @@ import type {
 } from "@klein-kit/core";
 import { useAgentSession } from "../src/useAgentSession.js";
 import { useProviders } from "../src/useProviders.js";
+import type { SessionConnector } from "../src/connector.js";
 
 const capabilities: ProviderCapabilities = {
   checklist: "native", permissionCallback: "native", permissionModes: "native",
@@ -188,5 +189,74 @@ describe("useProviders", () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
     expect(result.current.providers[0]).toMatchObject({ provider: "pi", installed: true });
     expect(result.current.available).toHaveLength(1);
+  });
+
+  it("probes through a connector when one is given", async () => {
+    const connector: SessionConnector = {
+      createAgent: async () => {
+        throw new Error("unused");
+      },
+      resumeSession: async () => {
+        throw new Error("unused");
+      },
+      detect: async () => [
+        { provider: "codex", installed: true, version: "9.9.9", authenticated: true },
+      ],
+    };
+    const { result } = renderHook(() => useProviders(undefined, connector));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.providers).toEqual([
+      { provider: "codex", installed: true, version: "9.9.9", authenticated: true },
+    ]);
+  });
+});
+
+describe("useAgentSession with a connector", () => {
+  it("creates sessions through the connector instead of core", async () => {
+    const created: string[] = [];
+    const connector: SessionConnector = {
+      createAgent: async (options) => {
+        created.push(options.provider);
+        return new FakeSession(options);
+      },
+      resumeSession: async () => {
+        throw new Error("unused");
+      },
+    };
+    const { result } = renderHook(() => useAgentSession({ provider: "pi", connector }));
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    expect(created).toEqual(["pi"]);
+
+    let turnId: string | undefined;
+    act(() => {
+      turnId = result.current.send("hi");
+    });
+    await waitFor(() => expect(result.current.messages).toHaveLength(2));
+    act(() => current?.finish(turnId as string));
+    await waitFor(() => expect(result.current.status).toBe("idle"));
+    expect(result.current.messages[1]).toMatchObject({ role: "assistant", text: "hello" });
+  });
+
+  it("restarts the session when the connector changes", async () => {
+    const makeConnector = (tag: string, log: string[]): SessionConnector => ({
+      createAgent: async (options) => {
+        log.push(tag);
+        return new FakeSession(options);
+      },
+      resumeSession: async () => {
+        throw new Error("unused");
+      },
+    });
+    const log: string[] = [];
+    const first = makeConnector("first", log);
+    const second = makeConnector("second", log);
+    const { result, rerender } = renderHook(
+      ({ connector }: { connector: SessionConnector }) =>
+        useAgentSession({ provider: "pi", connector }),
+      { initialProps: { connector: first } },
+    );
+    await waitFor(() => expect(result.current.ready).toBe(true));
+    rerender({ connector: second });
+    await waitFor(() => expect(log).toEqual(["first", "second"]));
   });
 });

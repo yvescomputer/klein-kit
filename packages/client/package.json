@@ -1,0 +1,54 @@
+{
+  "name": "@klein-kit/client",
+  "version": "0.1.0",
+  "description": "Connect to a @klein-kit/server over WebSocket and drive remote coding-agent sessions through the exact @klein-kit/core AgentSession API.",
+  "license": "MIT",
+  "author": "Yves Computer Company",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@klein-kit/core": "workspace:^",
+    "@klein-kit/orchestrate": "workspace:^",
+    "@klein-kit/protocol": "workspace:^"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yvescomputer/klein-kit.git",
+    "directory": "packages/client"
+  },
+  "homepage": "https://github.com/yvescomputer/klein-kit#readme",
+  "bugs": "https://github.com/yvescomputer/klein-kit/issues",
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "sdk",
+    "remote",
+    "websocket"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

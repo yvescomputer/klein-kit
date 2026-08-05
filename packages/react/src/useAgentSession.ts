@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { createAgent, resumeSession } from "@klein-kit/core";
+import { localConnector } from "./connector.js";
+import type { SessionConnector } from "./connector.js";
 import type {
   AgentSession,
   PermissionRequest,
@@ -23,6 +24,13 @@ export interface UseAgentSessionOptions extends Omit<SessionOptions, "onPermissi
   onPermissionRequest?: SessionOptions["onPermissionRequest"];
   /** Defer session creation (e.g. until the user picks a provider). */
   enabled?: boolean;
+  /**
+   * Where the session runs: omit for this process (@klein-kit/core), or pass
+   * a `KleinClient` from @klein-kit/client to run it on a remote
+   * @klein-kit/server. Must be referentially stable — changing it restarts
+   * the session.
+   */
+  connector?: SessionConnector;
 }
 
 export interface UseAgentSessionResult extends SessionSnapshot {
@@ -62,7 +70,14 @@ export interface UseAgentSessionResult extends SessionSnapshot {
  * only, matching how the underlying CLIs work.
  */
 export function useAgentSession(options: UseAgentSessionOptions): UseAgentSessionResult {
-  const { provider, resume, enabled = true, onPermissionRequest, ...sessionOptions } = options;
+  const {
+    provider,
+    resume,
+    enabled = true,
+    onPermissionRequest,
+    connector = localConnector,
+    ...sessionOptions
+  } = options;
 
   const store = useMemo(() => new SessionStore(), []);
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
@@ -81,13 +96,13 @@ export function useAgentSession(options: UseAgentSessionOptions): UseAgentSessio
     store.reset();
 
     const create = resume
-      ? resumeSession({
+      ? connector.resumeSession({
           provider,
           sessionId: resume,
           ...latest.current.sessionOptions,
           onPermissionRequest: handler,
         })
-      : createAgent({
+      : connector.createAgent({
           provider,
           ...latest.current.sessionOptions,
           onPermissionRequest: handler,
@@ -128,7 +143,7 @@ export function useAgentSession(options: UseAgentSessionOptions): UseAgentSessio
         pending.set(request.id, resolve);
       });
     }
-  }, [provider, resume, enabled, store]);
+  }, [provider, resume, enabled, store, connector]);
 
   const pending = useMemo(() => new Map<string, (response: PermissionResponse) => void>(), []);
 

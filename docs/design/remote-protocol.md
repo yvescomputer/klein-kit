@@ -1,0 +1,243 @@
+# klein-remote/1 — wire protocol for `@klein-kit/server` and `@klein-kit/client`
+
+Status: v1, implemented by `@klein-kit/server` and `@klein-kit/client` 0.1.0.
+
+## Goals
+
+- Run klein-kit sessions on one machine, drive them from another. `@klein-kit/client`
+  returns objects that implement the core `AgentSession` / `Turn` interfaces, so code
+  written against `@klein-kit/core` works unchanged against a remote server.
+- Sessions are owned by the server and survive client disconnects. A phone can fire a
+  turn, drop off, and a laptop can reattach and watch the same session.
+- Reconnects are cheap: sequence-numbered events with bounded replay, full-snapshot
+  fallback when the gap is too large.
+
+## Non-goals (v1)
+
+- No PTY terminals, VCS checkpoints, file browsing.
+- No OAuth/pairing; a single bearer token. Bind to loopback by default and use SSH or
+  Tailscale to reach the server from other machines.
+- No persistence: server restart loses hosted sessions (native sessions remain
+  resumable via each provider's own `resume`).
+
+## Transport
+
+One WebSocket per client, JSON text frames, one message per frame.
+
+- Endpoint: `ws://host:port/ws`. Default port **12199** (`0x2FA7` — International
+  Klein Blue, `#002FA7`).
+- `GET /healthz` answers `{ "name": "klein-kit-server", "protocol": 1 }`.
+- Auth: token in `?token=` query param or `Authorization: Bearer` header. Browsers
+  can only use the query param. Failed auth closes the socket with code **4401**.
+- On accept, the server sends `{ "t": "hello", "protocol": 1, "version": "<pkg>" }`
+  before anything else. Clients must reject a `protocol` they don't speak.
+- Server pings every 30 s and terminates unresponsive sockets. Idle clients may send
+  a `ping` op; there is no client-side WS ping in browsers.
+
+Ordering: frames on one socket are strictly ordered; events for one session are
+delivered in ascending `seq` with no gaps (except an explicit snapshot reset).
+
+## Framing
+
+Client → server (request):
+
+```json
+{ "t": "req", "id": 7, "op": "prompt", "params": { ... } }
+```
+
+`id` is a client-chosen number, unique per socket. Every request gets exactly one reply:
+
+```json
+{ "t": "res", "id": 7, "ok": true, "result": { ... } }
+{ "t": "res", "id": 7, "ok": false, "error": { "code": "SESSION_CLOSED", "message": "...", "provider": "codex", "capability": null } }
+```
+
+Server → client (session event, only for sessions this socket is attached to):
+
+```json
+{ "t": "evt", "sessionId": "…", "seq": 42, "event": { /* AgentEvent, verbatim */ } }
+```
+
+`event` is the core `AgentEvent` exactly as the hosted session emitted it — same
+envelope (`provider`, `sessionId`, `turnId`, `timestamp`, `raw`). The wire adds only
+`seq`.
+
+## Error codes
+
+`error.code` is a core `KleinErrorCode` (`PROVIDER_NOT_INSTALLED`,
+`PROVIDER_NOT_AUTHENTICATED`, `CAPABILITY_UNSUPPORTED`, `SESSION_CLOSED`,
+`TURN_FAILED`, `PROTOCOL_ERROR`) or one of the transport-level additions:
+`NOT_FOUND` (unknown sessionId/requestId), `BAD_REQUEST`, `UNAUTHORIZED`,
+`CONNECTION_LOST` (client-side only), `INTERNAL` (unexpected server failure).
+The client rethrows core error classes by code, so `catch (e instanceof
+CapabilityUnsupportedError)` works remotely. `error.capability` carries the
+capability name when the code is `CAPABILITY_UNSUPPORTED`.
+
+## Operations
+
+| op | params | result |
+|---|---|---|
+| `ping` | `{}` | `{}` |
+| `detect` | `{ providers? }` | `{ statuses: ProviderStatus[] }` |
+| `session.create` | `{ provider, options? }` | `Snapshot` (auto-attaches) |
+| `session.resume` | `{ provider, nativeSessionId, options? }` | `Snapshot` (native resume; auto-attaches) |
+| `session.attach` | `{ sessionId, afterSeq? }` | `{ snapshot, replay }` |
+| `session.detach` | `{ sessionId }` | `{}` |
+| `session.list` | `{}` | `{ sessions: SessionInfo[] }` |
+| `session.close` | `{ sessionId }` | `{}` — closes the hosted session for everyone |
+| `prompt` | `{ sessionId, turnId, input, options? }` | `{ turnId, deduped? }` |
+| `cancelQueued` | `{ sessionId, turnId }` | `{ canceled: boolean }` |
+| `interrupt` | `{ sessionId }` | `{}` |
+| `respond` | `{ sessionId, requestId, response }` | `{}` |
+| `setModel` | `{ sessionId, model }` | `{}` |
+| `setPermissionMode` | `{ sessionId, mode }` | `{}` |
+
+`session.create`/`session.resume` params mirror core's `CreateAgentOptions` /
+`ResumeSessionOptions` minus `onPermissionRequest` (functions don't serialize —
+permission flow below). `cwd`, `env`, `binaryPath` refer to the **server** machine.
+
+### Snapshot
+
+```ts
+interface Snapshot {
+  sessionId: string;          // hosted session's core id; the client mirror adopts it
+  provider: ProviderId;
+  capabilities: ProviderCapabilities;
+  nativeSessionId?: string;
+  model?: string;             // latest known, from session.started / model.changed
+  live: boolean;              // false once session.ended was emitted
+  seq: number;                // last event seq at snapshot time
+  taskState: TaskState;
+  usage: Usage;
+  activeTurnId?: string;      // running turn, excluded from queuedTurns
+  queuedTurns: QueuedTurn[];
+  pendingPermissions: PermissionRequest[];
+  settledTurns: SettledTurn[]; // ring of recent results, for gap recovery
+}
+type SettledTurn =
+  | { turnId: string; outcome: "completed"; result: TurnResult }
+  | { turnId: string; outcome: "failed"; error: ErrorInfo };
+```
+
+### Attach & replay
+
+Every session keeps a ring buffer of its stamped events (`maxBufferedEvents`,
+default 5000) with a monotonically increasing per-session `seq` starting at 1.
+
+- `afterSeq` provided and the buffer still covers `afterSeq + 1 …`: reply
+  `{ snapshot, replay: "cursor" }`, then send the missed events as ordinary `evt`
+  frames (original `seq`s), then live events. Nothing is lost.
+- Otherwise: reply `{ snapshot, replay: "snapshot" }`. The client must rebuild its
+  read model from the snapshot; the event gap is unrecoverable. Clients surface a
+  synthetic `notice` (warning) event so UIs can say "some output was missed".
+
+Subscription registration and snapshot construction happen atomically on the server
+(single-threaded), so no event can fall between snapshot and stream.
+
+### Prompt idempotency
+
+`turnId` is generated by the **client** (UUID) and passed to the hosted session via
+core `TurnOptions.turnId`. The server remembers every accepted `turnId` per session;
+a re-sent `prompt` with a known id replies `{ turnId, deduped: true }` and queues
+nothing. Clients therefore re-send prompts whose reply never arrived after a
+reconnect, safely.
+
+### Permissions
+
+The hosted session is created **without** a server-side permission handler, so
+`ask`-mode requests stay pending on the server. `permission.requested` events flow to
+all attached clients; whichever answers first wins via `respond`. A second `respond`
+for the same request fails with `NOT_FOUND`; clients treat that as benign.
+A client-side `onPermissionRequest` handler is invoked by the client mirror and its
+answer forwarded automatically (the mirror also defaults `permissionMode` to `"ask"`
+when a handler is supplied, matching core).
+
+### Session lifecycle
+
+- Hosted sessions outlive sockets. `session.detach` (or dropping the socket) never
+  interrupts a turn.
+- After a session ends (`session.ended`), the server keeps its record, buffer, and
+  snapshot for `retainClosedMs` (default 5 min) so late clients can catch up, then
+  drops it. `session.list` reports `status: "live" | "ended"`.
+- `close()` on a client mirror sends `session.close` — it ends the hosted session for
+  every client, matching core semantics. Use `detach()` (client extension) to leave a
+  session running.
+
+## Workflows
+
+`@klein-kit/orchestrate` workflows run server-side through the same socket.
+Definitions are plain JSON, so they travel as-is; every `WorkflowEvent`
+(including per-step tagged agent events) streams back as a `wfevt` frame with
+its own per-workflow `seq`, using the same ring buffer, attach/replay, and
+retention machinery as sessions.
+
+| op | params | result |
+|---|---|---|
+| `workflow.run` | `{ workflowId, definition, options? }` | `WorkflowSnapshot` (auto-attaches) |
+| `workflow.attach` | `{ workflowId, afterSeq? }` | `{ snapshot, replay }` |
+| `workflow.detach` | `{ workflowId }` | `{}` |
+| `workflow.cancel` | `{ workflowId }` | `{}` — aborts; in-flight turns interrupted |
+| `workflow.list` | `{}` | `{ workflows: WorkflowSnapshot[] }` |
+
+- `workflowId` is **client-generated**; re-sending `workflow.run` with a known
+  id replies with the current snapshot instead of double-running.
+- The definition is validated before the run starts; invalid definitions fail
+  `workflow.run` with `BAD_REQUEST`.
+- After the run settles, the server appends a wire-only
+  `{ type: "workflow.settled", result?, error? }` event — orchestrate's own
+  completion events don't carry the full `WorkflowResult`.
+- A canceled run may still settle with partial results (orchestrate semantics);
+  the snapshot's `status: "canceled"` is the authoritative signal.
+- Client API: `client.runWorkflow(def)` returns a handle **synchronously**
+  (like core's `prompt()`): await it for the `WorkflowResult`, iterate it for
+  events, `cancel()`/`detach()` it. Sessions the workflow's agents open on the
+  server are not individually attachable in v1.
+
+## Ordering guarantees
+
+Two rules make the stream seam-free:
+
+1. **Server**: subscriber registration, snapshot, and replay computation are
+   one synchronous step, and all frames for an attach are held until the
+   request's own reply is on the wire — a client never sees an event for a
+   session/workflow before the response that introduced it.
+2. **Client**: frames can still arrive in the same network burst as the reply
+   (processed synchronously, before the reply's await continuation runs), so
+   workflow mirrors are registered before their request is sent, and session
+   events without a mirror are buffered and drained on adoption, deduped by
+   seq.
+
+## Client reconnect rules
+
+The connection supervisor is the only retry owner; the transport makes exactly one
+attempt per session handle.
+
+1. Exponential backoff 250 ms → 16 s (×2, full jitter), retry forever on transient
+   failures. A connection stable for 30 s resets the ladder.
+2. `UNAUTHORIZED` / protocol mismatch → state `blocked`; no timer-burning retries
+   until `connect()` is called again with new credentials.
+3. On reconnect: re-`session.attach` every mirrored session with `afterSeq =
+   lastSeq`, then re-send unacknowledged prompts (idempotent by `turnId`).
+4. In-flight non-prompt requests at disconnect reject with `CONNECTION_LOST`; turns
+   are settled by replayed events, not by request replies.
+5. `session.attach` → `NOT_FOUND` (server restarted, retention expired): the mirror
+   emits `session.error` + `session.ended` locally and fails pending turns.
+6. On `replay: "snapshot"`, local pending turns are settled from
+   `snapshot.settledTurns`; a pending turn absent from settled, queued, and active
+   state fails with `TURN_FAILED` ("result lost during disconnect").
+7. Transport failure ≠ domain failure: a failed request never tears down the socket,
+   and a socket drop never marks mirrors dead (only rule 5 does).
+
+## Core changes this protocol relies on
+
+1. `TurnOptions.turnId?: string` — caller-supplied turn id (BaseSession uses it
+   instead of generating one) so client-issued ids match server events.
+2. `BaseSession` uses the global `crypto.randomUUID()` instead of `node:crypto`, so
+   core's root import graph is browser-safe (adapters stay lazy dynamic imports).
+
+## Future work
+
+- Pairing links / scoped tokens; WS tickets so tokens stay out of URLs.
+- Buffered delivery mode for low-power clients (flush deltas at interaction
+  boundaries).
+- Optional SQLite event persistence for server-restart survival.

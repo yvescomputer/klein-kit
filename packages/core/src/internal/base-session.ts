@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { EventHub } from "./event-hub.js";
 import { CapabilityUnsupportedError, SessionClosedError, TurnFailedError } from "../errors.js";
 import { applyEventToTaskState, createTaskState } from "../types/task-state.js";
@@ -21,6 +20,12 @@ import type {
   Usage,
   UserInput,
 } from "../types/session.js";
+
+/**
+ * Global Web Crypto (Node >= 20, browsers). Used instead of `node:crypto` so
+ * importing core's root stays platform-neutral.
+ */
+const randomUUID = (): string => globalThis.crypto.randomUUID();
 
 /** Event payload before the envelope is stamped on. */
 type DistributedOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -154,7 +159,7 @@ export abstract class BaseSession implements AgentSession {
 
   prompt(input: UserInput, options: TurnOptions = {}): Turn {
     if (this.#closed) throw new SessionClosedError(this.provider);
-    const turnId = randomUUID();
+    const turnId = options.turnId ?? randomUUID();
 
     const iterator = this.hub.iterate({
       filter: (event) => event.turnId === turnId || event.type === "session.error",
