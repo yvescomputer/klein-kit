@@ -9,8 +9,7 @@ const DRAG_THRESHOLD_PX = 5;
 const SETTLE_MS = 220;
 const COLLAPSE_MS = 220;
 const COLLAPSE_EASE = "cubic-bezier(0.32, 0.72, 0, 1)";
-/** Tab widths below which the close button, then the title, stop earning their space. */
-const NARROW_PX = 116;
+/** Tab width below which the title stops earning its space. */
 const TINY_PX = 74;
 /** Must match .tab in styles.css: the width a tab wants, and the least it takes. */
 const TAB_WIDTH = 188;
@@ -218,10 +217,10 @@ export function TabStrip({
   }, [collapsed]);
 
   /**
-   * Bucket each group by how much room its tabs got, so the close button and
-   * title can bow out before they start colliding. Observing the rows rather
-   * than the strip catches every cause — window resize, tab added, collapse
-   * animation settling — without any of them having to remember to ask.
+   * Bucket each group by how much room its tabs got, so the title can bow out
+   * before it starts colliding. Observing the rows rather than the strip
+   * catches every cause — window resize, tab added, collapse animation
+   * settling — without any of them having to remember to ask.
    */
   useEffect(() => {
     const measure = () => {
@@ -230,7 +229,7 @@ export function TabStrip({
         if (!group || group.dataset["collapsed"] === "true") continue;
         const width = row.querySelector(".tab")?.getBoundingClientRect().width ?? 0;
         if (width === 0) continue;
-        group.dataset["size"] = width < TINY_PX ? "tiny" : width < NARROW_PX ? "narrow" : "wide";
+        group.dataset["size"] = width < TINY_PX ? "tiny" : "wide";
       }
     };
     // Once the strip is saturated an added tab changes the tabs' widths but not
@@ -411,29 +410,34 @@ const TabButton = memo(function TabButton({
         onMenu({ tabId: id, x: event.clientX, y: event.clientY });
       }}
     >
+      {/* The mark doubles as the close button: hovering the tab swaps the
+          provider glyph for an x, so a close target never costs the title its
+          space on the other side. */}
       <span className="tab-mark" data-status={status}>
-        {running ? (
-          <Loader2 className="spin" size={13} />
-        ) : provider ? (
-          <BrandIcon brand={PROVIDER_BRANDS[provider]} size={13} />
-        ) : (
-          <Plus size={12} strokeWidth={2.4} />
-        )}
+        <span className="tab-mark-icon">
+          {running ? (
+            <Loader2 className="spin" size={13} />
+          ) : provider ? (
+            <BrandIcon brand={PROVIDER_BRANDS[provider]} size={13} />
+          ) : (
+            <Plus size={12} strokeWidth={2.4} />
+          )}
+        </span>
+        <button
+          aria-label="Close tab"
+          className="tab-close"
+          tabIndex={-1}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            onClose(id);
+          }}
+        >
+          <X size={12} strokeWidth={2.4} />
+        </button>
         {unread && !running && <span className="tab-unread" />}
       </span>
       <span className="tab-title">{status === "draft" ? "New chat" : title}</span>
-      <button
-        aria-label="Close tab"
-        className="tab-close"
-        tabIndex={-1}
-        onPointerDown={(event) => event.stopPropagation()}
-        onClick={(event) => {
-          event.stopPropagation();
-          onClose(id);
-        }}
-      >
-        <X size={12} strokeWidth={2.4} />
-      </button>
     </div>
   );
 });

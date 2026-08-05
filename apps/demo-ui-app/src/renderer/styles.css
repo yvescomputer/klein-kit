@@ -316,10 +316,23 @@ body[data-platform="darwin"] .strip {
   color: var(--muted);
   display: inline-flex;
   flex: none;
-  height: 16px;
+  height: 18px;
   justify-content: center;
   position: relative;
-  width: 16px;
+  width: 18px;
+}
+
+.tab-mark-icon {
+  align-items: center;
+  display: inline-flex;
+  justify-content: center;
+  transition: opacity 120ms ease;
+}
+
+/* Hovering the tab trades the provider glyph for the close button. */
+.tab:hover .tab-mark-icon,
+.tab:hover .tab-unread {
+  opacity: 0;
 }
 
 .tab[data-active="true"] .tab-mark {
@@ -338,7 +351,8 @@ body[data-platform="darwin"] .strip {
   bottom: -1px;
   height: 7px;
   position: absolute;
-  right: -3px;
+  right: -2px;
+  transition: opacity 120ms ease;
   width: 7px;
 }
 
@@ -356,17 +370,17 @@ body[data-platform="darwin"] .strip {
   border-radius: 5px;
   color: var(--muted);
   display: inline-flex;
-  flex: none;
-  height: 18px;
+  inset: 0;
   justify-content: center;
   opacity: 0;
+  pointer-events: none;
+  position: absolute;
   transition: background-color 120ms ease, opacity 120ms ease;
-  width: 18px;
 }
 
-.tab:hover .tab-close,
-.tab[data-active="true"] .tab-close {
+.tab:hover .tab-close {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .tab-close:hover {
@@ -374,16 +388,10 @@ body[data-platform="darwin"] .strip {
   color: var(--foreground);
 }
 
-/* Crowded strip: the close button crowds out the title on tabs you are not
-   looking at, so only the active one keeps it; tighter still, titles go too and
-   the brand mark carries the tab. `data-size` is measured in tabs.tsx — a
-   container query would need `container-type` on the tab, which zeroes its
-   max-content contribution and squeezes every tab to its min-width. */
-.tab-group[data-size="narrow"] .tab:not([data-active="true"]) .tab-close,
-.tab-group[data-size="tiny"] .tab:not([data-active="true"]) .tab-close {
-  display: none;
-}
-
+/* Crowded strip: titles bow out and the brand mark carries the tab.
+   `data-size` is measured in tabs.tsx — a container query would need
+   `container-type` on the tab, which zeroes its max-content contribution and
+   squeezes every tab to its min-width. */
 .tab-group[data-size="tiny"] .tab:not([data-active="true"]) .tab-title {
   display: none;
 }
@@ -629,7 +637,7 @@ body[data-platform="darwin"] .strip {
   align-items: flex-start;
   border-radius: 9px;
   display: flex;
-  gap: 8px;
+  gap: 9px;
   padding: 6px 8px;
   text-align: left;
   width: 100%;
@@ -643,17 +651,24 @@ body[data-platform="darwin"] .strip {
   background: color-mix(in oklab, var(--foreground) 10%, transparent);
 }
 
+/* The provider mark sits in a small tile, so rows read as icon + text the way
+   the tab strip does, and the glyph gets contrast against the sidebar wash. */
 .history-mark {
   align-items: center;
+  background: color-mix(in oklab, var(--foreground) 5%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 7px;
   color: var(--muted);
   display: inline-flex;
   flex: none;
-  height: 18px;
+  height: 26px;
   justify-content: center;
-  width: 15px;
+  margin-top: 3px;
+  width: 26px;
 }
 
 .history-row[data-open="true"] .history-mark {
+  background: color-mix(in oklab, var(--foreground) 9%, transparent);
   color: var(--foreground);
 }
 
