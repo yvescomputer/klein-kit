@@ -232,9 +232,9 @@ export function HistorySidebar({
                 >
                   <span className="history-mark">
                     {tab?.running === true ? (
-                      <Loader2 className="spin" size={13} />
+                      <Loader2 className="spin" size={14} />
                     ) : (
-                      <BrandIcon brand={PROVIDER_BRANDS[row.chat.provider]} size={13} />
+                      <BrandIcon brand={PROVIDER_BRANDS[row.chat.provider]} size={14} />
                     )}
                   </span>
                   <span className="history-text">
