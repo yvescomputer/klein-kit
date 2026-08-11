@@ -46,6 +46,7 @@ const api: KleinApi = {
     ipcRenderer.invoke("session:set-mode", { sessionId, mode }),
   setModel: (sessionId: string, model: string) =>
     ipcRenderer.invoke("session:set-model", { sessionId, model }),
+  listModels: (sessionId: string) => ipcRenderer.invoke("session:list-models", { sessionId }),
   respondPermission: (sessionId: string, requestId: string, response: PermissionResponse) =>
     ipcRenderer.invoke("permission:respond", { sessionId, requestId, response }),
 

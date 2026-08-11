@@ -1,6 +1,6 @@
 import type { AgentEvent, AgentEventOf, AgentEventType, FileChange } from "./events.js";
 import type { PermissionHandler, PermissionMode, PermissionResponse } from "./permissions.js";
-import type { ProviderCapabilities, ProviderId } from "./provider.js";
+import type { ModelInfo, ProviderCapabilities, ProviderId } from "./provider.js";
 import type { TaskState } from "./task-state.js";
 
 /** Token/context accounting, normalized. All fields optional — providers report what they report. */
@@ -149,6 +149,7 @@ export interface AgentSession extends AsyncIterable<AgentEvent> {
   interrupt(): Promise<void>;
 
   /** Where supported (see capabilities); otherwise throws CapabilityUnsupportedError. */
+  listModels(): Promise<ModelInfo[]>;
   setModel(model: string): Promise<void>;
   setPermissionMode(mode: PermissionMode): Promise<void>;
 

@@ -192,6 +192,15 @@ describe("klein-remote/1 integration", () => {
     await expect(failed).rejects.toThrow("boom");
   });
 
+  it("discovers models through the remote session contract", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+    await expect(session.listModels()).resolves.toEqual([
+      { id: "fake-1", displayName: "Fake One", isDefault: true },
+    ]);
+  });
+
   it("rejects a bad token with a blocked client", async () => {
     const server = await makeServer();
     await expect(

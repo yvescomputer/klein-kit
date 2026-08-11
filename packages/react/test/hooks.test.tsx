@@ -15,6 +15,7 @@ import { useProviders } from "../src/useProviders.js";
 import type { SessionConnector } from "../src/connector.js";
 
 const capabilities: ProviderCapabilities = {
+  modelDiscovery: "none",
   checklist: "native", permissionCallback: "native", permissionModes: "native",
   resume: "native", subagents: "none", reasoningControls: "none", usage: "native",
   reasoningStream: "native", interrupt: "native", mcp: "none", midSessionModelChange: "none",

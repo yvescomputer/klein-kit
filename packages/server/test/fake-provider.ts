@@ -10,6 +10,7 @@ import type {
 } from "@klein-kit/core";
 
 const capabilities: ProviderCapabilities = {
+  modelDiscovery: "native",
   checklist: "native",
   permissionCallback: "native",
   permissionModes: "native",
@@ -42,6 +43,10 @@ export class FakeSession extends BaseSession {
     super("pi", capabilities, options);
     const native = options.resume ?? `fake-native-${++sessionCounter}`;
     this.emit({ type: "session.started", nativeSessionId: native, model: "fake-1" });
+  }
+
+  override async listModels() {
+    return [{ id: "fake-1", displayName: "Fake One", isDefault: true }];
   }
 
   protected async sendNative(input: UserInput, _options: TurnOptions, turnId: string): Promise<void> {

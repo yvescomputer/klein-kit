@@ -1,4 +1,4 @@
-import type { AgentEvent, PermissionMode, ProviderId } from "@klein-kit/core";
+import type { AgentEvent, ModelInfo, PermissionMode, ProviderId } from "@klein-kit/core";
 import type { ChatSummary, PersistedTab, Project, TranscriptMessage } from "../shared/ipc.js";
 import { applyEvent, nextId, type TimelineItem } from "./timeline.js";
 
@@ -100,6 +100,9 @@ export interface Tab {
   mode: PermissionMode;
   model: string | null;
   modelChangeSupported: boolean;
+  /** `null` while discovery is running; the custom model field remains available. */
+  models: ModelInfo[] | null;
+  modelDiscoveryError?: string;
 }
 
 let tabCounter = 0;
@@ -123,6 +126,7 @@ export function draftTab(projectId: string, connectionId: string): Tab {
     mode: "ask",
     model: null,
     modelChangeSupported: false,
+    models: [],
   };
 }
 
@@ -143,6 +147,7 @@ export function coldTab(persisted: PersistedTab, chat: ChatSummary | undefined):
     mode: "ask",
     model: chat?.model ?? null,
     modelChangeSupported: false,
+    models: [],
   };
 }
 

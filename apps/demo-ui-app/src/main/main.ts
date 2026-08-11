@@ -83,6 +83,7 @@ async function startSession(request: StartSessionRequest): Promise<StartSessionR
     transcript: chat.transcript,
     ...(chat.model !== undefined ? { model: chat.model } : {}),
     modelChangeSupported: session.capabilities.midSessionModelChange !== "none",
+    modelDiscoverySupported: session.capabilities.modelDiscovery !== "none",
   };
 }
 
@@ -214,6 +215,10 @@ function registerIpc(): void {
     "session:set-model",
     (_event, { sessionId, model }: { sessionId: string; model: string }) =>
       requireLive(sessionId).session.setModel(model),
+  );
+
+  ipcMain.handle("session:list-models", (_event, { sessionId }: { sessionId: string }) =>
+    requireLive(sessionId).session.listModels(),
   );
 
   ipcMain.handle(

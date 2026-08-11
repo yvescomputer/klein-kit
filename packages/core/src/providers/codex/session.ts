@@ -1,7 +1,8 @@
 import { BaseSession } from "../../internal/base-session.js";
+import { ProtocolError } from "../../errors.js";
 import type { ChecklistItem, FileChange, RateLimit, ToolInvocation } from "../../types/events.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../../types/permissions.js";
-import type { ProviderCapabilities } from "../../types/provider.js";
+import type { ModelInfo, ProviderCapabilities } from "../../types/provider.js";
 import type { McpServerConfig, SessionOptions, TurnOptions, UserInput } from "../../types/session.js";
 import type { CodexRequestId, CodexRpcConnection, CodexRpcMessage } from "./protocol.js";
 
@@ -106,6 +107,10 @@ export class CodexSession extends BaseSession {
       model,
     });
     this.emit({ type: "model.changed", model });
+  }
+
+  override async listModels(): Promise<ModelInfo[]> {
+    return parseCodexModels(await this.#connection.request("model/list", {}));
   }
 
   override async setPermissionMode(mode: PermissionMode): Promise<void> {
@@ -641,6 +646,38 @@ export class CodexSession extends BaseSession {
       raw,
     });
   }
+}
+
+export function parseCodexModels(value: unknown): ModelInfo[] {
+  const response = objectOrEmpty(value);
+  if (!Array.isArray(response["data"])) {
+    throw new ProtocolError("codex", "Codex model/list response did not include data");
+  }
+  return response["data"].map((entry, index): ModelInfo => {
+    const model = objectOrEmpty(entry);
+    const id = stringValue(model["model"] ?? model["id"]);
+    if (!id) throw new ProtocolError("codex", `Codex model at index ${index} has no id`);
+    const efforts = Array.isArray(model["supportedReasoningEfforts"])
+      ? model["supportedReasoningEfforts"].flatMap((effort) => {
+          const name = stringValue(objectOrEmpty(effort)["reasoningEffort"]);
+          return name === undefined ? [] : [name];
+        })
+      : [];
+    const modalities = Array.isArray(model["inputModalities"])
+      ? model["inputModalities"].filter((item): item is string => typeof item === "string")
+      : [];
+    const description = stringValue(model["description"]);
+    return {
+      id,
+      displayName: stringValue(model["displayName"]) ?? id,
+      ...(description !== undefined ? { description } : {}),
+      ...(model["isDefault"] === true ? { isDefault: true } : {}),
+      ...(model["hidden"] === true ? { hidden: true } : {}),
+      ...(model["upgrade"] != null ? { status: "deprecated" as const } : {}),
+      ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
+      ...(modalities.length > 0 ? { supportsImages: modalities.includes("image") } : {}),
+    };
+  });
 }
 
 function nativePolicy(mode: PermissionMode, cwd: string): NativePolicy {

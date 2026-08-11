@@ -11,6 +11,7 @@ import type {
   AgentEventType,
   AgentSession,
   ErrorInfo,
+  ModelInfo,
   PermissionHandler,
   PermissionMode,
   PermissionRequest,
@@ -301,6 +302,10 @@ export class RemoteAgentSession implements AgentSession {
 
   async setModel(model: string): Promise<void> {
     await this.#rpc.request("setModel", { sessionId: this.id, model });
+  }
+
+  async listModels(): Promise<ModelInfo[]> {
+    return this.#rpc.request("listModels", { sessionId: this.id });
   }
 
   async setPermissionMode(mode: PermissionMode): Promise<void> {

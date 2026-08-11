@@ -1,12 +1,12 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ProviderAdapter } from "../adapter.js";
-import { CapabilityUnsupportedError, ProviderNotInstalledError } from "../errors.js";
+import { CapabilityUnsupportedError, ProviderNotInstalledError, ProtocolError } from "../errors.js";
 import { BaseSession } from "../internal/base-session.js";
 import { cursorBinaryFallbacks, mergeEnvironment } from "../internal/platform.js";
 import { spawnAgentProcess, terminateProcessTree } from "../internal/process.js";
 import { probe, resolveExecutable } from "../internal/which.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../types/permissions.js";
-import type { ProviderCapabilities, ProviderStatus } from "../types/provider.js";
+import type { ModelInfo, ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import type { SessionOptions, TurnOptions, UserInput, UserInputPart } from "../types/session.js";
 import { isRecord, translateCursorEvent, type CursorRecord } from "./cursor/protocol.js";
 
@@ -20,6 +20,7 @@ import { isRecord, translateCursorEvent, type CursorRecord } from "./cursor/prot
  * project allow/deny files are deliberately never rewritten.
  */
 export const cursorCapabilities: ProviderCapabilities = {
+  modelDiscovery: "native",
   checklist: "none",
   permissionCallback: "none",
   permissionModes: "emulated",
@@ -172,6 +173,14 @@ export class CursorSession extends BaseSession {
   override async setModel(model: string): Promise<void> {
     this.#model = model;
     this.emit({ type: "model.changed", model });
+  }
+
+  override async listModels(): Promise<ModelInfo[]> {
+    const output = await this.#runtime.probe(this.#binary, ["models"]);
+    if (output === undefined) {
+      throw new ProtocolError("cursor", "Cursor failed to list models for this account");
+    }
+    return parseCursorModels(output);
   }
 
   /** Applies to the next turn, with the same caveats as the preset it maps to. */
@@ -367,6 +376,46 @@ export class CursorSession extends BaseSession {
       this.emit({ type: "notice", level: "warning", message, turnId });
     }
   }
+}
+
+const ANSI_SEQUENCE = /\x1B\[[0-?]*[ -/]*[@-~]/g;
+
+export function parseCursorModels(output: string): ModelInfo[] {
+  const lines = output
+    .replace(ANSI_SEQUENCE, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) {
+    throw new ProtocolError("cursor", "Cursor model output was empty");
+  }
+  if (lines.some((line) => line === "No models available for this account.")) return [];
+
+  const models: ModelInfo[] = [];
+  for (const line of lines) {
+    if (line === "Loading models…" || line === "Available models") {
+      continue;
+    }
+    if (line.startsWith("Tip: use ")) break;
+    const flagsMatch = line.match(/\s+\(((?:current|default)(?:,\s*(?:current|default))*)\)$/);
+    const withoutFlags = flagsMatch ? line.slice(0, flagsMatch.index).trimEnd() : line;
+    const separator = withoutFlags.indexOf(" - ");
+    const id = (separator === -1 ? withoutFlags : withoutFlags.slice(0, separator)).trim();
+    const displayName = (separator === -1 ? id : withoutFlags.slice(separator + 3)).trim();
+    if (!id || /\s/.test(id)) {
+      throw new ProtocolError("cursor", `Cursor returned an unrecognized model line: ${line}`);
+    }
+    const flags = new Set((flagsMatch?.[1] ?? "").split(/,\s*/).filter(Boolean));
+    models.push({
+      id,
+      displayName: displayName || id,
+      ...(flags.has("default") ? { isDefault: true } : {}),
+    });
+  }
+  if (models.length === 0) {
+    throw new ProtocolError("cursor", "Cursor model output contained no recognizable models");
+  }
+  return models;
 }
 
 const NO_REASONING_CONTROL =

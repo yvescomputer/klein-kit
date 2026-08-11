@@ -2,7 +2,12 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
-import { buildCursorArgs, createCursorAdapter, type CursorRuntime } from "./cursor.js";
+import {
+  buildCursorArgs,
+  createCursorAdapter,
+  parseCursorModels,
+  type CursorRuntime,
+} from "./cursor.js";
 import { classifyCursorTool, isCursorAssistantDelta } from "./cursor/protocol.js";
 import type { AgentEvent } from "../types/events.js";
 import type { AgentSession, Turn } from "../types/session.js";
@@ -115,6 +120,20 @@ function startSession(
 }
 
 describe("Cursor stream-json adapter", () => {
+  it("parses the account-aware models command output", () => {
+    expect(parseCursorModels([
+      "\u001b[2KAvailable models",
+      "auto - Auto (default)",
+      "composer-2.5 - Composer 2.5 (current, default)",
+      "Tip: use --model <id> (or /model <id> in interactive mode) to switch.",
+    ].join("\n"))).toEqual([
+      { id: "auto", displayName: "Auto", isDefault: true },
+      { id: "composer-2.5", displayName: "Composer 2.5", isDefault: true },
+    ]);
+    expect(parseCursorModels("No models available for this account.")).toEqual([]);
+    expect(() => parseCursorModels("unexpected output with spaces")).toThrow(/unrecognized/);
+  });
+
   it("parses CRLF-delimited stream-json without leaking carriage returns", async () => {
     const harness = createHarness();
     const session = await startSession(harness, { cwd: "C:\\Work" });

@@ -8,7 +8,7 @@ import type {
   PermissionRequest,
   PermissionResponse,
 } from "../types/permissions.js";
-import type { ProviderCapabilities, ProviderId } from "../types/provider.js";
+import type { ModelInfo, ProviderCapabilities, ProviderId } from "../types/provider.js";
 import type {
   AgentSession,
   QueuedTurn,
@@ -257,6 +257,10 @@ export abstract class BaseSession implements AgentSession {
 
   async setModel(_model: string): Promise<void> {
     throw new CapabilityUnsupportedError(this.provider, "midSessionModelChange");
+  }
+
+  async listModels(): Promise<ModelInfo[]> {
+    throw new CapabilityUnsupportedError(this.provider, "modelDiscovery");
   }
 
   async setPermissionMode(_mode: PermissionMode): Promise<void> {

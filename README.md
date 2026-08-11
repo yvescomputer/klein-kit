@@ -31,6 +31,10 @@ const session = await createAgent({
   },
 });
 
+const models = await session.listModels();
+const preferred = models.find((model) => model.isDefault) ?? models[0];
+if (preferred) await session.setModel(preferred.id);
+
 const turn = session.prompt("Fix the failing test in src/auth.ts");
 for await (const event of turn) {
   switch (event.type) {

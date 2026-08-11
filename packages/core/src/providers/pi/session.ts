@@ -1,7 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
-import type { ProviderCapabilities } from "../../types/provider.js";
+import type { ModelInfo, ProviderCapabilities } from "../../types/provider.js";
 import type {
   PermissionMode,
   PermissionRequest,
@@ -131,6 +131,10 @@ export class PiSession extends BaseSession {
       provider: selection.provider,
       modelId: selection.modelId,
     });
+  }
+
+  override async listModels(): Promise<ModelInfo[]> {
+    return parsePiModels(await this.#sendCommand({ type: "get_available_models" }));
   }
 
   protected async sendNative(
@@ -341,6 +345,31 @@ export class PiSession extends BaseSession {
     for (const pending of this.#pending.values()) pending.reject(error);
     this.#pending.clear();
   }
+}
+
+export function parsePiModels(value: unknown): ModelInfo[] {
+  const response = recordValue(value);
+  const data = recordValue(response?.["data"]);
+  if (!data || !Array.isArray(data["models"])) {
+    throw new ProtocolError("pi", "Pi get_available_models response is malformed");
+  }
+  return data["models"].map((entry, index): ModelInfo => {
+    const model = recordValue(entry);
+    if (!model) throw new ProtocolError("pi", `Pi model at index ${index} is malformed`);
+    const provider = typeof model["provider"] === "string" ? model["provider"] : undefined;
+    const modelId = typeof model["id"] === "string" ? model["id"] : undefined;
+    if (!provider || !modelId) {
+      throw new ProtocolError("pi", `Pi model at index ${index} has no provider/id`);
+    }
+    return {
+      id: `${provider}/${modelId}`,
+      displayName: typeof model["name"] === "string" ? model["name"] : modelId,
+      provider,
+      ...(typeof model["contextWindow"] === "number"
+        ? { contextWindow: model["contextWindow"] }
+        : {}),
+    };
+  });
 }
 
 function splitModel(

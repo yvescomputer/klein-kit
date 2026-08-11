@@ -15,6 +15,7 @@ import type { SessionOptions, TurnOptions, UserInput } from "../src/types/sessio
 import type { ProviderCapabilities } from "../src/types/provider.js";
 
 const caps: ProviderCapabilities = {
+  modelDiscovery: "none",
   checklist: "native",
   permissionCallback: "native",
   permissionModes: "native",

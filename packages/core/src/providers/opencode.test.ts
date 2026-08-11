@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parseOpencodeModels } from "./opencode.js";
 import {
   createOpencodeTranslatorState,
   opencodePermissionConfig,
@@ -18,6 +19,35 @@ function event(type: string, properties: Record<string, unknown>) {
 }
 
 describe("OpenCode protocol translation", () => {
+  it("normalizes only configured provider models", () => {
+    expect(parseOpencodeModels({
+      default: { anthropic: "claude-sonnet-4-6" },
+      providers: [{
+        id: "anthropic",
+        models: {
+          "claude-sonnet-4-6": {
+            id: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            status: "active",
+            limit: { context: 200_000 },
+            capabilities: { input: { image: true } },
+            variants: { high: {}, max: {} },
+          },
+        },
+      }],
+    })).toEqual([{
+      id: "anthropic/claude-sonnet-4-6",
+      displayName: "Claude Sonnet 4.6",
+      provider: "anthropic",
+      isDefault: true,
+      status: "active",
+      reasoningEfforts: ["high", "max"],
+      contextWindow: 200_000,
+      supportsImages: true,
+    }]);
+    expect(() => parseOpencodeModels({ providers: [] })).toThrow(/malformed/);
+  });
+
   it("parses provider/model strings at the first slash", () => {
     expect(parseOpencodeModel("anthropic/claude-sonnet-4-6")).toEqual({
       providerID: "anthropic",

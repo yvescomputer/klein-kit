@@ -7,11 +7,25 @@ import {
   translatePiRecord,
 } from "./pi/protocol.js";
 import type { PiRecord, PiTranslation, PiTranslationState } from "./pi/protocol.js";
-import { buildPiSpawnArgs } from "./pi/session.js";
+import { buildPiSpawnArgs, parsePiModels } from "./pi/session.js";
 import permissionGate, { GATE_COMMAND } from "./pi/permission-gate.js";
 import type { PiToolCallHandler } from "./pi/permission-gate.js";
 
 describe("Pi JSON/RPC framing", () => {
+  it("normalizes get_available_models responses", () => {
+    expect(parsePiModels({
+      type: "response",
+      success: true,
+      data: { models: [{ provider: "anthropic", id: "claude-sonnet-4-6", contextWindow: 200_000 }] },
+    })).toEqual([{
+      id: "anthropic/claude-sonnet-4-6",
+      displayName: "claude-sonnet-4-6",
+      provider: "anthropic",
+      contextWindow: 200_000,
+    }]);
+    expect(() => parsePiModels({ data: {} })).toThrow(/malformed/);
+  });
+
   it("splits only on LF and preserves Unicode line separators inside JSON strings", () => {
     const decoder = new PiJsonLineDecoder();
     const input = Buffer.from(

@@ -10,6 +10,7 @@ icon: Boxes
 
 | Capability | codex | claude | opencode | cursor | pi |
 |---|---|---|---|---|---|
+| modelDiscovery | native | native | native | native | native |
 | plans | native | emulated | none | none | none |
 | todos | none | native | native | none | none |
 | permissionCallback | native | native | native | **none** | emulated |
@@ -21,7 +22,7 @@ icon: Boxes
 | reasoningStream | native | native | native | none | native |
 | interrupt | native | native | native | emulated | native |
 | mcp | native | native | none | none | none |
-| midSessionModelChange | native | native | none | emulated | native |
+| midSessionModelChange | native | native | emulated | emulated | native |
 
 ## Codex
 
@@ -46,6 +47,7 @@ Spawns the `claude` CLI in stream-json mode.
 Spawns `opencode serve` and talks HTTP + SSE.
 
 - Models must be `"provider/model"` form (e.g. `"anthropic/claude-sonnet-4-5"`).
+- `setModel` is emulated and applies the selected model to the next turn.
 - `mcpServers` throws `CapabilityUnsupportedError` — configure MCP in opencode itself.
 - SSE reconnects can't replay missed frames; Klein Kit emits a `notice` and reconciles state.
 - End-to-end verification pending a configured model provider.

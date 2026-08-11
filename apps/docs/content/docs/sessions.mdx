@@ -51,6 +51,7 @@ interface AgentSession extends AsyncIterable<AgentEvent> {
 
   respond(requestId: string, response: PermissionResponse): Promise<void>;
   interrupt(): Promise<void>;
+  listModels(): Promise<ModelInfo[]>;
   setModel(model: string): Promise<void>;
   setPermissionMode(mode: PermissionMode): Promise<void>;
 
@@ -60,7 +61,7 @@ interface AgentSession extends AsyncIterable<AgentEvent> {
 }
 ```
 
-`setModel` and `setPermissionMode` throw `CapabilityUnsupportedError` on providers where mid-session changes aren't possible — check `session.capabilities` first.
+`listModels()` returns the current account/install catalogue using the exact ids accepted by `setModel()`. These methods throw `CapabilityUnsupportedError` where their corresponding capability is `"none"` — check `session.capabilities` first.
 
 ## Turns
 

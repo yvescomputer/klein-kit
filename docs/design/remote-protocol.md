@@ -90,6 +90,7 @@ capability name when the code is `CAPABILITY_UNSUPPORTED`.
 | `interrupt` | `{ sessionId }` | `{}` |
 | `respond` | `{ sessionId, requestId, response }` | `{}` |
 | `setModel` | `{ sessionId, model }` | `{}` |
+| `listModels` | `{ sessionId }` | `ModelInfo[]` |
 | `setPermissionMode` | `{ sessionId, mode }` | `{}` |
 
 `session.create`/`session.resume` params mirror core's `CreateAgentOptions` /

@@ -1976,6 +1976,20 @@ body[data-platform="darwin"] .strip {
   margin-top: 0;
 }
 
+.model-options {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(360px, 55vh);
+  overflow-y: auto;
+}
+
+.model-menu-status {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 9px;
+}
+
 .model-input {
   background: var(--faint);
   border: none;

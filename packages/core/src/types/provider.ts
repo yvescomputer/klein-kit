@@ -39,6 +39,8 @@ export type Support = "native" | "emulated" | "none";
  * throw {@link CapabilityUnsupportedError}.
  */
 export interface ProviderCapabilities {
+  /** Discovering the models currently available to this account/install. */
+  modelDiscovery: Support;
   /** Structured task checklist (plan or todo list, whichever the provider has). */
   checklist: Support;
   /** Per-request permission interception (not just preset modes). */
@@ -61,4 +63,22 @@ export interface ProviderCapabilities {
   mcp: Support;
   /** Changing model mid-session. */
   midSessionModelChange: Support;
+}
+
+/** A model the active provider account/install can select. */
+export interface ModelInfo {
+  /** Exact value accepted by `setModel()` and per-turn model overrides. */
+  id: string;
+  /** Provider-supplied human-readable name, falling back to `id`. */
+  displayName: string;
+  description?: string;
+  /** Provider namespace when one backend exposes multiple upstream vendors. */
+  provider?: string;
+  resolvedId?: string;
+  isDefault?: boolean;
+  hidden?: boolean;
+  status?: "active" | "alpha" | "beta" | "deprecated";
+  reasoningEfforts?: string[];
+  contextWindow?: number;
+  supportsImages?: boolean;
 }

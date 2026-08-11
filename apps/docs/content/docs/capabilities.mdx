@@ -36,7 +36,7 @@ Fidelity over lowest common denominator: instead of hiding provider differences,
 type Support = "native" | "emulated" | "none";
 
 interface ProviderCapabilities {
-  plans: Support;           todos: Support;
+  modelDiscovery: Support;  checklist: Support;
   permissionCallback: Support;  permissionModes: Support;
   resume: Support;          subagents: Support;
   reasoningControls: Support;   usage: Support;
@@ -46,7 +46,8 @@ interface ProviderCapabilities {
 ```
 
 ```ts
-if (session.capabilities.todos === "none") hideTodoPanel();
+if (session.capabilities.checklist === "none") hideChecklistPanel();
+if (session.capabilities.modelDiscovery !== "none") loadModelPicker();
 if (session.capabilities.midSessionModelChange !== "none") showModelPicker();
 ```
 

@@ -8,6 +8,7 @@ import type { SessionOptions } from "../types/session.js";
 import { ClaudeSession, toClaudePermissionMode } from "./claude/protocol.js";
 
 export const CLAUDE_CAPABILITIES: ProviderCapabilities = {
+  modelDiscovery: "native",
   // ExitPlanMode supplies native plan text; normalization into status-bearing steps is parsed.
   checklist: "native",
   permissionCallback: "native",

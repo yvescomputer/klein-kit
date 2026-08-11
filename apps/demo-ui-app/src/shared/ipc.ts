@@ -1,5 +1,6 @@
 import type {
   AgentEvent,
+  ModelInfo,
   PermissionMode,
   PermissionResponse,
   ProviderId,
@@ -117,6 +118,7 @@ export interface StartSessionResult {
   model?: string;
   /** Whether the provider supports changing model mid-session. */
   modelChangeSupported: boolean;
+  modelDiscoverySupported: boolean;
 }
 
 export interface AddServerRequest {
@@ -158,6 +160,7 @@ export interface KleinApi {
   closeSession(sessionId: string): Promise<void>;
   setPermissionMode(sessionId: string, mode: PermissionMode): Promise<void>;
   setModel(sessionId: string, model: string): Promise<void>;
+  listModels(sessionId: string): Promise<ModelInfo[]>;
   respondPermission(
     sessionId: string,
     requestId: string,
