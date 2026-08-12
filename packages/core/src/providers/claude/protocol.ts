@@ -10,7 +10,7 @@ import type {
   PermissionRequest,
   PermissionResponse,
 } from "../../types/permissions.js";
-import type { ProviderCapabilities } from "../../types/provider.js";
+import type { ModelInfo, ProviderCapabilities } from "../../types/provider.js";
 import type {
   SessionOptions,
   StopReason,
@@ -46,6 +46,10 @@ interface ToolRecord {
   input: Record<string, unknown>;
 }
 
+type InitializationResult =
+  | { ok: true; response: unknown }
+  | { ok: false; error: Error };
+
 /**
  * Translates Claude Code's stream-json protocol: NDJSON messages on stdout,
  * user turns and control responses on stdin, and a bidirectional control
@@ -60,7 +64,7 @@ export class ClaudeSession extends BaseSession {
   /** task_started bridges the task id used by task events to the Agent tool_use id. */
   readonly #subagentToolByTaskId = new Map<string, string>();
   readonly #tasks = new Map<string, ChecklistItem>();
-  readonly #ready: Promise<void>;
+  readonly #ready: Promise<InitializationResult>;
   #stdoutBuffer = "";
   #stderrTail = "";
   #model: string | undefined;
@@ -74,8 +78,11 @@ export class ClaudeSession extends BaseSession {
     // The CLI expects this handshake before it accepts streaming input, but a CLI
     // that refuses it still streams — a failed handshake must not fail every turn.
     this.#ready = this.sendControlRequest({ subtype: "initialize" }).then(
-      () => undefined,
-      () => undefined,
+      (response): InitializationResult => ({ ok: true, response }),
+      (error: unknown): InitializationResult => ({
+        ok: false,
+        error: error instanceof Error ? error : new Error(String(error)),
+      }),
     );
   }
 
@@ -90,6 +97,14 @@ export class ClaudeSession extends BaseSession {
     await this.sendControlRequest({ subtype: "set_model", model });
     this.#model = model;
     this.emit({ type: "model.changed", model, raw: { model } });
+  }
+
+  override async listModels(): Promise<ModelInfo[]> {
+    const initialized = await this.#ready;
+    if (!initialized.ok) {
+      throw new ProtocolError("claude", "Claude model discovery is unavailable", initialized.error);
+    }
+    return parseClaudeModels(initialized.response);
   }
 
   override async setPermissionMode(mode: PermissionMode): Promise<void> {
@@ -952,6 +967,34 @@ export function toClaudePermissionMode(mode: PermissionMode): string {
     case "accept-edits": return "acceptEdits";
     case "full-auto": return "bypassPermissions";
   }
+}
+
+export function parseClaudeModels(value: unknown): ModelInfo[] {
+  if (!isRecord(value) || !Array.isArray(value["models"])) {
+    throw new ProtocolError("claude", "Claude initialize response did not include a model list");
+  }
+  return value["models"].map((entry, index): ModelInfo => {
+    if (!isRecord(entry)) {
+      throw new ProtocolError("claude", `Claude model at index ${index} is not an object`);
+    }
+    const id = stringValue(entry["value"] ?? entry["id"]);
+    if (!id) {
+      throw new ProtocolError("claude", `Claude model at index ${index} has no value`);
+    }
+    const efforts = arrayValue(entry["supportedEffortLevels"]).filter(
+      (effort): effort is string => typeof effort === "string",
+    );
+    const description = stringValue(entry["description"]);
+    const resolvedId = stringValue(entry["resolvedModel"]);
+    return {
+      id,
+      displayName: stringValue(entry["displayName"] ?? entry["name"]) ?? id,
+      ...(description !== undefined ? { description } : {}),
+      ...(resolvedId !== undefined ? { resolvedId } : {}),
+      ...(id === "default" ? { isDefault: true } : {}),
+      ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
+    };
+  });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

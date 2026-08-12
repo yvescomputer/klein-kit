@@ -13,6 +13,10 @@ const session = await createAgent({
   onPermissionRequest: async (req) => ({ behavior: "allow" }),
 });
 
+const models = await session.listModels(); // account/install-aware, never hard-coded
+const chosen = await pickModel(models.filter((model) => model.hidden !== true));
+if (chosen) await session.setModel(chosen.id);
+
 const turn = session.prompt("Fix the failing test in src/auth.ts");
 for await (const event of turn) {
   if (event.type === "message.delta") process.stdout.write(event.text);
@@ -24,6 +28,7 @@ const { text, usage, filesChanged } = await turn;
 - **Permissions** — preset modes (`read-only` / `ask` / `accept-edits` / `full-auto`) plus a callback carrying the full native request.
 - **Sessions that survive restarts** — `session.nativeSessionId` + `resumeSession()` use each backend's own persistence.
 - **Message queueing** — prompting a busy session queues the turn; inspect and cancel via `queuedTurns` / `cancelQueued`.
+- **Dynamic model discovery** — `session.listModels()` normalizes each backend's account-aware model catalogue, including defaults and provider capability metadata where available.
 - **Capability matrix** — `session.capabilities` tells you per provider what's native, emulated, or absent; `session.raw()` exposes the underlying protocol client.
 
 Cross-agent orchestration (handoffs, reviewer loops, CI repair) lives in [`@klein-kit/orchestrate`](https://github.com/yvescomputer/klein-kit/tree/main/packages/orchestrate).

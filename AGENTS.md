@@ -7,7 +7,7 @@ TypeScript SDK for driving locally installed coding agents (Codex App Server, Cl
 - `packages/core` — `@klein-kit/core`: normalized types, adapter SPI, provider adapters.
 - `packages/orchestrate` — `@klein-kit/orchestrate`: cross-agent pipelines, handoffs, reviews.
 - `apps/reference` — reference app (living documentation).
-- `docs/research/*.md` — per-provider protocol research; the implementation contract for each adapter.
+- `docs/research/*.md` — per-provider protocol evidence and provenance; adapter source and public types are normative when research includes alternate implementation approaches.
 
 ## Hard rules
 

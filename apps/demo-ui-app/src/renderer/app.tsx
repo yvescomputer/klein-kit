@@ -199,6 +199,20 @@ export function App() {
       try {
         const result = await window.klein.startSession(request);
         setTabs((current) => current.map((tab) => (tab.id === tabId ? bind(tab, result) : tab)));
+        if (result.modelDiscoverySupported) {
+          void window.klein.listModels(result.sessionId).then(
+            (models) => updateTab(tabId, (tab) =>
+              tab.sessionId === result.sessionId ? { ...tab, models } : tab),
+            (error: unknown) => updateTab(tabId, (tab) =>
+              tab.sessionId === result.sessionId
+                ? {
+                    ...tab,
+                    models: [],
+                    modelDiscoveryError: error instanceof Error ? error.message : String(error),
+                  }
+                : tab),
+          );
+        }
         const held = buffered.current.get(result.sessionId);
         if (held) {
           buffered.current.delete(result.sessionId);
@@ -970,6 +984,7 @@ function bind(tab: Tab, result: StartSessionResult): Tab {
     mode: "ask",
     model: result.model ?? null,
     modelChangeSupported: result.modelChangeSupported,
+    models: result.modelDiscoverySupported ? null : [],
     items: seedTimeline(result.transcript),
   };
 }
@@ -1054,6 +1069,7 @@ function loadFixture(
     mode: "ask" as const,
     model: null,
     modelChangeSupported: true,
+    models: [],
     status: "live" as const,
   };
   const list: Tab[] = [

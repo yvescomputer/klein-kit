@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AgentEvent } from "../types/events.js";
 import type { SessionOptions } from "../types/session.js";
 import { buildClaudeArgs, buildClaudeEnv, CLAUDE_CAPABILITIES } from "./claude.js";
-import { ClaudeSession, type ClaudeProcess, type ClaudeRawSession } from "./claude/protocol.js";
+import {
+  ClaudeSession,
+  parseClaudeModels,
+  type ClaudeProcess,
+  type ClaudeRawSession,
+} from "./claude/protocol.js";
 
 class FakeClaudeProcess extends EventEmitter implements ClaudeProcess {
   readonly stdin = new PassThrough();
@@ -72,6 +77,23 @@ afterEach(() => {
 });
 
 describe("Claude CLI setup", () => {
+  it("normalizes the account model catalogue from initialize", () => {
+    expect(parseClaudeModels({ models: [{
+      value: "fable",
+      resolvedModel: "claude-fable-5-20260801",
+      displayName: "Fable",
+      description: "Frontier coding model",
+      supportedEffortLevels: ["high", "max"],
+    }] })).toEqual([{
+      id: "fable",
+      resolvedId: "claude-fable-5-20260801",
+      displayName: "Fable",
+      description: "Frontier coding model",
+      reasoningEfforts: ["high", "max"],
+    }]);
+    expect(() => parseClaudeModels({ commands: [] })).toThrow(/model list/);
+  });
+
   it("builds streaming, resume, MCP, effort, and permission arguments", () => {
     const args = buildClaudeArgs({
       model: "opus",
@@ -153,6 +175,16 @@ describe("Claude CLI setup", () => {
 });
 
 describe("Claude stream-json translation", () => {
+  it("exposes initialization models and reports an unavailable handshake", async () => {
+    const available = await startSession();
+    await expect(available.session.listModels()).resolves.toEqual([]);
+    await available.session.close();
+
+    const unavailable = await startSession({}, "error");
+    await expect(unavailable.session.listModels()).rejects.toThrow(/discovery is unavailable/);
+    await unavailable.session.close();
+  });
+
   it("translates a full turn, responds to permissions, and assembles the result", async () => {
     const { child, session, written, events } = await startSession({
       permissionMode: "ask",

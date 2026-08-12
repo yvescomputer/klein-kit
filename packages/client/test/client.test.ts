@@ -14,6 +14,7 @@ function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
     sessionId: "s-1",
     provider: "pi",
     capabilities: {
+      modelDiscovery: "none",
       checklist: "native",
       permissionCallback: "native",
       permissionModes: "native",

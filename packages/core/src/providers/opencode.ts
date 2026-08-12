@@ -10,7 +10,7 @@ import { mergeEnvironment, opencodeAuthPath } from "../internal/platform.js";
 import { spawnAgentProcess, terminateProcessTree } from "../internal/process.js";
 import { probe, which } from "../internal/which.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../types/permissions.js";
-import type { ProviderCapabilities, ProviderStatus } from "../types/provider.js";
+import type { ModelInfo, ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import type { SessionOptions, TurnOptions, UserInput, UserInputPart } from "../types/session.js";
 import {
   createOpencodeTranslatorState,
@@ -32,6 +32,7 @@ const EVENT_STREAM_RETRY_DELAY_MS = 250;
 const SERVER_READY_TIMEOUT_MS = 60_000;
 
 const capabilities: ProviderCapabilities = {
+  modelDiscovery: "native",
   checklist: "native",
   permissionCallback: "native",
   permissionModes: "native",
@@ -42,7 +43,7 @@ const capabilities: ProviderCapabilities = {
   reasoningStream: "native",
   interrupt: "native",
   mcp: "none",
-  midSessionModelChange: "none",
+  midSessionModelChange: "emulated",
 };
 
 interface OpencodeSessionProviderOptions {
@@ -135,6 +136,7 @@ class OpencodeSession extends BaseSession {
   readonly #eventAbort = new AbortController();
   #eventLoop: Promise<void> | undefined;
   #interruptRequested = false;
+  #model: string | undefined;
 
   constructor(
     options: SessionOptions,
@@ -147,6 +149,7 @@ class OpencodeSession extends BaseSession {
     this.#nativeId = nativeId;
     this.#request = request;
     this.#translator = createOpencodeTranslatorState(nativeId);
+    this.#model = options.model;
 
     server.childProcess.once("exit", (code, signal) => {
       const detail = code === 0
@@ -161,9 +164,19 @@ class OpencodeSession extends BaseSession {
     this.emit({
       type: "session.started",
       nativeSessionId: this.#nativeId,
-      ...(this.options.model !== undefined ? { model: this.options.model } : {}),
+      ...(this.#model !== undefined ? { model: this.#model } : {}),
       raw,
     });
+  }
+
+  override async listModels(): Promise<ModelInfo[]> {
+    return parseOpencodeModels(await this.#request.json("/config/providers"));
+  }
+
+  override async setModel(model: string): Promise<void> {
+    parseOpencodeModel(model);
+    this.#model = model;
+    this.emit({ type: "model.changed", model, raw: { model } });
   }
 
   async subscribe(): Promise<void> {
@@ -182,7 +195,7 @@ class OpencodeSession extends BaseSession {
    */
   protected async sendNative(input: UserInput, turnOptions: TurnOptions): Promise<void> {
     this.#interruptRequested = false;
-    const model = turnOptions.model ?? this.options.model;
+    const model = turnOptions.model ?? this.#model;
     const effort = turnOptions.reasoningEffort ?? this.options.reasoningEffort;
     const providerBody = isRecord(turnOptions.providerOptions) ? turnOptions.providerOptions : {};
     const body: Record<string, unknown> = {
@@ -559,6 +572,52 @@ function sessionProviderOptions(value: unknown): OpencodeSessionProviderOptions 
     ...(typeof value["title"] === "string" ? { title: value["title"] } : {}),
     ...(isRecord(value["agents"]) ? { agents: value["agents"] } : {}),
   };
+}
+
+export function parseOpencodeModels(value: unknown): ModelInfo[] {
+  if (!isRecord(value) || !Array.isArray(value["providers"]) || !isRecord(value["default"])) {
+    throw new ProtocolError("opencode", "OpenCode /config/providers response is malformed");
+  }
+  const defaults = value["default"];
+  const models: ModelInfo[] = [];
+  value["providers"].forEach((entry, providerIndex) => {
+    if (!isRecord(entry)) {
+      throw new ProtocolError("opencode", `OpenCode provider at index ${providerIndex} is malformed`);
+    }
+    const provider = typeof entry["id"] === "string" ? entry["id"] : undefined;
+    if (!provider || !isRecord(entry["models"])) {
+      throw new ProtocolError("opencode", `OpenCode provider at index ${providerIndex} has no models`);
+    }
+    for (const [modelKey, nativeModel] of Object.entries(entry["models"])) {
+      if (!isRecord(nativeModel)) {
+        throw new ProtocolError("opencode", `OpenCode model ${provider}/${modelKey} is malformed`);
+      }
+      const modelId = typeof nativeModel["id"] === "string" ? nativeModel["id"] : modelKey;
+      const id = `${provider}/${modelId}`;
+      const status = nativeModel["status"];
+      const normalizedStatus = status === "active" || status === "alpha" || status === "beta"
+        || status === "deprecated" ? status : undefined;
+      const limits = isRecord(nativeModel["limit"]) ? nativeModel["limit"] : {};
+      const capabilities = isRecord(nativeModel["capabilities"])
+        ? nativeModel["capabilities"]
+        : {};
+      const input = isRecord(capabilities["input"]) ? capabilities["input"] : {};
+      const variants = isRecord(nativeModel["variants"])
+        ? Object.keys(nativeModel["variants"])
+        : [];
+      models.push({
+        id,
+        displayName: typeof nativeModel["name"] === "string" ? nativeModel["name"] : modelId,
+        provider,
+        ...(defaults[provider] === modelId ? { isDefault: true } : {}),
+        ...(normalizedStatus !== undefined ? { status: normalizedStatus } : {}),
+        ...(variants.length > 0 ? { reasoningEfforts: variants } : {}),
+        ...(typeof limits["context"] === "number" ? { contextWindow: limits["context"] } : {}),
+        ...(typeof input["image"] === "boolean" ? { supportsImages: input["image"] } : {}),
+      });
+    }
+  });
+  return models;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

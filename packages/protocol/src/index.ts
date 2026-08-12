@@ -16,6 +16,7 @@ import type {
   AgentEvent,
   ErrorInfo,
   KleinErrorCode,
+  ModelInfo,
   PermissionMode,
   PermissionRequest,
   PermissionResponse,
@@ -227,6 +228,10 @@ export interface Ops {
   setModel: {
     params: { sessionId: string; model: string };
     result: Record<string, never>;
+  };
+  listModels: {
+    params: { sessionId: string };
+    result: ModelInfo[];
   };
   setPermissionMode: {
     params: { sessionId: string; mode: PermissionMode };

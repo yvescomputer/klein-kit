@@ -2,9 +2,9 @@
  * klein-kit reference app — living documentation.
  *
  * Usage:
- *   pnpm start detect                       # probe installed agents
- *   pnpm start chat <provider> "<prompt>"   # one streamed session
- *   pnpm start pipeline "<goal>"            # plan -> implement -> review across agents
+ *   pnpm --filter klein-kit-reference start detect
+ *   pnpm --filter klein-kit-reference start chat <provider> "<prompt>"
+ *   pnpm --filter klein-kit-reference start pipeline "<goal>"
  */
 import { createAgent, detectProviders } from "@klein-kit/core";
 import type { AgentEvent, ProviderId } from "@klein-kit/core";

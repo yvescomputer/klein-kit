@@ -51,6 +51,7 @@ interface AgentSession extends AsyncIterable<AgentEvent> {
 
   respond(requestId: string, response: PermissionResponse): Promise<void>;
   interrupt(): Promise<void>;
+  listModels(): Promise<ModelInfo[]>;
   setModel(model: string): Promise<void>;
   setPermissionMode(mode: PermissionMode): Promise<void>;
 
@@ -60,7 +61,37 @@ interface AgentSession extends AsyncIterable<AgentEvent> {
 }
 ```
 
-`setModel` and `setPermissionMode` throw `CapabilityUnsupportedError` on providers where mid-session changes aren't possible — check `session.capabilities` first.
+`listModels()` returns the current account/install catalogue using the exact ids accepted by `setModel()`. These methods throw `CapabilityUnsupportedError` where their corresponding capability is `"none"` — check `session.capabilities` first.
+
+## Model discovery
+
+Model ids belong to the active provider account and change as providers release, hide, or retire models. Discover them after creating the session; don't ship a copied enum.
+
+```ts
+interface ModelInfo {
+  id: string;               // exact setModel()/per-turn value
+  displayName: string;
+  description?: string;
+  provider?: string;        // upstream namespace for multi-provider backends
+  resolvedId?: string;      // concrete model behind an alias
+  isDefault?: boolean;
+  hidden?: boolean;
+  status?: "active" | "alpha" | "beta" | "deprecated";
+  reasoningEfforts?: string[];
+  contextWindow?: number;
+  supportsImages?: boolean;
+}
+```
+
+Metadata is provider-supplied and therefore optional. A picker should usually hide `hidden` entries, display `displayName`, and submit `id`; don't assume there is exactly one `isDefault`, or any default marker at all.
+
+```ts
+const visible = (await session.listModels()).filter((model) => model.hidden !== true);
+const selected = await showModelPicker(visible);
+if (selected) await session.setModel(selected.id);
+```
+
+Discovery also works through `@klein-kit/client`: the catalogue comes from the provider account on the server machine. Claude aliases such as Fable are loaded from the CLI's initialize response, so newly available models appear without a Klein Kit release.
 
 ## Turns
 
@@ -96,7 +127,7 @@ Per-turn overrides: `session.prompt(input, { model, reasoningEffort, providerOpt
 
 ## Cleanup
 
-`await session.close()` settles the active and queued turns, then emits `session.ended` with `reason: "closed"`. Always close sessions — each one owns a child process.
+`await session.close()` rejects any active or queued turns, then emits `session.ended` with `reason: "closed"`. Interrupt a running turn first if you need an `"interrupted"` result rather than a closure failure. Always close local sessions — each one owns a child process or connection.
 
 ## Errors
 

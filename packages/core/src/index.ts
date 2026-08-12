@@ -24,6 +24,7 @@ export type {
   ProviderId,
   ProviderStatus,
   ProviderCapabilities,
+  ModelInfo,
   Support,
 } from "./types/provider.js";
 

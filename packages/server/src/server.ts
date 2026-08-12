@@ -270,6 +270,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       await getHost(params.sessionId).session.setModel(params.model);
       return {};
     },
+    listModels: (_conn, params) => getHost(params?.sessionId).session.listModels(),
     setPermissionMode: async (_conn, params) => {
       if (typeof params?.mode !== "string") {
         throw new OpError("BAD_REQUEST", "setPermissionMode requires mode");

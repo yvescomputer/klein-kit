@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { ArrowUp, Check, ChevronDown, Eye, Hand, PencilLine, Zap } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import type { PermissionMode, ProviderId } from "@klein-kit/core";
+import type { ModelInfo, PermissionMode, ProviderId } from "@klein-kit/core";
 import { BrandIcon, modelBrand } from "./brand-icons.js";
 import {
   buildComposerPayload,
@@ -102,22 +102,17 @@ function ModeMenu({
   );
 }
 
-// The valid model set is account-dependent and shifts with provider releases,
-// so these are suggestions, not an enum — the custom row takes any id.
-const MODEL_SUGGESTIONS: Partial<Record<ProviderId, string[]>> = {
-  claude: ["opus", "sonnet", "haiku"],
-  codex: ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
-  cursor: ["auto-smart", "composer-2.5", "gpt-5"],
-  pi: ["openai-codex/gpt-5.5", "anthropic/claude-sonnet-4-5"],
-};
-
 function ModelMenu({
   provider,
   model,
+  models,
+  discoveryError,
   onModelChange,
 }: {
   provider: ProviderId;
   model: string | null;
+  models: readonly ModelInfo[] | null;
+  discoveryError: string | undefined;
   onModelChange: (model: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -131,6 +126,13 @@ function ModelMenu({
     setCustom("");
     setOpen(false);
   };
+  const query = custom.trim().toLowerCase();
+  const visibleModels = models?.filter((option) =>
+    option.hidden !== true
+      && (!query
+        || option.id.toLowerCase().includes(query)
+        || option.displayName.toLowerCase().includes(query)),
+  );
 
   return (
     <div className="mode-wrap" ref={wrapRef}>
@@ -150,30 +152,45 @@ function ModelMenu({
       </button>
       {open && (
         <div className="mode-menu model-menu" role="listbox">
-          {(MODEL_SUGGESTIONS[provider] ?? []).map((option) => {
-            const selected = option === model;
-            return (
-              <button
-                aria-selected={selected}
-                className="mode-option"
-                data-selected={selected ? "true" : "false"}
-                key={option}
-                role="option"
-                onClick={() => choose(option)}
-                title={option}
-              >
-                <BrandIcon
-                  brand={modelBrand(provider, option)}
-                  className="mode-option-icon"
-                  size={15}
-                />
-                <span className="mode-option-text">
-                  <span className="mode-option-label">{formatModelName(option)}</span>
-                </span>
-                {selected && <Check className="mode-option-check" size={14} strokeWidth={2.5} />}
-              </button>
-            );
-          })}
+          <div className="model-options">
+            {visibleModels?.map((option) => {
+              const selected = option.id === model;
+              return (
+                <button
+                  aria-selected={selected}
+                  className="mode-option"
+                  data-selected={selected ? "true" : "false"}
+                  key={option.id}
+                  role="option"
+                  onClick={() => choose(option.id)}
+                  title={option.description ?? option.id}
+                >
+                  <BrandIcon
+                    brand={modelBrand(provider, option.id)}
+                    className="mode-option-icon"
+                    size={15}
+                  />
+                  <span className="mode-option-text">
+                    <span className="mode-option-label">
+                      {option.displayName === option.id
+                        ? formatModelName(option.id)
+                        : option.displayName}
+                    </span>
+                  </span>
+                  {selected && <Check className="mode-option-check" size={14} strokeWidth={2.5} />}
+                </button>
+              );
+            })}
+            {models === null && <div className="model-menu-status">Loading models…</div>}
+            {models?.length === 0 && (
+              <div className="model-menu-status" title={discoveryError}>
+                {discoveryError ? "Models unavailable" : "No models reported"}
+              </div>
+            )}
+            {models !== null && models.length > 0 && visibleModels?.length === 0 && (
+              <div className="model-menu-status">No matching models</div>
+            )}
+          </div>
           <input
             className="model-input"
             placeholder="Custom model id…"
@@ -194,6 +211,8 @@ export function Composer({
   mode,
   provider,
   model,
+  models,
+  modelDiscoveryError,
   modelChangeSupported,
   disabled,
   focused,
@@ -211,6 +230,8 @@ export function Composer({
   mode: PermissionMode;
   provider: ProviderId;
   model: string | null;
+  models: readonly ModelInfo[] | null;
+  modelDiscoveryError: string | undefined;
   modelChangeSupported: boolean;
   /** No live session behind this composer: input is inert. */
   disabled: boolean;
@@ -338,7 +359,13 @@ export function Composer({
             <div className="pearl-leading" ref={leadingRef}>
               <ModeMenu mode={mode} onModeChange={onModeChange} />
               {modelChangeSupported && (
-                <ModelMenu model={model} provider={provider} onModelChange={onModelChange} />
+                <ModelMenu
+                  discoveryError={modelDiscoveryError}
+                  model={model}
+                  models={models}
+                  provider={provider}
+                  onModelChange={onModelChange}
+                />
               )}
             </div>
             <div className="pearl-trailing" ref={trailingRef}>

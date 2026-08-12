@@ -33,7 +33,7 @@ Start one with `cd apps/cli && npx tsx src/main.ts serve`, then paste its url an
 
 ## The chat itself
 
-Streams the normalized klein-kit event feed: markdown assistant messages, collapsed reasoning, one-line tool calls (expandable), subagent cards, live checklists, and inline permission prompts. Permission mode and model live in the composer; permission requests are answered with `session.respond()`, which behaves identically for local and remote sessions.
+Streams the normalized klein-kit event feed: markdown assistant messages, collapsed reasoning, one-line tool calls (expandable), subagent cards, live checklists, and inline permission prompts. Permission mode and model live in the composer; the model picker loads the active account's catalogue through `session.listModels()` and keeps a custom-id escape hatch. Permission requests are answered with `session.respond()`, which behaves identically for local and remote sessions.
 
 ## Architecture
 

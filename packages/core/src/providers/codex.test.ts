@@ -7,7 +7,7 @@ import type {
   CodexRpcConnection,
   CodexRpcMessage,
 } from "./codex/protocol.js";
-import { CodexSession } from "./codex/session.js";
+import { CodexSession, parseCodexModels } from "./codex/session.js";
 
 class FakeConnection implements CodexRpcConnection {
   readonly requests: Array<{ method: string; params: unknown }> = [];
@@ -95,6 +95,27 @@ class FakeConnection implements CodexRpcConnection {
 }
 
 describe("Codex App Server adapter", () => {
+  it("normalizes model/list metadata", () => {
+    expect(parseCodexModels({ data: [{
+      id: "gpt-5.6-sol",
+      model: "gpt-5.6-sol",
+      displayName: "GPT-5.6-Sol",
+      description: "Frontier model",
+      isDefault: true,
+      hidden: false,
+      inputModalities: ["text", "image"],
+      supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "max" }],
+    }] })).toEqual([{
+      id: "gpt-5.6-sol",
+      displayName: "GPT-5.6-Sol",
+      description: "Frontier model",
+      isDefault: true,
+      reasoningEfforts: ["low", "max"],
+      supportsImages: true,
+    }]);
+    expect(() => parseCodexModels({ models: [] })).toThrow(/include data/);
+  });
+
   it("performs initialize and resumes a native thread with all session overrides", async () => {
     const connection = new FakeConnection();
     const session = new CodexSession(createCodexAdapter().capabilities, {

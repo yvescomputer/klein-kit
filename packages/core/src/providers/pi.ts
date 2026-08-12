@@ -9,6 +9,7 @@ import { probe, which } from "../internal/which.js";
 import { PiSession } from "./pi/session.js";
 
 export const PI_CAPABILITIES: ProviderCapabilities = {
+  modelDiscovery: "native",
   checklist: "none",
   permissionCallback: "emulated",
   permissionModes: "emulated",

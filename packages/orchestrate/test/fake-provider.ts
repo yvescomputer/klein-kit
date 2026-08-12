@@ -11,6 +11,7 @@ import type {
 } from "@klein-kit/core";
 
 const capabilities: ProviderCapabilities = {
+  modelDiscovery: "none",
   checklist: "native",
   permissionCallback: "native",
   permissionModes: "native",
