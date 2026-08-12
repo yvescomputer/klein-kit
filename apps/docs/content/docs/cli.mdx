@@ -59,4 +59,4 @@ pnpm --filter klein-kit-reference smoke codex pi   # a subset
 pnpm demo-ui
 ```
 
-The main process owns sessions and pumps `AgentEvent`s to the renderer — its `src/shared/ipc.ts` is a good reference for exposing Klein Kit over an IPC or HTTP boundary.
+The main process owns sessions and pumps `AgentEvent`s to the renderer — its `src/shared/ipc.ts` is a good reference for exposing Klein Kit over an IPC or HTTP boundary. The composer discovers the active account's models after connecting, filters hidden entries, reports discovery failures, and still accepts an exact custom id.

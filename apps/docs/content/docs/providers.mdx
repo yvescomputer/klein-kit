@@ -11,8 +11,7 @@ icon: Boxes
 | Capability | codex | claude | opencode | cursor | pi |
 |---|---|---|---|---|---|
 | modelDiscovery | native | native | native | native | native |
-| plans | native | emulated | none | none | none |
-| todos | none | native | native | none | none |
+| checklist | native | native | native | none | none |
 | permissionCallback | native | native | native | **none** | emulated |
 | permissionModes | native | native | native | emulated | emulated |
 | resume | native | native | native | native | native |
@@ -24,11 +23,16 @@ icon: Boxes
 | mcp | native | native | none | none | none |
 | midSessionModelChange | native | native | emulated | emulated | native |
 
+## Model catalogues
+
+Every built-in adapter discovers models from the active account rather than a Klein Kit roster: Codex uses `model/list`, Claude uses the control-channel initialize response, OpenCode uses configured providers, Cursor runs `agent models`, and Pi asks its RPC process for available models. The normalized shape and UI rules live in [Model discovery](/docs/sessions#model-discovery).
+
 ## Codex
 
 Spawns the `codex` binary as a JSON-RPC app server. Install: `npm i -g @openai/codex`.
 
 - Auth is detected via `codex login status` (ChatGPT login or API key).
+- Model metadata includes provider defaults, hidden/deprecated state, reasoning efforts, and input modalities when Codex reports them.
 - **`ask` inherits the sandbox**: in-workspace file edits are auto-approved natively and never reach your permission handler; out-of-sandbox shell commands do.
 - Uniquely emits `turn.diff` (cumulative working-tree diff) and `limits.updated` (rate-limit windows).
 - `session.raw()` returns the JSON-RPC connection.
@@ -39,6 +43,7 @@ Spawns the `claude` CLI in stream-json mode.
 
 - Mode mapping: `read-only` → plan mode, `ask` → default, `accept-edits` → acceptEdits, `full-auto` → bypassPermissions.
 - `detect()` reports `authenticated: undefined` on purpose — the reliable check would consume quota.
+- The model catalogue includes account aliases and their resolved model ids, so releases such as Fable don't require a hard-coded SDK update.
 - `providerOptions: { subscriptionAuth: true }` strips API-key/routing env vars so the local `/login` (subscription) wins.
 - Full permission round-trip including deny messages.
 
@@ -47,6 +52,7 @@ Spawns the `claude` CLI in stream-json mode.
 Spawns `opencode serve` and talks HTTP + SSE.
 
 - Models must be `"provider/model"` form (e.g. `"anthropic/claude-sonnet-4-5"`).
+- Discovery returns only configured/usable providers and marks each provider's own default.
 - `setModel` is emulated and applies the selected model to the next turn.
 - `mcpServers` throws `CapabilityUnsupportedError` — configure MCP in opencode itself.
 - SSE reconnects can't replay missed frames; Klein Kit emits a `notice` and reconciles state.
@@ -59,6 +65,7 @@ Experimental — built against docs only, never run against the real binary. Do 
 </Callout>
 
 - One `agent -p` process per turn; no approval protocol in print mode (`respond()` throws).
+- Model discovery is account-aware and runs the CLI's `models` command.
 - `read-only` is best-effort (`--mode ask`), **not** a security boundary.
 - `setModel` / `setPermissionMode` apply to the *next* turn.
 
@@ -67,8 +74,21 @@ Experimental — built against docs only, never run against the real binary. Do 
 Spawns `pi --mode rpc`. Install: `@earendil-works/pi-coding-agent`.
 
 - Pi has no approval protocol, so Klein Kit injects a permission-gate extension that blocks tool calls and asks over RPC. Reads/searches always auto-allow; `accept-edits` also auto-allows edits.
+- Discovered and selected models use `"provider/model"` ids because Pi can expose several upstream vendors.
 - Auth detected from `~/.pi/agent/auth.json` or provider env keys.
 - `mcpServers` produce a `notice` warning (not attached).
+
+## Provider options
+
+`providerOptions` is deliberately typed as `unknown` at the shared API boundary: each adapter owns its native escape hatch, while common behavior belongs in `SessionOptions` or `TurnOptions`.
+
+- **Codex** merges session options into `thread/start` or `thread/resume` and turn options into `turn/start`; nested `config` and `permissions` receive adapter-specific handling.
+- **Claude** accepts `{ subscriptionAuth: true }` or `{ auth: "subscription" }` to remove environment overrides that would outrank the machine's `/login` credentials.
+- **OpenCode** recognizes session `title` and `agents`; per-turn objects are merged into the native prompt body.
+- **Cursor** recognizes `{ streamPartialOutput: true }`; unsupported keys produce notices instead of being silently ignored.
+- **Pi** currently defines no provider-specific option shape.
+
+The parsers in `packages/core/src/providers/` are the source of truth for these escape hatches; use `session.raw()` for native features that don't belong in the shared session contract.
 
 ## Windows
 
@@ -83,4 +103,4 @@ Notes:
 ## Known limits (0.1)
 
 - **`full-auto` maps to each backend's bypass mode.** Only expose it in trusted contexts.
-- Provider CLIs churn. Adapters emit anything unrecognized as `unknown` events rather than breaking, but pin the versions each adapter was built against: codex 0.146.0, claude 2.1.220, opencode 1.3.0, pi latest.
+- Provider CLIs churn. Adapters emit anything unrecognized as `unknown` events rather than breaking, but pin the versions each adapter was built against: codex 0.146.0, claude 2.1.220, opencode 1.3.0, pi 0.74.0.

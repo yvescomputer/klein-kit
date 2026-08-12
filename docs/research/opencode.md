@@ -1340,7 +1340,7 @@ Four conflicts surfaced by cross-checking the official docs against the live v1.
       message.updated        → message metadata, tokens, cost, finish
       message.part.updated   → parts (tool state machine, patches)
       message.part.delta     → streaming text/reasoning
-      todo.updated           → plan state
+      todo.updated           → normalized checklist state
       permission.asked       → POST /permission/{requestID}/reply {reply}
       question.asked         → POST /question/{requestID}/reply {answers}
       session.error          → surface error (note: fields optional)

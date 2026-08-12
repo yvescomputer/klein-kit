@@ -1,0 +1,35 @@
+---
+title: Remote sessions
+description: Run Klein Kit on one machine and drive it through the same session API elsewhere
+icon: Network
+---
+
+`@klein-kit/server` hosts core sessions and workflows; `@klein-kit/client` mirrors them through the same `AgentSession` and `Turn` interfaces. Provider binaries, authentication, working directories, and model catalogues all belong to the server machine, while rendering and permission decisions can stay with the client.
+
+## Start a host
+
+```sh
+pnpm cli -- serve
+```
+
+The server binds to loopback by default and prints a generated bearer token. Reach it through a trusted tunnel such as SSH or Tailscale rather than exposing the port directly.
+
+## Connect
+
+```ts
+import { connect } from "@klein-kit/client";
+
+const client = await connect("ws://127.0.0.1:12199", { token });
+const session = await client.createAgent({
+  provider: "codex",
+  cwd: "/path/on/the/server",
+});
+
+const models = await session.listModels();
+const turn = session.prompt("Fix the failing test");
+for await (const event of turn) render(event);
+```
+
+Hosted sessions outlive socket disconnects. `session.detach()` leaves the hosted session running; `session.close()` ends it for every attached client. Reconnects use sequence cursors and snapshot recovery, so turns and permission requests remain server-owned while clients come and go.
+
+The wire contract and transport guarantees live in `docs/design/remote-protocol.md`. Applications that only need the public API should depend on `@klein-kit/client`; `@klein-kit/protocol` is for custom transport implementations.

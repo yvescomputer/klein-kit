@@ -14,8 +14,8 @@ const session = await createAgent({
 });
 
 const models = await session.listModels(); // account/install-aware, never hard-coded
-const preferred = models.find((model) => model.isDefault) ?? models[0];
-if (preferred) await session.setModel(preferred.id);
+const chosen = await pickModel(models.filter((model) => model.hidden !== true));
+if (chosen) await session.setModel(chosen.id);
 
 const turn = session.prompt("Fix the failing test in src/auth.ts");
 for await (const event of turn) {

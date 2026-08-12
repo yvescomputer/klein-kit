@@ -1,10 +1,10 @@
 ---
 title: React hooks
-description: Stream sessions, permissions, plans, and workflows into your UI
+description: Stream sessions, permissions, checklists, and workflows into your UI
 icon: Atom
 ---
 
-`@klein-kit/react` turns a live agent session into React state — messages, streaming tool output, pending permissions, plans, todos, usage — via `useSyncExternalStore`, with stable sub-array identities so children memoize cleanly.
+`@klein-kit/react` turns a live agent session into React state — messages, streaming tool output, pending permissions, checklists, and usage — via `useSyncExternalStore`, with stable sub-array identities so children memoize cleanly.
 
 ```sh
 pnpm add @klein-kit/react @klein-kit/core react
@@ -66,8 +66,7 @@ The result extends `SessionSnapshot`:
 interface SessionSnapshot {
   status: "idle" | "streaming" | "closed" | "error";
   messages: Message[];        // { id, role, text, streaming, reasoning?, tools: ToolRun[] }
-  plan: PlanStep[];
-  todos: TodoItem[];
+  checklist: ChecklistItem[];
   permissions: PermissionRequest[];
   usage: Usage;
   limits: RateLimit[];
@@ -79,6 +78,8 @@ interface SessionSnapshot {
 ```
 
 plus imperative handles: `session`, `ready`, `send(input, options?) → turnId`, `respond(requestId, response)`, `interrupt()`, `cancelQueued(turnId)`, and `clear()` (resets the transcript without touching the session).
+
+The `session` handle exposes the full core API, including `listModels()` and `setModel()`. Model discovery is deliberately not copied into hook state because the catalogue belongs to the active provider account and applications usually apply their own filtering and picker state.
 
 `ToolRun` extends `ToolInvocation` with `status: "running" | "success" | "error" | "canceled"` and the streamed `output` so far — render live tool output directly from the message tree.
 

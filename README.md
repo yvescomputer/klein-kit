@@ -13,6 +13,9 @@ Think AI SDK, but for local agent CLIs: no API keys, no cloud proxy. Each adapte
 | `@klein-kit/core` | Protocol-native clients: unified sessions, streaming events, permissions, checklists, usage, resume. Zero runtime dependencies. |
 | `@klein-kit/orchestrate` | Cross-agent workflows: DAG dependencies, task-state handoffs, reviewer loops, verify/repair (CI repair), conflict reconciliation, subagents on every provider. |
 | `@klein-kit/react` | React hooks: stream local coding-agent sessions, permissions, checklists, and cross-agent workflows into your UI. |
+| `@klein-kit/server` | Host core sessions and workflows over the `klein-remote/1` WebSocket protocol. |
+| `@klein-kit/client` | Drive remote sessions through the same `AgentSession` and `Turn` interfaces as core. |
+| `@klein-kit/protocol` | Shared wire types and constants for custom remote clients and servers. |
 
 ## Quick start
 
@@ -32,8 +35,8 @@ const session = await createAgent({
 });
 
 const models = await session.listModels();
-const preferred = models.find((model) => model.isDefault) ?? models[0];
-if (preferred) await session.setModel(preferred.id);
+const chosen = await pickModel(models.filter((model) => model.hidden !== true));
+if (chosen) await session.setModel(chosen.id);
 
 const turn = session.prompt("Fix the failing test in src/auth.ts");
 for await (const event of turn) {
@@ -61,7 +64,7 @@ const followUp = session.prompt("now fix whatever failed"); // queued, runs next
 
 ### Protocol fidelity, not lowest common denominator
 
-Every backend message becomes a typed `AgentEvent` — checklists, tool calls with live output, file diffs, permission requests, reasoning streams, token/context usage — with the untouched native payload always on `event.raw`. Providers ship one checklist mechanism each (Codex a plan, OpenCode a todo list, Claude either), so all of them arrive as a single `checklist.updated` event carrying `source: "plan" | "todo"` — one subscription renders every provider. Anything klein-kit can't classify still reaches you as an `unknown` event. Per-provider `capabilities` tell you at runtime what's native, emulated, or absent, and `session.raw()` hands you the underlying protocol client when you need provider-only features.
+Every native backend message becomes a typed `AgentEvent` — checklists, tool calls with live output, file diffs, permission requests, reasoning streams, token/context usage — with its untouched native payload on `event.raw`. Providers ship one checklist mechanism each (Codex a plan, OpenCode a todo list, Claude either), so all of them arrive as a single `checklist.updated` event carrying `source: "plan" | "todo"` — one subscription renders every provider. Anything klein-kit can't classify still reaches you as an `unknown` event. Per-provider `capabilities` tell you at runtime what's native, emulated, or absent, and `session.raw()` hands you the underlying protocol client when you need provider-only features.
 
 ### Cross-agent workflows
 
@@ -79,11 +82,11 @@ const def = workflow("dark-mode", "Add a dark-mode toggle to settings")
 await runWorkflow(def, { onEvent: (e) => render(e) });
 ```
 
-Continuity between agents is a structured **task document** (goal, plan, todos, decisions, files touched, open questions, per-agent history with resumable session ids) kept current from native events and injected at each handoff — no provider can read another's session, so klein-kit carries the state across.
+Continuity between agents is a structured **task document** (goal, checklist, decisions, files touched, open questions, per-agent history with resumable session ids) kept current from native events and injected at each handoff — no provider can read another's session, so klein-kit carries the state across.
 
 ## Reference app
 
-`apps/reference` is living documentation: `pnpm start detect`, `pnpm start chat codex "..."`, `pnpm start pipeline "..."`.
+`apps/reference` is living documentation: `pnpm --filter klein-kit-reference start detect`, `pnpm --filter klein-kit-reference start chat codex "..."`, `pnpm --filter klein-kit-reference start pipeline "..."`.
 
 ## Tiny CLI
 
@@ -105,13 +108,13 @@ Inside the interactive CLI, use `/switch claude` (or any installed provider) to 
 
 ## Status
 
-Early (0.1). Protocol research for each provider lives in `docs/research/` — each adapter is built against that contract, with fixture-based tests that replay recorded protocol traffic, plus a live smoke suite (`pnpm --filter klein-kit-reference smoke`).
+Early (0.1). Protocol evidence for each provider lives in `docs/research/`; the adapter source and public types are normative, fixture tests replay recorded protocol traffic, and a live smoke suite is available through `pnpm --filter klein-kit-reference smoke`.
 
 | Provider | Built against | Live-verified end to end |
 |---|---|---|
 | codex | 0.146.0 | ✅ turn, tools, usage, resume |
 | claude | 2.1.220 | ✅ incl. permission round-trip |
-| pi | latest | ✅ incl. permission gate |
+| pi | 0.74.0 | ✅ incl. permission gate |
 | opencode | 1.3.0 | protocol verified; end-to-end pending a configured model provider |
 | cursor | docs only | ⚠️ **experimental — never run against the real binary** |
 

@@ -28,4 +28,4 @@ session.on("turn.queued", ({ turnId, position }) => {
 session.cancelQueued(turnId);
 ```
 
-Closing the session settles everything: the active turn resolves as interrupted and queued turns reject with "session closed before turn started".
+Closing the session settles everything by rejecting both the active turn and queued turns. Use `turn.interrupt()` when you want the active turn to finish with `stopReason: "interrupted"`; use `session.close()` when the session itself is no longer usable.

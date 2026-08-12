@@ -15,7 +15,7 @@ const def = workflow("dark-mode", "Add a dark-mode toggle to settings")
 const result = await runWorkflow(def, { onEvent: (e) => render(e) });
 ```
 
-- **Task-state handoffs** — a structured document (goal, plan, todos, decisions, files touched, per-agent history with resumable session ids) kept current from native events and injected at each handoff.
+- **Task-state handoffs** — a structured document (goal, checklist, decisions, files touched, per-agent history with resumable session ids) kept current from native events and injected at each handoff.
 - **Reviewer loops** — `VERDICT: REVISE` re-runs the target with the reviewer's notes; exhausted reviews fail the workflow.
 - **Verify/repair** — a failing command sends its output to a repair agent, then re-runs (CI repair).
 - **Auto agent selection** — picks from installed providers per role; reviewers are always a different provider than the implementer.

@@ -10,7 +10,7 @@ icon: Rocket
 pnpm add @klein-kit/core
 ```
 
-Requires Node 20+, and at least one supported agent CLI installed and logged in (Codex, Claude Code, OpenCode, or Pi). macOS, Linux, and Windows are supported.
+Requires Node 20+, and at least one supported agent CLI installed and logged in. Codex, Claude Code, OpenCode, and Pi are supported for normal use; the Cursor adapter is available but remains experimental. macOS, Linux, and Windows are supported.
 
 ## Detect, prompt, stream
 
@@ -29,11 +29,15 @@ const session = await createAgent({
   },
 });
 
+const models = await session.listModels();
+const chosen = await pickModel(models.filter((model) => model.hidden !== true));
+if (chosen) await session.setModel(chosen.id);
+
 const turn = session.prompt("Fix the failing test in src/auth.ts");
 for await (const event of turn) {
   switch (event.type) {
     case "message.delta":   process.stdout.write(event.text); break;
-    case "plan.updated":    renderPlan(event.plan); break;
+    case "checklist.updated": renderChecklist(event.items); break;
     case "tool.started":    console.log(`→ ${event.tool.name}`); break;
     case "usage.updated":   showContextMeter(event.usage); break;
   }
@@ -52,6 +56,7 @@ A `Turn` is both an async iterable of [events](/docs/events) and a promise of th
   <Card title="Sessions & turns" href="/docs/sessions" description="The full session API" />
   <Card title="Events" href="/docs/events" description="Every AgentEvent type" />
   <Card title="Permissions" href="/docs/permissions" description="Approval modes and the permission round-trip" />
+  <Card title="Remote sessions" href="/docs/remote" description="Run agents on another machine through the same API" />
   <Card title="Workflows" href="/docs/workflows" description="Multi-agent pipelines with @klein-kit/orchestrate" />
   <Card title="React hooks" href="/docs/react" description="Stream sessions into your UI with @klein-kit/react" />
 </Cards>

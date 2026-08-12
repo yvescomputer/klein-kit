@@ -12,7 +12,7 @@ interface EventBase {
   sessionId: string;
   turnId?: string;
   timestamp: number;
-  raw?: unknown;   // the untouched native payload, always available
+  raw?: unknown;   // untouched native payload for native-derived events
 }
 ```
 
@@ -34,8 +34,7 @@ interface EventBase {
 | `reasoning.completed` | `text?: string` |
 | `turn.diff` | `diff: string` (cumulative working-tree diff) |
 | `limits.updated` | `limits: RateLimit[]` |
-| `plan.updated` | `plan: PlanStep[]` |
-| `todo.updated` | `todos: TodoItem[]` |
+| `checklist.updated` | `items: ChecklistItem[]`, `source: "plan" \| "todo"` |
 | `tool.started` | `tool: ToolInvocation` |
 | `tool.output` | `toolId: string`, `chunk: string` |
 | `tool.completed` | `toolId`, `outcome: "success" \| "error" \| "canceled"`, `result?` |
@@ -55,9 +54,8 @@ Anything Klein Kit can't classify still reaches you as an `unknown` event with t
 ## Supporting types
 
 ```ts
-type PlanStepStatus = "pending" | "in_progress" | "completed";
-interface PlanStep { step: string; status: PlanStepStatus }
-interface TodoItem { id?: string; text: string; status: PlanStepStatus }
+type ChecklistItemStatus = "pending" | "in_progress" | "completed";
+interface ChecklistItem { id?: string; text: string; status: ChecklistItemStatus }
 
 type ToolKind = "shell" | "file_read" | "file_edit" | "search" | "web" | "mcp" | "task" | "other";
 interface ToolInvocation { id: string; name: string; kind: ToolKind; input: unknown; title?: string }
@@ -93,4 +91,4 @@ const off = session.on("tool.started", (e) => {
 off(); // unsubscribe
 ```
 
-`AgentEventOf<T>` extracts a variant from the union: `AgentEventOf<"plan.updated">` is the event with the `plan` field.
+`AgentEventOf<T>` extracts a variant from the union: `AgentEventOf<"checklist.updated">` is the event with the `items` and `source` fields.

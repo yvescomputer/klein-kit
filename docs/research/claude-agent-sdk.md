@@ -1,8 +1,8 @@
-# Claude Agent SDK (TypeScript) — adapter implementation contract
+# Claude Code stream-JSON protocol — SDK research provenance
 
-Research target: wrapping `@anthropic-ai/claude-agent-sdk` as one of five local coding-agent
-backends, exposing **all** features with full protocol fidelity (no flattening to text), using
-the user's **existing local Claude Code subscription login** and never an API key.
+This document records the Agent SDK types, runtime, and live probes used to understand Claude Code's native stream-JSON and control protocols. Klein Kit does **not** depend on `@anthropic-ai/claude-agent-sdk`: `@klein-kit/core` directly spawns the locally installed `claude` binary, preserving its zero-runtime-dependency and local-auth contracts.
+
+The normative implementation lives in `packages/core/src/providers/claude.ts` and `packages/core/src/providers/claude/protocol.ts`. SDK-specific wrapper prescriptions below are retained as research context; they are not instructions for the current adapter. The shipped adapter inherits `process.env`, never injects credentials, and removes higher-priority API/routing overrides only when callers explicitly request subscription auth.
 
 ## Provenance and method
 
@@ -33,8 +33,8 @@ much to trust it:
 > **materially wrong types** — it reported `PermissionResult` as `{approved: boolean}`, a
 > fictional `HookEvent` list (`RunBash`, `EditFile`, …), and a fictional `SDKMessage` union
 > (`SDKTextMessage`, `SDKToolUseMessage`, …). **None of those exist.** The real shapes are in
-> §2/§3 below and come from `sdk.d.ts`. Build the adapter against the `.d.ts`, and treat
-> generated summaries of the docs as untrustworthy.
+> §2/§3 below and come from `sdk.d.ts`. Treat generated summaries of the SDK docs as
+> untrustworthy; for Klein Kit behavior, the direct-protocol adapter source is authoritative.
 
 ---
 
@@ -1536,8 +1536,7 @@ Two failure modes, both real:
    `CLAUDE_CODE_*` variables and loaded **49 827 tokens of MCP tools** despite
    `settingSources: []`, which pushed one trivial turn to **$0.56** **[observed]**.
 
-**Always pass an explicitly constructed `env`** — scrub `CLAUDE_CODE_*` plus the auth vars from
-§1.6. This is both a correctness and a cost issue.
+That observation applies to an isolated SDK wrapper, but it is not Klein Kit's default policy. Klein Kit merges `process.env` with caller overrides so the local CLI sees the same login and configuration as an interactive invocation. Callers who specifically need the machine's `/login` subscription can opt into `providerOptions: { subscriptionAuth: true }`, which removes only credential and routing variables that would outrank it.
 
 ### 9.4 Streaming input mode
 
@@ -1672,7 +1671,7 @@ comment corroborates this **[types]**.)
 **0.3.150** — `api_retry` reports `error: 'overloaded'` for HTTP 529 instead of `'rate_limit'`.
 
 **0.3.143** — `@anthropic-ai/sdk` and `@modelcontextprotocol/sdk` moved from `dependencies` to
-`peerDependencies` — **your package must depend on them directly.**
+`peerDependencies`, so SDK consumers must provide them directly. Klein Kit speaks the CLI protocol and does not install any of these packages.
 
 **0.2.136** — `TodoWrite` deprecated. **0.2.133** — `unstable_v2_*` deprecated; passing
 `'Skill'` in `allowedTools` deprecated in favour of `skills`.
@@ -1732,84 +1731,15 @@ semver patch — pin exactly.**
 
 ---
 
-## Appendix — minimal full-fidelity adapter skeleton
+## Appendix — current Klein Kit adapter shape
 
-```typescript
-import { query, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+The shipped adapter uses the research above without importing the SDK:
 
-const BANNED_ENV = new Set([
-  'ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','CLAUDE_CODE_OAUTH_TOKEN',
-  'AWS_BEARER_TOKEN_BEDROCK','ANTHROPIC_FOUNDRY_API_KEY','ANTHROPIC_FOUNDRY_AUTH_TOKEN',
-  'CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY',
-  'CLAUDE_CODE_USE_GATEWAY','CLAUDE_CODE_USE_MANTLE','ANTHROPIC_BASE_URL',
-])
+1. `claude.ts` resolves and spawns the user's binary with bidirectional stream JSON, partial messages, the stdio permission channel, and the closest native permission mode.
+2. `claude/protocol.ts` owns the initialize handshake, control requests, event translation, model discovery, turn lifecycle, and raw process escape hatch.
+3. `BaseSession` owns queueing, task-state folding, permissions, and normalized event fan-out, so the Claude adapter only translates native behavior.
 
-function cleanEnv(): Record<string, string | undefined> {
-  const out: Record<string, string | undefined> = {}
-  for (const [k, v] of Object.entries(process.env)) {
-    if (BANNED_ENV.has(k)) continue
-    if (k.startsWith('CLAUDE_CODE_')) continue      // don't inherit a parent CC session
-    out[k] = v
-  }
-  return out
-}
-
-export function startSession(opts: Partial<Options> = {}) {
-  // Streaming input: keeps stdin open so control methods work (§9.4)
-  let push!: (m: SDKUserMessage) => void
-  let close!: () => void
-  const queue: SDKUserMessage[] = []
-  let waiter: (() => void) | null = null
-  let closed = false
-  push = (m) => { queue.push(m); waiter?.(); waiter = null }
-  close = () => { closed = true; waiter?.(); waiter = null }
-
-  async function* input(): AsyncIterable<SDKUserMessage> {
-    while (!closed || queue.length) {
-      if (!queue.length) { await new Promise<void>((r) => (waiter = r)); continue }
-      yield queue.shift()!
-    }
-  }
-
-  const q = query({
-    prompt: input(),
-    options: {
-      env: cleanEnv(),
-      systemPrompt: { type: 'preset', preset: 'claude_code' }, // §9.5
-      settingSources: ['user', 'project', 'local'],            // §9.5 — needed for CLAUDE.md
-      includePartialMessages: true,
-      includeHookEvents: true,
-      forwardSubagentText: true,                               // §6.2
-      permissionMode: 'default',
-      canUseTool: async (toolName, input, o) => {
-        // o.title / o.displayName / o.suggestions drive the UI (§3.1)
-        return { behavior: 'allow', updatedInput: input }
-      },
-      ...opts,
-    },
-  })
-
-  async function* stream(): AsyncGenerator<SDKMessage> {
-    try {
-      for await (const m of q) yield m
-    } catch (err) {
-      // §9.1 — an error result is yielded AND thrown. Deduplicate here.
-      if (!/returned an error result/.test(String((err as Error)?.message))) throw err
-    }
-  }
-
-  return { query: q, stream, push, close }
-}
-
-// Auth preflight (§1.6): assert the local subscription, never an API key.
-export async function assertSubscriptionAuth(q: ReturnType<typeof startSession>['query']) {
-  const acct = await q.accountInfo()
-  if (acct.apiProvider !== 'firstParty' || !acct.subscriptionType) {
-    throw new Error(`Expected local subscription auth, got ${JSON.stringify(acct)}`)
-  }
-  return acct
-}
-```
+Keep new protocol findings in this document, but implement and test them against the direct adapter. Fixture tests feed synthetic native messages into the translator and must never launch the real CLI or consume quota.
 
 ---
 
@@ -1825,4 +1755,3 @@ export async function assertSubscriptionAuth(q: ReturnType<typeof startSession>[
   not run.
 - **Hook coverage is partial** — only `PreToolUse` was exercised live; the other 30 events are
   documented from types.
-</content>

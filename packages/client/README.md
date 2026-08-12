@@ -8,6 +8,8 @@ import { connect } from "@klein-kit/client";
 const client = await connect("ws://127.0.0.1:12199", { token });
 const session = await client.createAgent({ provider: "codex", cwd: "/repo" });
 
+const models = await session.listModels(); // discovered on the server machine
+
 const turn = session.prompt("fix the failing test");
 for await (const event of turn) render(event);       // same AgentEvent stream as core
 const result = await turn;
@@ -19,6 +21,7 @@ const result = await turn;
 - **Turns survive outages** — mirrors reattach with a sequence cursor and replay what they missed; unacknowledged prompts re-send idempotently; results lost past the replay window are recovered from the server's settled-turn history.
 - **Attach from anywhere** — `client.attach(sessionId)` mirrors a session another device created; `session.detach()` leaves it running.
 - **Permission handlers stay local** — `onPermissionRequest` runs on the client and answers over the wire; without one, requests surface as `permission.requested` events for your UI.
+- **Model discovery stays account-aware** — `session.listModels()` runs against the hosted provider account and returns the same normalized catalogue as a local core session.
 
 Wire contract: [`@klein-kit/protocol`](https://github.com/yvescomputer/klein-kit/tree/main/packages/protocol) and `docs/design/remote-protocol.md`.
 
