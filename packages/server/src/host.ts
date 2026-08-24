@@ -41,6 +41,8 @@ export class SessionHost {
   #subscribers = new Set<EventSubscriber>();
   #pendingPermissions = new Map<string, PermissionRequest>();
   #settledTurns: SettledTurn[] = [];
+  /** Inputs of accepted turns, kept until the turn settles. */
+  #turnInputs = new Map<string, UserInput>();
   #acceptedTurnIds = new Set<string>();
   #activeTurnId: string | undefined;
   #onRetired: (host: SessionHost) => void;
@@ -97,14 +99,27 @@ export class SessionHost {
       case "turn.started":
         if (event.turnId !== undefined) this.#activeTurnId = event.turnId;
         break;
-      case "turn.completed":
+      case "turn.completed": {
         if (event.turnId === this.#activeTurnId) this.#activeTurnId = undefined;
-        this.#settle({ turnId: event.result.turnId, outcome: "completed", result: event.result });
+        const input = this.#takeInput(event.result.turnId);
+        this.#settle({
+          turnId: event.result.turnId,
+          ...(input !== undefined ? { input } : {}),
+          outcome: "completed",
+          result: event.result,
+        });
         break;
+      }
       case "turn.failed":
         if (event.turnId === this.#activeTurnId) this.#activeTurnId = undefined;
         if (event.turnId !== undefined) {
-          this.#settle({ turnId: event.turnId, outcome: "failed", error: event.error });
+          const input = this.#takeInput(event.turnId);
+          this.#settle({
+            turnId: event.turnId,
+            ...(input !== undefined ? { input } : {}),
+            outcome: "failed",
+            error: event.error,
+          });
         }
         break;
       case "session.ended":
@@ -124,6 +139,12 @@ export class SessionHost {
     if (this.#settledTurns.length > this.#limits.maxSettledTurns) this.#settledTurns.shift();
   }
 
+  #takeInput(turnId: string): UserInput | undefined {
+    const input = this.#turnInputs.get(turnId);
+    this.#turnInputs.delete(turnId);
+    return input;
+  }
+
   #scheduleRetire(): void {
     if (this.#retireTimer) return;
     this.#retireTimer = setTimeout(() => this.#onRetired(this), this.#limits.retainClosedMs);
@@ -137,6 +158,8 @@ export class SessionHost {
   }
 
   snapshot(): Snapshot {
+    const activeInput =
+      this.#activeTurnId !== undefined ? this.#turnInputs.get(this.#activeTurnId) : undefined;
     return {
       sessionId: this.id,
       provider: this.session.provider,
@@ -150,6 +173,7 @@ export class SessionHost {
       taskState: this.session.taskState,
       usage: this.session.usage,
       ...(this.#activeTurnId !== undefined ? { activeTurnId: this.#activeTurnId } : {}),
+      ...(activeInput !== undefined ? { activeTurnInput: activeInput } : {}),
       queuedTurns: [...this.session.queuedTurns],
       pendingPermissions: [...this.#pendingPermissions.values()],
       settledTurns: [...this.#settledTurns],
@@ -207,6 +231,7 @@ export class SessionHost {
   ): { turnId: string; deduped?: boolean } {
     if (this.#acceptedTurnIds.has(turnId)) return { turnId, deduped: true };
     this.#acceptedTurnIds.add(turnId);
+    this.#turnInputs.set(turnId, input);
     const turn = this.session.prompt(input, { ...options, turnId });
     // The outcome travels as turn.completed / turn.failed events; the local
     // promise must not surface as an unhandled rejection.

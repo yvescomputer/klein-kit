@@ -236,9 +236,23 @@ attempt per session handle.
 2. `BaseSession` uses the global `crypto.randomUUID()` instead of `node:crypto`, so
    core's root import graph is browser-safe (adapters stay lazy dynamic imports).
 
+## Pairing links
+
+Servers advertise themselves to mobile clients as a `klein://connect` URI,
+rendered as a QR code by `klein serve` and by the desktop app's
+"Connect Mobile Device" dialog:
+
+```
+klein://connect?url=<ws endpoint>&token=<bearer token>&name=<human label>
+```
+
+`url` and `token` are required; `name` is a display label (typically the
+hostname). Clients that register the `klein` URL scheme also pair when the
+code is scanned by the system camera.
+
 ## Future work
 
-- Pairing links / scoped tokens; WS tickets so tokens stay out of URLs.
+- Scoped tokens; WS tickets so tokens stay out of URLs.
 - Buffered delivery mode for low-power clients (flush deltas at interaction
   boundaries).
 - Optional SQLite event persistence for server-restart survival.

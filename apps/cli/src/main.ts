@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { homedir } from "node:os";
+import { homedir, hostname, networkInterfaces } from "node:os";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { renderUnicodeCompact } from "uqr";
 import { stdin, stdout } from "node:process";
 import {
   PROVIDER_IDS,
@@ -101,9 +102,10 @@ async function runServe(args: string[]): Promise<void> {
 Usage:
   pnpm cli -- serve [--port <n>] [--host <addr>] [--token <secret>]
 
-Defaults: port 12199 (0x2FA7 — International Klein Blue), host 127.0.0.1,
-token generated and printed below. Reach it from other machines over SSH or
-Tailscale rather than binding wider.`);
+Defaults: port 12199 (0x2FA7 — International Klein Blue), host 0.0.0.0 so
+phones on your network can pair by scanning the printed QR code; token
+generated and printed below. Pass --host 127.0.0.1 to stay loopback-only and
+reach it over SSH or Tailscale instead.`);
       return;
     } else {
       console.error(`unknown option "${arg}" — try: serve --help`);
@@ -112,18 +114,26 @@ Tailscale rather than binding wider.`);
     }
   }
 
+  const bindHost = host ?? "0.0.0.0";
+  const serveCwd = process.cwd();
   const server = await startServer({
     ...(port !== undefined ? { port } : {}),
-    ...(host !== undefined ? { host } : {}),
+    host: bindHost,
     ...(token !== undefined ? { token } : {}),
+    projects: () => [{ name: serveCwd.split("/").pop() || serveCwd, path: serveCwd }],
     // The banner below covers the listening line; log session lifecycle only.
     log: (line) => {
       if (!line.startsWith("klein-kit server listening")) console.log(paint("dim", line));
     },
   });
-  console.log(`${paint("bold", "klein-kit server")} listening on ${paint("cyan", server.url)}`);
+  const reachableUrl = advertisedUrl(server.url, bindHost, server.port);
+  console.log(`${paint("bold", "klein-kit server")} listening on ${paint("cyan", reachableUrl)}`);
   console.log(`token: ${paint("bold", server.token)}`);
-  console.log(`\nconnect with:\n  const client = await connect("${server.url}", { token: "${server.token}" });`);
+  printPairingQr(reachableUrl, server.token);
+  console.log(`\nconnect with:\n  const client = await connect("${reachableUrl}", { token: "${server.token}" });`);
+  if (isLoopback(bindHost)) {
+    console.log(paint("dim", "\nloopback bind — phones can't reach this; rerun without --host to pair over the network"));
+  }
   console.log(paint("dim", "\nctrl-c to stop"));
 
   await new Promise<void>((resolve) => {
@@ -132,6 +142,42 @@ Tailscale rather than binding wider.`);
       void server.close().finally(resolve);
     });
   });
+}
+
+function isLoopback(host: string): boolean {
+  return host === "127.0.0.1" || host === "::1" || host === "localhost";
+}
+
+/** The URL other devices should dial: wildcard binds advertise the LAN address. */
+function advertisedUrl(url: string, bindHost: string, port: number): string {
+  if (bindHost !== "0.0.0.0" && bindHost !== "::") return url;
+  const lan = lanAddress();
+  return lan === undefined ? url : url.replace(`//${bindHost}:${port}`, `//${lan}:${port}`);
+}
+
+/** Best non-internal IPv4: private LAN ranges first, then Tailscale CGNAT, then anything. */
+function lanAddress(): string | undefined {
+  const candidates: string[] = [];
+  for (const addrs of Object.values(networkInterfaces())) {
+    for (const addr of addrs ?? []) {
+      if (addr.family === "IPv4" && !addr.internal) candidates.push(addr.address);
+    }
+  }
+  const rank = (ip: string): number =>
+    /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) ? 0 : ip.startsWith("100.") ? 1 : 2;
+  return candidates.sort((a, b) => rank(a) - rank(b))[0];
+}
+
+function pairingPayload(url: string, token: string): string {
+  const name = hostname().replace(/\.local$/i, "") || "klein-kit server";
+  const params = new URLSearchParams({ url, token, name });
+  return `klein://connect?${params.toString()}`;
+}
+
+function printPairingQr(url: string, token: string): void {
+  const block = renderUnicodeCompact(pairingPayload(url, token));
+  console.log(`\n${block.split("\n").map((line) => `  ${line}`).join("\n")}\n`);
+  console.log(paint("dim", "scan with Klein for iOS to pair this server"));
 }
 
 async function repl(): Promise<void> {

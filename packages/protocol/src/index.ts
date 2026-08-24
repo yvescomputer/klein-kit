@@ -117,8 +117,8 @@ export type ServerFrame = HelloFrame | ResponseFrame | EventFrame | WorkflowEven
 // ---- snapshots ------------------------------------------------------------
 
 export type SettledTurn =
-  | { turnId: string; outcome: "completed"; result: TurnResult }
-  | { turnId: string; outcome: "failed"; error: ErrorInfo };
+  | { turnId: string; input?: UserInput; outcome: "completed"; result: TurnResult }
+  | { turnId: string; input?: UserInput; outcome: "failed"; error: ErrorInfo };
 
 /** Full read-model of one hosted session, for attach and gap recovery. */
 export interface Snapshot {
@@ -136,10 +136,18 @@ export interface Snapshot {
   usage: Usage;
   /** Turn currently running, if any. Not included in queuedTurns. */
   activeTurnId?: string;
+  /** The running turn's input, when it was issued through this server. */
+  activeTurnInput?: UserInput;
   queuedTurns: QueuedTurn[];
   pendingPermissions: PermissionRequest[];
   /** Recent settled turns, newest last, for snapshot-mode reattach. */
   settledTurns: SettledTurn[];
+}
+
+/** A working directory the server advertises for new sessions. */
+export interface ProjectInfo {
+  name: string;
+  path: string;
 }
 
 export interface SessionInfo {
@@ -236,6 +244,16 @@ export interface Ops {
   setPermissionMode: {
     params: { sessionId: string; mode: PermissionMode };
     result: Record<string, never>;
+  };
+  /** Store a client file on the server machine; the path feeds file/image turn parts. */
+  upload: {
+    params: { name: string; data: string };
+    result: { path: string };
+  };
+  /** Working directories the host offers for new sessions (see KleinServerOptions.projects). */
+  "projects.list": {
+    params: Record<string, never>;
+    result: { projects: ProjectInfo[] };
   };
   "workflow.run": {
     /** workflowId is client-generated; a re-sent run with a known id dedupes. */

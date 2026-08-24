@@ -9,7 +9,8 @@
   },
   "dependencies": {
     "@klein-kit/core": "workspace:*",
-    "@klein-kit/server": "workspace:*"
+    "@klein-kit/server": "workspace:*",
+    "uqr": "^0.1.3"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

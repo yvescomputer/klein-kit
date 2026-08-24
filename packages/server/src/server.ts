@@ -1,6 +1,9 @@
 import { createServer as createHttpServer } from "node:http";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import { createAgent, resumeSession, detectProviders } from "@klein-kit/core";
 import type { PermissionMode, ProviderId, SessionOptions } from "@klein-kit/core";
@@ -49,6 +52,10 @@ export interface KleinServerOptions {
   heartbeatMs?: number;
   /** Receives one-line log messages. Default: silent. */
   log?: (line: string) => void;
+  /** Working directories advertised to clients for new sessions. Default: none. */
+  projects?: () => Array<{ name: string; path: string }>;
+  /** Decoded byte cap for client uploads. Default 25 MiB. */
+  maxUploadBytes?: number;
 }
 
 export interface KleinServer {
@@ -271,6 +278,34 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       return {};
     },
     listModels: (_conn, params) => getHost(params?.sessionId).session.listModels(),
+    upload: async (_conn, params) => {
+      if (typeof params?.name !== "string" || typeof params?.data !== "string") {
+        throw new OpError("BAD_REQUEST", "upload requires name and data");
+      }
+      const bytes = Buffer.from(params.data, "base64");
+      const cap = options.maxUploadBytes ?? 25 * 1024 * 1024;
+      if (bytes.byteLength === 0) throw new OpError("BAD_REQUEST", "upload is empty");
+      if (bytes.byteLength > cap) {
+        throw new OpError("BAD_REQUEST", `upload exceeds ${Math.floor(cap / 1024 / 1024)} MiB`);
+      }
+      const dir = join(tmpdir(), "klein-uploads");
+      await mkdir(dir, { recursive: true });
+      // Basename plus a strict character set: uploads never traverse or collide.
+      const safe = basename(params.name).replace(/[^\w.\- ]/g, "_").slice(-80) || "attachment";
+      const path = join(dir, `${randomUUID().slice(0, 8)}-${safe}`);
+      await writeFile(path, bytes);
+      log(`upload ${safe} (${bytes.byteLength} bytes) -> ${path}`);
+      return { path };
+    },
+    "projects.list": () => {
+      const seen = new Set<string>();
+      const projects = (options.projects?.() ?? []).filter((entry) => {
+        if (seen.has(entry.path)) return false;
+        seen.add(entry.path);
+        return true;
+      });
+      return { projects };
+    },
     setPermissionMode: async (_conn, params) => {
       if (typeof params?.mode !== "string") {
         throw new OpError("BAD_REQUEST", "setPermissionMode requires mode");

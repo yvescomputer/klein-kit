@@ -1,5 +1,6 @@
 import {
   EventHub,
+  NoTurnToRetryError,
   SessionClosedError,
   TurnFailedError,
   applyEventToTaskState,
@@ -72,6 +73,7 @@ export class RemoteAgentSession implements AgentSession {
   #pendingPermissions = new Map<string, PermissionRequest>();
   /** Turns this mirror issued or adopted that have not settled yet. */
   #pendingTurns = new Map<string, { input: UserInput }>();
+  #lastPrompt: { input: UserInput; options: TurnOptions } | undefined;
   #closed = false;
 
   constructor(rpc: SessionRpc, snapshot: Snapshot, handler?: PermissionHandler) {
@@ -227,6 +229,7 @@ export class RemoteAgentSession implements AgentSession {
 
   prompt(input: UserInput, options: TurnOptions = {}): Turn {
     if (this.#closed) throw new SessionClosedError(this.provider);
+    this.#lastPrompt = { input, options };
     const turnId = options.turnId ?? globalThis.crypto.randomUUID();
 
     const iterator = this.#hub.iterate({
@@ -276,6 +279,18 @@ export class RemoteAgentSession implements AgentSession {
         }
       },
     };
+  }
+
+  get lastInput(): UserInput | undefined {
+    return this.#lastPrompt?.input;
+  }
+
+  retry(options: TurnOptions = {}): Turn {
+    if (this.#closed) throw new SessionClosedError(this.provider);
+    const last = this.#lastPrompt;
+    if (!last) throw new NoTurnToRetryError(this.provider);
+    const { turnId: _previousTurnId, ...carried } = last.options;
+    return this.prompt(last.input, { ...carried, ...options });
   }
 
   /**

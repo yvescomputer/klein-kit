@@ -1,6 +1,7 @@
 import {
   CapabilityUnsupportedError,
   KleinError,
+  NoTurnToRetryError,
   ProtocolError,
   ProviderNotAuthenticatedError,
   ProviderNotInstalledError,
@@ -40,6 +41,8 @@ export function reconstructError(wire: WireError): Error {
         return new CapabilityUnsupportedError(provider, capability ?? "the requested capability");
       case "SESSION_CLOSED":
         return new SessionClosedError(provider);
+      case "NO_TURN_TO_RETRY":
+        return new NoTurnToRetryError(provider);
       case "TURN_FAILED":
         return new TurnFailedError(provider, message);
       case "PROTOCOL_ERROR":
@@ -58,6 +61,7 @@ function isKleinCode(code: RemoteErrorCode): code is InstanceType<typeof KleinEr
     code === "PROVIDER_NOT_AUTHENTICATED" ||
     code === "CAPABILITY_UNSUPPORTED" ||
     code === "SESSION_CLOSED" ||
+    code === "NO_TURN_TO_RETRY" ||
     code === "TURN_FAILED" ||
     code === "PROTOCOL_ERROR"
   );

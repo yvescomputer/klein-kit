@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   CapabilityUnsupportedError,
+  NoTurnToRetryError,
   SessionClosedError,
   TurnFailedError,
 } from "@klein-kit/core";
@@ -14,6 +15,8 @@ function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
     sessionId: "s-1",
     provider: "pi",
     capabilities: {
+      fileInput: "none",
+      imageInput: "none",
       modelDiscovery: "none",
       checklist: "native",
       permissionCallback: "native",
@@ -82,6 +85,9 @@ describe("reconstructError", () => {
     expect(
       reconstructError({ code: "SESSION_CLOSED", message: "x", provider: "pi" }),
     ).toBeInstanceOf(SessionClosedError);
+    expect(
+      reconstructError({ code: "NO_TURN_TO_RETRY", message: "x", provider: "pi" }),
+    ).toBeInstanceOf(NoTurnToRetryError);
     const remote = reconstructError({ code: "NOT_FOUND", message: "nope" });
     expect(remote).toBeInstanceOf(RemoteError);
     expect((remote as RemoteError).code).toBe("NOT_FOUND");
@@ -148,6 +154,35 @@ describe("RemoteAgentSession", () => {
     await expect(won).resolves.toMatchObject({ text: "recovered" });
     await expect(lost).rejects.toThrow("result lost during disconnect");
     expect(session.lastSeq).toBe(50);
+  });
+
+  it("retry re-sends the last prompt over the wire with a fresh turnId", async () => {
+    const rpc = new StubRpc();
+    const session = new RemoteAgentSession(rpc, makeSnapshot());
+    const first = session.prompt("do it", { model: "fast" });
+    wire(session, 1, { type: "turn.started", turnId: first.turnId } as Partial<AgentEvent>);
+    wire(session, 2, {
+      type: "turn.failed",
+      error: { message: "boom" },
+      turnId: first.turnId,
+    } as Partial<AgentEvent>);
+    await expect(first).rejects.toThrow("boom");
+
+    expect(session.lastInput).toBe("do it");
+    const retried = session.retry();
+    expect(retried.turnId).not.toBe(first.turnId);
+    await new Promise((r) => setTimeout(r, 0));
+
+    const call = rpc.calls[1] as { op: string; params: OpParams<"prompt"> };
+    expect(call.op).toBe("prompt");
+    expect(call.params.input).toBe("do it");
+    expect(call.params.turnId).toBe(retried.turnId);
+    expect(call.params.options).toMatchObject({ model: "fast", turnId: retried.turnId });
+  });
+
+  it("retry throws when this mirror never prompted", () => {
+    const session = new RemoteAgentSession(new StubRpc(), makeSnapshot());
+    expect(() => session.retry()).toThrow(NoTurnToRetryError);
   });
 
   it("refuses prompts after session end and forgets itself", () => {
