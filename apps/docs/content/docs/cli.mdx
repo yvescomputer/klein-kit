@@ -50,13 +50,3 @@ It also hosts the live smoke suite — one real turn per provider in a temp dir 
 pnpm --filter klein-kit-reference smoke            # all providers
 pnpm --filter klein-kit-reference smoke codex pi   # a subset
 ```
-
-## Electron demo
-
-`apps/demo-ui-app` is a React chat UI over the SDK:
-
-```sh
-pnpm demo-ui
-```
-
-The main process owns sessions and pumps `AgentEvent`s to the renderer — its `src/shared/ipc.ts` is a good reference for exposing Klein Kit over an IPC or HTTP boundary. The composer discovers the active account's models after connecting, filters hidden entries, reports discovery failures, and still accepts an exact custom id.
