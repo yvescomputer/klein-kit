@@ -19,6 +19,7 @@ class FakeConnection implements CodexRpcConnection {
   readonly #exitListeners = new Set<(error?: string) => void>();
   closed = false;
   #turnStartGate: Promise<void> | undefined;
+  modelListResponse: (params: unknown) => unknown = () => ({ data: [], nextCursor: null });
 
   async request(method: string, params: unknown): Promise<unknown> {
     this.requests.push({ method, params });
@@ -36,6 +37,7 @@ class FakeConnection implements CodexRpcConnection {
       await this.#turnStartGate;
       return { turn: { id: "turn-native-1", status: "inProgress", items: [] } };
     }
+    if (method === "model/list") return this.modelListResponse(params);
     return {};
   }
 
@@ -116,6 +118,35 @@ describe("Codex App Server adapter", () => {
     expect(() => parseCodexModels({ models: [] })).toThrow(/include data/);
   });
 
+  it("follows model/list pagination and rejects repeated cursors", async () => {
+    const connection = new FakeConnection();
+    connection.modelListResponse = (params) =>
+      asObject(params)["cursor"] === "page-2"
+        ? {
+            data: [{ model: "gpt-second", displayName: "GPT Second" }],
+            nextCursor: null,
+          }
+        : {
+            data: [{ model: "gpt-first", displayName: "GPT First" }],
+            nextCursor: "page-2",
+          };
+    const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);
+
+    await expect(session.listModels()).resolves.toEqual([
+      { id: "gpt-first", displayName: "GPT First" },
+      { id: "gpt-second", displayName: "GPT Second" },
+    ]);
+    expect(connection.requests.filter((request) => request.method === "model/list"))
+      .toEqual([
+        { method: "model/list", params: {} },
+        { method: "model/list", params: { cursor: "page-2" } },
+      ]);
+
+    connection.modelListResponse = () => ({ data: [], nextCursor: "same" });
+    await expect(session.listModels()).rejects.toThrow(/repeated a pagination cursor/);
+    await session.close();
+  });
+
   it("performs initialize and resumes a native thread with all session overrides", async () => {
     const connection = new FakeConnection();
     const session = new CodexSession(createCodexAdapter().capabilities, {
@@ -149,7 +180,7 @@ describe("Codex App Server adapter", () => {
         cwd: "/work/project",
         model: "gpt-codex",
         approvalPolicy: "never",
-        sandbox: "workspace-write",
+        sandbox: "danger-full-access",
         developerInstructions: "Keep changes focused.",
         config: {
           model_reasoning_effort: "high",
@@ -168,12 +199,12 @@ describe("Codex App Server adapter", () => {
     await session.close();
   });
 
-  it.each<[PermissionMode, string, string]>([
-    ["read-only", "on-request", "read-only"],
-    ["ask", "on-request", "workspace-write"],
-    ["accept-edits", "on-request", "workspace-write"],
-    ["full-auto", "never", "workspace-write"],
-  ])("maps %s to Codex approval and sandbox policy", async (mode, approvalPolicy, sandbox) => {
+  it.each<[PermissionMode, string, string, string]>([
+    ["read-only", "on-request", "read-only", "readOnly"],
+    ["ask", "on-request", "workspace-write", "workspaceWrite"],
+    ["accept-edits", "on-request", "workspace-write", "workspaceWrite"],
+    ["full-auto", "never", "danger-full-access", "dangerFullAccess"],
+  ])("maps %s to Codex approval and sandbox policy", async (mode, approvalPolicy, sandbox, policyType) => {
     const connection = new FakeConnection();
     const session = new CodexSession(createCodexAdapter().capabilities, {
       cwd: "/work/project",
@@ -189,9 +220,7 @@ describe("Codex App Server adapter", () => {
     await requestMade(connection, "turn/start");
     const turnParams = asObject(connection.requests.find((call) => call.method === "turn/start")?.params);
     expect(turnParams["approvalPolicy"]).toBe(approvalPolicy);
-    expect(asObject(turnParams["sandboxPolicy"])["type"]).toBe(
-      sandbox === "read-only" ? "readOnly" : "workspaceWrite",
-    );
+    expect(asObject(turnParams["sandboxPolicy"])["type"]).toBe(policyType);
     connection.emit(completedTurn());
     await turn;
     await session.close();
@@ -563,6 +592,100 @@ describe("Codex App Server adapter", () => {
     expect(unknown.map((event) => event.raw)).toEqual([subagentTurn, subagentMessage]);
     connection.emit(completedTurn());
     await expect(turn).resolves.toMatchObject({ stopReason: "completed" });
+    await session.close();
+  });
+
+  it("scopes a spawned subagent thread's activity instead of dropping it", async () => {
+    const connection = new FakeConnection();
+    const session = new CodexSession(createCodexAdapter().capabilities, {}, connection);
+    await session.initialize();
+    const turn = session.prompt("spawn a subagent");
+    await requestMade(connection, "turn/start");
+    const events: AgentEvent[] = [];
+    const off = [
+      session.on("subagent.started", (event) => events.push(event)),
+      session.on("subagent.completed", (event) => events.push(event)),
+      session.on("tool.started", (event) => events.push(event)),
+      session.on("tool.completed", (event) => events.push(event)),
+      session.on("message.delta", (event) => events.push(event)),
+    ];
+
+    connection.emit(notification("item/started", {
+      threadId: "thread-native-1",
+      turnId: "turn-native-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "collab-1",
+        tool: "spawnAgent",
+        prompt: "audit the tests",
+        receiverThreadIds: ["sub-thread-1"],
+        status: "inProgress",
+      },
+    }));
+    // The subagent thread's own activity: a command, its result, and a message delta.
+    connection.emit(notification("item/started", {
+      threadId: "sub-thread-1",
+      turnId: "turn-sub-1",
+      item: { type: "commandExecution", id: "item_0", command: "ls", status: "inProgress" },
+    }));
+    connection.emit(notification("item/completed", {
+      threadId: "sub-thread-1",
+      turnId: "turn-sub-1",
+      item: { type: "commandExecution", id: "item_0", command: "ls", status: "completed" },
+    }));
+    connection.emit(notification("item/agentMessage/delta", {
+      threadId: "sub-thread-1",
+      turnId: "turn-sub-1",
+      itemId: "msg-1",
+      delta: "tests look thin",
+    }));
+    // The subagent's turn lifecycle must not leak into this session's turn.
+    connection.emit(notification("turn/completed", {
+      threadId: "sub-thread-1",
+      turn: { id: "turn-sub-1", status: "completed", items: [], error: null },
+    }));
+    connection.emit(notification("item/completed", {
+      threadId: "thread-native-1",
+      turnId: "turn-native-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "collab-1",
+        tool: "spawnAgent",
+        prompt: "audit the tests",
+        receiverThreadIds: ["sub-thread-1"],
+        status: "completed",
+      },
+    }));
+    connection.emit(completedTurn());
+    await expect(turn).resolves.toMatchObject({ stopReason: "completed" });
+
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "subagent.started",
+      subagent: expect.objectContaining({ id: "sub-thread-1", task: "audit the tests" }),
+    }));
+    // Item ids are namespaced by thread so they cannot collide with our own.
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "tool.started",
+      subagentId: "sub-thread-1",
+      tool: expect.objectContaining({ id: "sub-thread-1:item_0", kind: "shell" }),
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "tool.completed",
+      subagentId: "sub-thread-1",
+      toolId: "sub-thread-1:item_0",
+      outcome: "success",
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "message.delta",
+      subagentId: "sub-thread-1",
+      text: "tests look thin",
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "subagent.completed",
+      subagent: expect.objectContaining({ id: "sub-thread-1" }),
+      outcome: "success",
+    }));
+    for (const dispose of off) dispose();
     await session.close();
   });
 

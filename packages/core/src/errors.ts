@@ -5,6 +5,7 @@ export type KleinErrorCode =
   | "PROVIDER_NOT_AUTHENTICATED"
   | "CAPABILITY_UNSUPPORTED"
   | "SESSION_CLOSED"
+  | "NO_TURN_TO_RETRY"
   | "TURN_FAILED"
   | "PROTOCOL_ERROR";
 
@@ -49,6 +50,12 @@ export class CapabilityUnsupportedError extends KleinError {
 export class SessionClosedError extends KleinError {
   constructor(provider: ProviderId) {
     super("SESSION_CLOSED", "session is closed", provider);
+  }
+}
+
+export class NoTurnToRetryError extends KleinError {
+  constructor(provider: ProviderId) {
+    super("NO_TURN_TO_RETRY", "no prior turn to retry", provider);
   }
 }
 

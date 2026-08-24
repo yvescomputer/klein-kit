@@ -76,17 +76,19 @@ export function parseOpencodeModel(model: string): OpencodeModel {
 }
 
 /** Native permission policy injected into both OpenCode-supported env/config surfaces. */
-export function opencodePermissionConfig(mode: PermissionMode): OpencodePermissionConfig {
-  switch (mode) {
-    case "read-only":
-      return { bash: "deny", edit: "deny" };
-    case "ask":
-      return { bash: "ask", edit: "ask" };
-    case "accept-edits":
-      return { bash: "ask", edit: "allow" };
-    case "full-auto":
-      return "allow";
-  }
+export const OPENCODE_ALWAYS_ASK_PERMISSION: OpencodePermissionConfig = {
+  bash: "ask",
+  edit: "ask",
+};
+
+export function arbitrateOpencodePermission(
+  mode: PermissionMode,
+  kind: PermissionKind,
+): "allow" | "deny" | undefined {
+  if (mode === "full-auto") return "allow";
+  if (mode === "read-only" && (kind === "shell" || kind === "file_edit")) return "deny";
+  if (mode === "accept-edits" && kind === "file_edit") return "allow";
+  return undefined;
 }
 
 interface OpencodePermissionReply {

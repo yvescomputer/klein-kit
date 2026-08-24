@@ -56,7 +56,9 @@ export function applyEventToTaskState(state: TaskState, event: AgentEvent): Task
       if (state.status === "pending") state.status = "in_progress";
       break;
     case "checklist.updated":
-      state.checklist = event.items;
+      // A subagent's own checklist never replaces the session's task document;
+      // its file changes still fold in below because they hit the same tree.
+      if (event.subagentId === undefined) state.checklist = event.items;
       break;
     case "file.changed":
       for (const change of event.changes) upsertFileChange(state.filesTouched, change);

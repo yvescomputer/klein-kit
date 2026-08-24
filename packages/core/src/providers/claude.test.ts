@@ -432,11 +432,78 @@ describe("Claude stream-json translation", () => {
       expect.objectContaining({
         subagent: expect.objectContaining({ id: "agent-1", name: "Explore" }),
         outcome: "success",
+        summary: "found it",
       }),
     ]);
+    // The subagent's own tool call is scoped to it, not the parent's turn.
     expect(events).toContainEqual(expect.objectContaining({
       type: "tool.started",
+      subagentId: "agent-1",
       tool: expect.objectContaining({ id: "grep-1", name: "Grep", kind: "search" }),
+    }));
+
+    await session.close();
+  });
+
+  it("scopes a subagent's messages and results and reports its final text", async () => {
+    const { child, session, events } = await startSession();
+
+    const turn = session.prompt("delegate");
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: {
+        content: [{
+          type: "tool_use",
+          id: "agent-2",
+          name: "Agent",
+          input: { subagent_type: "Explore", description: "map the repo" },
+        }],
+      },
+    });
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: "agent-2",
+      message: { content: [{ type: "text", text: "inner progress note" }] },
+    });
+    child.send({
+      type: "user",
+      parent_tool_use_id: "agent-2",
+      message: {
+        content: [{ type: "tool_result", tool_use_id: "inner-tool-1", content: "ok" }],
+      },
+    });
+    // The Agent tool's own result closes the subagent and carries its report.
+    child.send({
+      type: "user",
+      parent_tool_use_id: null,
+      message: {
+        content: [{
+          type: "tool_result",
+          tool_use_id: "agent-2",
+          content: [{ type: "text", text: "Repo mapped: 3 packages." }],
+        }],
+      },
+    });
+    child.send({ type: "result", subtype: "success", is_error: false, result: "done" });
+    await turn;
+    await nextTick();
+
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "message.completed",
+      subagentId: "agent-2",
+      text: "inner progress note",
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "tool.completed",
+      subagentId: "agent-2",
+      toolId: "inner-tool-1",
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "subagent.completed",
+      subagent: expect.objectContaining({ id: "agent-2" }),
+      outcome: "success",
+      summary: "Repo mapped: 3 packages.",
     }));
 
     await session.close();
@@ -829,6 +896,7 @@ describe("Claude stream-json translation", () => {
       { type: "informational" },
       { type: "conversation_reset" },
       { type: "stream_event", event: { type: "message_start" } },
+      { type: "rate_limit_event", rate_limit_info: { status: "allowed" } },
     ];
     for (const message of nativeMessages) child.send(message);
     child.send({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning" } });
@@ -841,6 +909,10 @@ describe("Claude stream-json translation", () => {
       type: "notice",
       level: "warning",
       message: "Claude rate limit: allowed_warning",
+    }));
+    expect(events).not.toContainEqual(expect.objectContaining({
+      type: "notice",
+      message: "Claude rate limit: allowed",
     }));
     // Auto-denials never reach the permission callback; they close the tool instead.
     expect(events).toContainEqual(expect.objectContaining({

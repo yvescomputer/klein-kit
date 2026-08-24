@@ -39,6 +39,10 @@ export type Support = "native" | "emulated" | "none";
  * throw {@link CapabilityUnsupportedError}.
  */
 export interface ProviderCapabilities {
+  /** Supplying a local file as structured turn input. */
+  fileInput: Support;
+  /** Supplying a local image as structured turn input. */
+  imageInput: Support;
   /** Discovering the models currently available to this account/install. */
   modelDiscovery: Support;
   /** Structured task checklist (plan or todo list, whichever the provider has). */

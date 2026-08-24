@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { NoTurnToRetryError } from "../src/errors.js";
 import { BaseSession } from "../src/internal/base-session.js";
 import { EventHub } from "../src/internal/event-hub.js";
 import {
@@ -11,10 +12,12 @@ import type {
   PermissionRequest,
   PermissionResponse,
 } from "../src/types/permissions.js";
-import type { SessionOptions, TurnOptions, UserInput } from "../src/types/session.js";
+import type { SessionOptions, Turn, TurnOptions, UserInput } from "../src/types/session.js";
 import type { ProviderCapabilities } from "../src/types/provider.js";
 
 const caps: ProviderCapabilities = {
+  fileInput: "none",
+  imageInput: "none",
   modelDiscovery: "none",
   checklist: "native",
   permissionCallback: "native",
@@ -210,6 +213,110 @@ describe("BaseSession", () => {
       { type: "turn.queued", turnId: second.turnId },
       { type: "turn.started", turnId: second.turnId },
     ]);
+    await session.close();
+  });
+
+  it("retry re-sends the last input as a fresh turn", async () => {
+    const session = new TestSession();
+    const first = session.prompt("one", { turnId: "t-1", model: "fast" });
+    await first;
+
+    const retried = session.retry();
+    expect(retried.turnId).not.toBe("t-1");
+    await expect(retried).resolves.toMatchObject({ text: "hello" });
+    expect(session.sent).toEqual(["one", "one"]);
+    expect(session.lastInput).toBe("one");
+    await session.close();
+  });
+
+  it("retry carries the original turn options and lets overrides win", async () => {
+    class RecordingSession extends TestSession {
+      options$: TurnOptions[] = [];
+      protected override async sendNative(
+        input: UserInput,
+        options: TurnOptions,
+        turnId: string,
+      ): Promise<void> {
+        this.options$.push(options);
+        await super.sendNative(input, options, turnId);
+      }
+    }
+    const session = new RecordingSession();
+    await session.prompt("one", { model: "fast", reasoningEffort: "low" });
+    await session.retry({ reasoningEffort: "high" });
+
+    expect(session.options$[1]).toMatchObject({ model: "fast", reasoningEffort: "high" });
+    expect(session.options$[1]?.turnId).toBeUndefined();
+    await session.close();
+  });
+
+  it("retry works after a failed turn", async () => {
+    class FlakySession extends TestSession {
+      attempts = 0;
+      protected override async sendNative(
+        input: UserInput,
+        options: TurnOptions,
+        turnId: string,
+      ): Promise<void> {
+        this.attempts += 1;
+        if (this.attempts === 1) throw new Error("backend hiccup");
+        await super.sendNative(input, options, turnId);
+      }
+    }
+    const session = new FlakySession();
+    await expect(session.prompt("do it")).rejects.toThrow(/backend hiccup/);
+    await expect(session.retry()).resolves.toMatchObject({ text: "hello" });
+    await session.close();
+  });
+
+  it("retry from a settlement callback queues behind older queued turns", async () => {
+    class GatedSession extends TestSession {
+      gates: Array<() => void> = [];
+      protected override async sendNative(
+        input: UserInput,
+        _o: TurnOptions,
+        turnId: string,
+      ): Promise<void> {
+        this.sent.push(input as string);
+        await new Promise<void>((resolve) =>
+          this.gates.push(() => {
+            this.emit({ type: "message.completed", text: "hello", turnId });
+            this.completeTurn();
+            resolve();
+          }),
+        );
+      }
+      finish(): void {
+        this.gates.shift()?.();
+      }
+    }
+    const session = new GatedSession();
+    const first = session.prompt("one");
+    const second = session.prompt("two");
+    let retried: Turn | undefined;
+    void first.then(() => {
+      retried = session.retry();
+    });
+
+    session.finish();
+    await first;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(session.sent).toEqual(["one", "two"]);
+    expect(session.queuedTurns.map((queued) => queued.input)).toEqual(["two"]);
+
+    session.finish();
+    await second;
+    await new Promise((r) => setTimeout(r, 0));
+    session.finish();
+    await expect(retried).resolves.toMatchObject({ text: "hello" });
+    expect(session.sent).toEqual(["one", "two", "two"]);
+    await session.close();
+  });
+
+  it("retry throws when no turn was ever prompted", async () => {
+    const session = new TestSession();
+    expect(session.lastInput).toBeUndefined();
+    expect(() => session.retry()).toThrow(NoTurnToRetryError);
     await session.close();
   });
 

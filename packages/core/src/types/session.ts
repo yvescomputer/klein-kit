@@ -28,7 +28,16 @@ export interface TurnResult {
   raw?: unknown;
 }
 
-export type ReasoningEffort = "low" | "medium" | "high" | "max";
+/** Normalized and provider-native effort levels currently reported by supported agents. */
+export type ReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra";
 
 /** Content going into a turn. Strings are shorthand for a single text part. */
 export type UserInput = string | UserInputPart[];
@@ -132,6 +141,10 @@ export interface AgentSession extends AsyncIterable<AgentEvent> {
    * prompting a busy session never throws.
    */
   prompt(input: UserInput, options?: TurnOptions): Turn;
+
+  readonly lastInput: UserInput | undefined;
+
+  retry(options?: TurnOptions): Turn;
 
   /** Turns waiting behind the active one, in start order. */
   readonly queuedTurns: readonly QueuedTurn[];

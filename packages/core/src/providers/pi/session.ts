@@ -388,10 +388,15 @@ function splitModel(
 
 function thinkingLevel(effort: ReasoningEffort): string {
   switch (effort) {
+    case "none": return "off";
+    case "minimal": return "minimal";
     case "low": return "low";
     case "medium": return "medium";
     case "high": return "high";
-    case "max": return "xhigh";
+    case "xhigh":
+    case "max":
+    case "ultra":
+      return "xhigh";
   }
 }
 

@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { parseOpencodeModels } from "./opencode.js";
 import {
+  arbitrateOpencodePermission,
   createOpencodeTranslatorState,
-  opencodePermissionConfig,
+  OPENCODE_ALWAYS_ASK_PERMISSION,
   opencodePermissionResponseRequest,
   opencodeSessionBusy,
   parseOpencodeModel,
@@ -60,11 +61,18 @@ describe("OpenCode protocol translation", () => {
     expect(() => parseOpencodeModel("missing-provider-separator")).toThrow(/provider\/model/);
   });
 
-  it("maps every permission mode to OpenCode's inline permission config", () => {
-    expect(opencodePermissionConfig("read-only")).toEqual({ bash: "deny", edit: "deny" });
-    expect(opencodePermissionConfig("ask")).toEqual({ bash: "ask", edit: "ask" });
-    expect(opencodePermissionConfig("accept-edits")).toEqual({ bash: "ask", edit: "allow" });
-    expect(opencodePermissionConfig("full-auto")).toBe("allow");
+  it("holds the server in ask mode and arbitrates each request per the current mode", () => {
+    expect(OPENCODE_ALWAYS_ASK_PERMISSION).toEqual({ bash: "ask", edit: "ask" });
+
+    expect(arbitrateOpencodePermission("full-auto", "shell")).toBe("allow");
+    expect(arbitrateOpencodePermission("full-auto", "network")).toBe("allow");
+    expect(arbitrateOpencodePermission("read-only", "shell")).toBe("deny");
+    expect(arbitrateOpencodePermission("read-only", "file_edit")).toBe("deny");
+    expect(arbitrateOpencodePermission("read-only", "network")).toBeUndefined();
+    expect(arbitrateOpencodePermission("accept-edits", "file_edit")).toBe("allow");
+    expect(arbitrateOpencodePermission("accept-edits", "shell")).toBeUndefined();
+    expect(arbitrateOpencodePermission("ask", "shell")).toBeUndefined();
+    expect(arbitrateOpencodePermission("ask", "file_edit")).toBeUndefined();
   });
 
   it("answers permissions on the request-scoped reply endpoint", () => {

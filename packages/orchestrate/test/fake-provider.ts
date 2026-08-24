@@ -11,6 +11,8 @@ import type {
 } from "@klein-kit/core";
 
 const capabilities: ProviderCapabilities = {
+  fileInput: "none",
+  imageInput: "none",
   modelDiscovery: "none",
   checklist: "native",
   permissionCallback: "native",

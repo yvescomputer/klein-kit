@@ -1,5 +1,10 @@
 import { EventHub } from "./event-hub.js";
-import { CapabilityUnsupportedError, SessionClosedError, TurnFailedError } from "../errors.js";
+import {
+  CapabilityUnsupportedError,
+  NoTurnToRetryError,
+  SessionClosedError,
+  TurnFailedError,
+} from "../errors.js";
 import { applyEventToTaskState, createTaskState } from "../types/task-state.js";
 import type { TaskState } from "../types/task-state.js";
 import type { AgentEvent, AgentEventOf, AgentEventType, FileChange } from "../types/events.js";
@@ -29,7 +34,7 @@ const randomUUID = (): string => globalThis.crypto.randomUUID();
 
 /** Event payload before the envelope is stamped on. */
 type DistributedOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
-type UnstampedEvent = DistributedOmit<
+export type UnstampedEvent = DistributedOmit<
   AgentEvent,
   "provider" | "sessionId" | "timestamp" | "turnId"
 > & { turnId?: string };
@@ -66,6 +71,7 @@ export abstract class BaseSession implements AgentSession {
   protected permissionMode: PermissionMode;
 
   #activeTurn: ActiveTurn | undefined;
+  #lastPrompt: { input: UserInput; options: TurnOptions } | undefined;
   #queue: PendingTurn[] = [];
   #pendingPermissions = new Map<string, PermissionRequest>();
   #closed = false;
@@ -114,7 +120,10 @@ export abstract class BaseSession implements AgentSession {
       if (this.#activeTurn) this.#activeTurn.usage = stamped.usage;
     }
     if (this.#activeTurn && stamped.turnId === this.#activeTurn.id) {
-      if (stamped.type === "message.completed") this.#activeTurn.finalText = stamped.text;
+      // A subagent's report is not the turn's answer; only top-level text counts.
+      if (stamped.type === "message.completed" && stamped.subagentId === undefined) {
+        this.#activeTurn.finalText = stamped.text;
+      }
       if (stamped.type === "file.changed") this.#activeTurn.filesChanged.push(...stamped.changes);
     }
     if (stamped.type === "permission.requested") {
@@ -159,6 +168,7 @@ export abstract class BaseSession implements AgentSession {
 
   prompt(input: UserInput, options: TurnOptions = {}): Turn {
     if (this.#closed) throw new SessionClosedError(this.provider);
+    this.#lastPrompt = { input, options };
     const turnId = options.turnId ?? randomUUID();
 
     const iterator = this.hub.iterate({
@@ -185,7 +195,7 @@ export abstract class BaseSession implements AgentSession {
       };
     });
 
-    if (this.#activeTurn) {
+    if (this.#activeTurn || this.#queue.length > 0) {
       this.#queue.push({ turnId, input, options });
       this.emit({ type: "turn.queued", position: this.#queue.length, turnId });
     } else {
@@ -203,6 +213,18 @@ export abstract class BaseSession implements AgentSession {
         }
       },
     };
+  }
+
+  get lastInput(): UserInput | undefined {
+    return this.#lastPrompt?.input;
+  }
+
+  retry(options: TurnOptions = {}): Turn {
+    if (this.#closed) throw new SessionClosedError(this.provider);
+    const last = this.#lastPrompt;
+    if (!last) throw new NoTurnToRetryError(this.provider);
+    const { turnId: _previousTurnId, ...carried } = last.options;
+    return this.prompt(last.input, { ...carried, ...options });
   }
 
   get queuedTurns(): readonly QueuedTurn[] {

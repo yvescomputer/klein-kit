@@ -8,6 +8,8 @@ import { CodexJsonRpcClient } from "./codex/protocol.js";
 import { CodexSession } from "./codex/session.js";
 
 const capabilities: ProviderCapabilities = {
+  fileInput: "native",
+  imageInput: "native",
   modelDiscovery: "native",
   checklist: "native",
   permissionCallback: "native",

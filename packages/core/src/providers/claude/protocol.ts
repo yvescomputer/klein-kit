@@ -102,7 +102,11 @@ export class ClaudeSession extends BaseSession {
   override async listModels(): Promise<ModelInfo[]> {
     const initialized = await this.#ready;
     if (!initialized.ok) {
-      throw new ProtocolError("claude", "Claude model discovery is unavailable", initialized.error);
+      throw new ProtocolError(
+        "claude",
+        "Claude model discovery is unavailable",
+        initialized.error,
+      );
     }
     return parseClaudeModels(initialized.response);
   }
@@ -153,18 +157,21 @@ export class ClaudeSession extends BaseSession {
       return;
     }
     const type = stringValue(message["type"]);
+    // Messages produced inside a subagent arrive parented to the Agent/Task
+    // tool_use id; that id scopes every event derived from them.
+    const parent = stringValue(message["parent_tool_use_id"]);
     switch (type) {
       case "system":
         this.#translateSystem(message);
         return;
       case "assistant":
-        this.#translateAssistant(message);
+        this.#translateAssistant(message, parent);
         return;
       case "user":
-        this.#translateUser(message);
+        this.#translateUser(message, parent);
         return;
       case "stream_event":
-        this.#translateStreamEvent(message);
+        this.#translateStreamEvent(message, parent);
         return;
       case "result":
         this.#translateResult(message);
@@ -383,7 +390,8 @@ export class ClaudeSession extends BaseSession {
     }
   }
 
-  #translateAssistant(message: Record<string, unknown>): void {
+  #translateAssistant(message: Record<string, unknown>, parent?: string): void {
+    const scope = parent !== undefined ? { subagentId: parent } : {};
     const apiMessage = isRecord(message["message"]) ? message["message"] : {};
     const texts: string[] = [];
     const thoughts: string[] = [];
@@ -402,26 +410,31 @@ export class ClaudeSession extends BaseSession {
           break;
         }
         case "tool_use":
-          emitted = this.#translateToolUse(value, message) || emitted;
+          emitted = this.#translateToolUse(value, message, parent) || emitted;
           break;
         default:
           break;
       }
     }
     if (thoughts.length > 0) {
-      this.emit({ type: "reasoning.completed", text: thoughts.join(""), raw: message });
+      this.emit({ type: "reasoning.completed", text: thoughts.join(""), raw: message, ...scope });
       emitted = true;
     }
     if (texts.length > 0) {
       const text = texts.join("");
-      this.#lastMessageText = text;
-      this.emit({ type: "message.completed", text, raw: message });
+      if (parent === undefined) this.#lastMessageText = text;
+      this.emit({ type: "message.completed", text, raw: message, ...scope });
       emitted = true;
     }
-    if (!emitted) this.emit({ type: "unknown", nativeType: "assistant", raw: message });
+    if (!emitted) this.emit({ type: "unknown", nativeType: "assistant", raw: message, ...scope });
   }
 
-  #translateToolUse(block: Record<string, unknown>, message: Record<string, unknown>): boolean {
+  #translateToolUse(
+    block: Record<string, unknown>,
+    message: Record<string, unknown>,
+    parent?: string,
+  ): boolean {
+    const scope = parent !== undefined ? { subagentId: parent } : {};
     const id = stringValue(block["id"]);
     const name = stringValue(block["name"]);
     if (!id || !name) return false;
@@ -431,6 +444,7 @@ export class ClaudeSession extends BaseSession {
       type: "tool.started",
       tool: { id, name, kind: classifyTool(name), input },
       raw: message,
+      ...scope,
     });
 
     // Edits are only proposals until the tool result confirms they ran —
@@ -440,6 +454,8 @@ export class ClaudeSession extends BaseSession {
 
     switch (name) {
       case "TodoWrite": {
+        // A subagent's todo list is its own; it must not clobber the session's.
+        if (parent !== undefined) break;
         const todos = todosFromArray(input["todos"]);
         if (Array.isArray(input["todos"])) {
           this.emit({ type: "checklist.updated", items: todos, source: "todo", raw: message });
@@ -447,17 +463,17 @@ export class ClaudeSession extends BaseSession {
         break;
       }
       case "TaskCreate":
-        this.#applyTaskCreate(id, input, message);
+        if (parent === undefined) this.#applyTaskCreate(id, input, message);
         break;
       case "TaskUpdate":
-        this.#applyTaskUpdate(input, message);
+        if (parent === undefined) this.#applyTaskUpdate(input, message);
         break;
       case "ExitPlanMode":
-        this.#emitPlan(input["plan"] ?? input["content"], message);
+        if (parent === undefined) this.#emitPlan(input["plan"] ?? input["content"], message);
         break;
       case "Task":
       case "Agent":
-        this.#startSubagent(id, subagentInfoFrom(input), message);
+        this.#startSubagent(id, subagentInfoFrom(input), message, parent);
         break;
       default:
         break;
@@ -465,7 +481,8 @@ export class ClaudeSession extends BaseSession {
     return true;
   }
 
-  #translateUser(message: Record<string, unknown>): void {
+  #translateUser(message: Record<string, unknown>, parent?: string): void {
+    const scope = parent !== undefined ? { subagentId: parent } : {};
     const apiMessage = isRecord(message["message"]) ? message["message"] : {};
     let emitted = false;
     for (const value of arrayValue(apiMessage["content"])) {
@@ -482,41 +499,46 @@ export class ClaudeSession extends BaseSession {
         outcome: isError ? "error" : "success",
         ...(result !== undefined ? { result } : {}),
         raw: message,
+        ...scope,
       });
       emitted = true;
 
       const pendingChanges = this.#pendingFileChanges.get(toolId);
       this.#pendingFileChanges.delete(toolId);
       if (pendingChanges && !isError) {
-        this.emit({ type: "file.changed", changes: pendingChanges, raw: message });
+        this.emit({ type: "file.changed", changes: pendingChanges, raw: message, ...scope });
       }
 
       const tool = this.#tools.get(toolId);
-      if (tool) this.#applyToolResult(toolId, tool, structuredResult, message);
+      if (tool && parent === undefined) this.#applyToolResult(toolId, tool, structuredResult, message);
       const subagent = this.#subagents.get(toolId);
       if (subagent) {
+        const summary = toolResultText(value["content"]);
         this.emit({
           type: "subagent.completed",
           subagent,
           outcome: isError ? "error" : "success",
+          ...(summary !== undefined ? { summary } : {}),
           raw: message,
+          ...scope,
         });
         this.#subagents.delete(toolId);
       }
     }
-    if (!emitted) this.emit({ type: "unknown", nativeType: "user", raw: message });
+    if (!emitted) this.emit({ type: "unknown", nativeType: "user", raw: message, ...scope });
   }
 
-  #translateStreamEvent(message: Record<string, unknown>): void {
+  #translateStreamEvent(message: Record<string, unknown>, parent?: string): void {
+    const scope = parent !== undefined ? { subagentId: parent } : {};
     const event = isRecord(message["event"]) ? message["event"] : {};
     if (event["type"] === "content_block_delta" && isRecord(event["delta"])) {
       const delta = event["delta"];
       if (delta["type"] === "text_delta" && typeof delta["text"] === "string") {
-        this.emit({ type: "message.delta", text: delta["text"], raw: message });
+        this.emit({ type: "message.delta", text: delta["text"], raw: message, ...scope });
         return;
       }
       if (delta["type"] === "thinking_delta" && typeof delta["thinking"] === "string") {
-        this.emit({ type: "reasoning.delta", text: delta["thinking"], raw: message });
+        this.emit({ type: "reasoning.delta", text: delta["thinking"], raw: message, ...scope });
         return;
       }
     }
@@ -524,6 +546,7 @@ export class ClaudeSession extends BaseSession {
       type: "unknown",
       nativeType: `stream_event/${stringValue(event["type"]) ?? "unknown"}`,
       raw: message,
+      ...scope,
     });
   }
 
@@ -627,6 +650,10 @@ export class ClaudeSession extends BaseSession {
   #translateRateLimit(message: Record<string, unknown>): void {
     const info = isRecord(message["rate_limit_info"]) ? message["rate_limit_info"] : message;
     const status = stringValue(info["status"]);
+    if (status === "allowed") {
+      this.emit({ type: "unknown", nativeType: "rate_limit_event", raw: message });
+      return;
+    }
     this.emit({
       type: "notice",
       level: status === "rejected" ? "error" : status === "allowed_warning" ? "warning" : "info",
@@ -654,10 +681,16 @@ export class ClaudeSession extends BaseSession {
     id: string,
     info: { name?: string; task?: string },
     raw: Record<string, unknown>,
+    parent?: string,
   ): void {
     const subagent: SubagentInfo = this.#subagents.get(id) ?? { id, native: true, ...info };
     this.#subagents.set(id, subagent);
-    this.emit({ type: "subagent.started", subagent, raw });
+    this.emit({
+      type: "subagent.started",
+      subagent,
+      raw,
+      ...(parent !== undefined ? { subagentId: parent } : {}),
+    });
   }
 
   #translateTaskStarted(message: Record<string, unknown>): void {
@@ -682,10 +715,12 @@ export class ClaudeSession extends BaseSession {
     }
     const subagent = this.#subagents.get(toolId) ?? { id: toolId, native: true };
     const status = stringValue(message["status"]);
+    const summary = stringValue(message["summary"]);
     this.emit({
       type: "subagent.completed",
       subagent,
       outcome: status === "stopped" ? "canceled" : status === "failed" ? "error" : "success",
+      ...(summary !== undefined ? { summary } : {}),
       raw: message,
     });
     this.#subagents.delete(toolId);
@@ -834,6 +869,15 @@ function fileChangesForTool(name: string, input: Record<string, unknown>): FileC
     ? `--- ${path}\n+++ ${path}\n-${oldText}\n+${newText}`
     : undefined;
   return [{ path, kind: "modify", ...(diff !== undefined ? { diff } : {}) }];
+}
+
+/** The model-facing text of a tool_result content payload. */
+function toolResultText(content: unknown): string | undefined {
+  if (typeof content === "string") return content || undefined;
+  const texts = arrayValue(content)
+    .map((block) => (isRecord(block) && block["type"] === "text" ? stringValue(block["text"]) : undefined))
+    .filter((text): text is string => text !== undefined);
+  return texts.length > 0 ? texts.join("\n") : undefined;
 }
 
 /** Reads a subagent's name and task from either the Agent tool input or a task event. */

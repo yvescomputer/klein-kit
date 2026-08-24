@@ -14,6 +14,7 @@ export {
   ProviderNotAuthenticatedError,
   CapabilityUnsupportedError,
   SessionClosedError,
+  NoTurnToRetryError,
   TurnFailedError,
   ProtocolError,
 } from "./errors.js";

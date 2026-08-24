@@ -12,6 +12,11 @@ export interface SubagentOptions {
   provider: ProviderId;
   /** The bounded task the subagent is given. */
   task: string;
+  /**
+   * Stamped as `subagentId` on every forwarded event, so a caller that emits
+   * its own subagent.started/completed pair can attribute the activity between.
+   */
+  id?: string;
   /** Parent context injected into the subagent's prompt, if provided. */
   parentTaskState?: TaskState;
   model?: string;
@@ -44,9 +49,12 @@ export async function runSubagent(options: SubagentOptions): Promise<SubagentRes
       : {}),
   });
 
+  const scopedId = options.id;
   const forwarding = options.onEvent
     ? (async () => {
-        for await (const event of session) options.onEvent?.(event);
+        for await (const event of session) {
+          options.onEvent?.(scopedId !== undefined ? { ...event, subagentId: scopedId } : event);
+        }
       })()
     : Promise.resolve();
 

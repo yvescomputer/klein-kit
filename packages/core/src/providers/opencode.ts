@@ -13,8 +13,9 @@ import type { PermissionMode, PermissionRequest, PermissionResponse } from "../t
 import type { ModelInfo, ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import type { SessionOptions, TurnOptions, UserInput, UserInputPart } from "../types/session.js";
 import {
+  arbitrateOpencodePermission,
   createOpencodeTranslatorState,
-  opencodePermissionConfig,
+  OPENCODE_ALWAYS_ASK_PERMISSION,
   opencodePermissionResponseRequest,
   opencodeSessionBusy,
   parseOpencodeModel,
@@ -22,6 +23,7 @@ import {
   splitSseFrames,
   translateOpencodeEvent,
   translateOpencodePermissions,
+  type OpencodePermissionConfig,
   type OpencodeTranslation,
   type OpencodeTranslatorState,
 } from "./opencode/protocol.js";
@@ -32,10 +34,12 @@ const EVENT_STREAM_RETRY_DELAY_MS = 250;
 const SERVER_READY_TIMEOUT_MS = 60_000;
 
 const capabilities: ProviderCapabilities = {
+  fileInput: "native",
+  imageInput: "native",
   modelDiscovery: "native",
   checklist: "native",
   permissionCallback: "native",
-  permissionModes: "native",
+  permissionModes: "emulated",
   resume: "native",
   subagents: "native",
   reasoningControls: "native",
@@ -79,9 +83,8 @@ export function createOpencodeAdapter(): ProviderAdapter {
       const binary = options.binaryPath ?? await which("opencode");
       if (!binary) throw new ProviderNotInstalledError("opencode");
       const cwd = options.cwd ?? process.cwd();
-      const mode = effectivePermissionMode(options);
       const providerOptions = sessionProviderOptions(options.providerOptions);
-      const permission = opencodePermissionConfig(mode);
+      const permission = OPENCODE_ALWAYS_ASK_PERMISSION;
       const inlineConfig = inlineConfigFromOptions(options, providerOptions, permission);
       const password = randomBytes(24).toString("base64url");
       const server = await startServer(binary, cwd, mergeEnvironment([
@@ -177,6 +180,11 @@ class OpencodeSession extends BaseSession {
     parseOpencodeModel(model);
     this.#model = model;
     this.emit({ type: "model.changed", model, raw: { model } });
+  }
+
+  override async setPermissionMode(mode: PermissionMode): Promise<void> {
+    this.permissionMode = mode;
+    this.emit({ type: "mode.changed", mode });
   }
 
   async subscribe(): Promise<void> {
@@ -360,8 +368,36 @@ class OpencodeSession extends BaseSession {
     await terminateProcess(this.#server.childProcess);
   }
 
+  async #autoReply(requestId: string, behavior: "allow" | "deny"): Promise<void> {
+    const mapped = opencodePermissionResponseRequest(requestId, {
+      behavior,
+      ...(behavior === "deny" ? { message: "session is read-only" } : {}),
+    });
+    try {
+      await this.#request.json(mapped.path, {
+        method: "POST",
+        body: JSON.stringify(mapped.body),
+      });
+    } catch (error) {
+      this.emit({
+        type: "notice",
+        level: "warning",
+        message: `OpenCode permission "${requestId}" could not be auto-${behavior === "allow" ? "approved" : "denied"}: ${error instanceof Error ? error.message : String(error)}`,
+      });
+    }
+  }
+
   #applyTranslation(translation: OpencodeTranslation): void {
-    for (const event of translation.events) this.emit(event);
+    for (const event of translation.events) {
+      if (event.type === "permission.requested") {
+        const behavior = arbitrateOpencodePermission(this.permissionMode, event.request.kind);
+        if (behavior !== undefined) {
+          void this.#autoReply(event.request.id, behavior);
+          continue;
+        }
+      }
+      this.emit(event);
+    }
     if (translation.turn?.kind === "complete") {
       const stopReason = translation.turn.stopReason
         ?? (this.#interruptRequested ? "interrupted" : undefined);
@@ -537,14 +573,10 @@ function mimeType(path: string, image: boolean): string {
   return known[extension] ?? (image ? "image/*" : "application/octet-stream");
 }
 
-function effectivePermissionMode(options: SessionOptions): PermissionMode {
-  return options.permissionMode ?? (options.onPermissionRequest ? "ask" : "accept-edits");
-}
-
 function inlineConfigFromOptions(
   options: SessionOptions,
   providerOptions: OpencodeSessionProviderOptions,
-  permission: ReturnType<typeof opencodePermissionConfig>,
+  permission: OpencodePermissionConfig,
 ): Record<string, unknown> {
   let inherited: Record<string, unknown> = {};
   const configured = options.env?.["OPENCODE_CONFIG_CONTENT"]

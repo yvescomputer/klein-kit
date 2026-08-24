@@ -1,4 +1,5 @@
 import { BaseSession } from "../../internal/base-session.js";
+import type { UnstampedEvent } from "../../internal/base-session.js";
 import { ProtocolError } from "../../errors.js";
 import type { ChecklistItem, FileChange, RateLimit, ToolInvocation } from "../../types/events.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../../types/permissions.js";
@@ -8,6 +9,9 @@ import type { CodexRequestId, CodexRpcConnection, CodexRpcMessage } from "./prot
 
 type JsonObject = Record<string, unknown>;
 
+/** Fail visibly instead of looping forever if app-server returns a broken cursor chain. */
+const MAX_MODEL_LIST_PAGES = 100;
+
 /**
  * The same policy in the two shapes app-server wants: `thread/start` and
  * `thread/resume` take `sandbox: SandboxMode`, while `turn/start` and
@@ -16,7 +20,7 @@ type JsonObject = Record<string, unknown>;
  */
 interface NativePolicy {
   approvalPolicy: "on-request" | "never";
-  sandbox: "read-only" | "workspace-write";
+  sandbox: "read-only" | "workspace-write" | "danger-full-access";
   sandboxPolicy:
     | { type: "readOnly"; networkAccess: false }
     | {
@@ -25,7 +29,8 @@ interface NativePolicy {
         networkAccess: false;
         excludeTmpdirEnvVar: false;
         excludeSlashTmp: false;
-      };
+      }
+    | { type: "dangerFullAccess" };
 }
 
 export class CodexSession extends BaseSession {
@@ -36,6 +41,9 @@ export class CodexSession extends BaseSession {
   readonly #rateLimits = new Map<string, RateLimit>();
   readonly #emittedFileChanges = new Set<string>();
   readonly #streamedToolOutput = new Set<string>();
+  /** Threads spawned as collab subagents; their events are scoped, not dropped. */
+  readonly #subagentThreads = new Set<string>();
+  #scopedSubagentId: string | undefined;
   /** A named permission profile excludes `sandbox`/`sandboxPolicy` on every call. */
   readonly #permissionProfile: boolean;
   #nativeTurnId: string | undefined;
@@ -110,7 +118,33 @@ export class CodexSession extends BaseSession {
   }
 
   override async listModels(): Promise<ModelInfo[]> {
-    return parseCodexModels(await this.#connection.request("model/list", {}));
+    const models: ModelInfo[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+
+    for (let page = 0; page < MAX_MODEL_LIST_PAGES; page += 1) {
+      const response = objectOrEmpty(await this.#connection.request(
+        "model/list",
+        cursor === undefined ? {} : { cursor },
+      ));
+      models.push(...parseCodexModels(response));
+
+      const nextCursor = response["nextCursor"];
+      if (nextCursor == null) return models;
+      if (typeof nextCursor !== "string" || nextCursor.length === 0) {
+        throw new ProtocolError("codex", "Codex model/list returned an invalid nextCursor");
+      }
+      if (seenCursors.has(nextCursor)) {
+        throw new ProtocolError("codex", "Codex model/list repeated a pagination cursor");
+      }
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
+
+    throw new ProtocolError(
+      "codex",
+      `Codex model/list exceeded ${MAX_MODEL_LIST_PAGES} pages`,
+    );
   }
 
   override async setPermissionMode(mode: PermissionMode): Promise<void> {
@@ -335,12 +369,27 @@ export class CodexSession extends BaseSession {
     }
   }
 
+  /** Every emit inside a scoped block carries the owning subagent's id. */
+  protected override emit(event: UnstampedEvent): void {
+    super.emit(
+      this.#scopedSubagentId !== undefined
+        ? { ...event, subagentId: this.#scopedSubagentId }
+        : event,
+    );
+  }
+
   #receiveNotification(method: string, message: CodexRpcMessage): void {
     const params = objectOrEmpty(message.params);
     // Spawned subagents are real threads sharing this connection; folding their
-    // events into our turn state would corrupt it.
+    // events into our turn state would corrupt it, but their item-level
+    // activity is still worth surfacing — scoped to the subagent's id.
     if (!this.#ownThread(params)) {
-      this.#unknown(message, method);
+      const threadId = stringValue(params["threadId"]);
+      if (threadId !== undefined && this.#subagentThreads.has(threadId)) {
+        this.#receiveSubagentNotification(method, params, message, threadId);
+      } else {
+        this.#unknown(message, method);
+      }
       return;
     }
 
@@ -519,6 +568,59 @@ export class CodexSession extends BaseSession {
   }
 
   /**
+   * Item-level activity from a subagent thread, translated with every event
+   * scoped to that subagent. Turn lifecycle, plan, and usage notifications for
+   * foreign threads stay out — they belong to the subagent's own turn, and
+   * folding them here would corrupt this session's state. Item ids are
+   * namespaced by thread: Codex numbers items per thread, so raw ids collide.
+   */
+  #receiveSubagentNotification(
+    method: string,
+    params: JsonObject,
+    message: CodexRpcMessage,
+    threadId: string,
+  ): void {
+    const scopedId = (id: unknown): string => `${threadId}:${stringValue(id) ?? "unknown"}`;
+    this.#scopedSubagentId = threadId;
+    try {
+      switch (method) {
+        case "item/agentMessage/delta":
+          this.emit({ type: "message.delta", text: stringValue(params["delta"]) ?? "", raw: message });
+          return;
+        case "item/reasoning/textDelta":
+        case "item/reasoning/summaryTextDelta":
+          this.emit({ type: "reasoning.delta", text: stringValue(params["delta"]) ?? "", raw: message });
+          return;
+        case "item/commandExecution/outputDelta":
+        case "item/fileChange/outputDelta": {
+          const toolId = scopedId(params["itemId"]);
+          this.#streamedToolOutput.add(toolId);
+          this.emit({ type: "tool.output", toolId, chunk: stringValue(params["delta"]) ?? "", raw: message });
+          return;
+        }
+        case "item/mcpToolCall/progress":
+          this.emit({
+            type: "tool.output",
+            toolId: scopedId(params["itemId"]),
+            chunk: stringValue(params["message"]) ?? "",
+            raw: message,
+          });
+          return;
+        case "item/started":
+          this.#itemStarted({ ...objectOrEmpty(params["item"]), id: scopedId(objectOrEmpty(params["item"])["id"]) }, message);
+          return;
+        case "item/completed":
+          this.#itemCompleted({ ...objectOrEmpty(params["item"]), id: scopedId(objectOrEmpty(params["item"])["id"]) }, message);
+          return;
+        default:
+          this.#unknown(message, method);
+      }
+    } finally {
+      this.#scopedSubagentId = undefined;
+    }
+  }
+
+  /**
    * Rate-limit pushes are sparse rolling updates: null means "unknown", never
    * "cleared", so values merge into the last snapshot instead of replacing it.
    */
@@ -555,6 +657,7 @@ export class CodexSession extends BaseSession {
     this.emit({ type: "tool.started", tool, raw });
     if (type === "collabAgentToolCall") {
       for (const id of arrayValue(item["receiverThreadIds"]).filter(isString)) {
+        this.#subagentThreads.add(id);
         this.emit({
           type: "subagent.started",
           subagent: compact({ id, task: stringValue(item["prompt"]), native: true }),
@@ -603,6 +706,7 @@ export class CodexSession extends BaseSession {
     this.emit({ type: "tool.completed", toolId: tool.id, outcome, result: item, raw });
     if (type === "collabAgentToolCall") {
       for (const id of arrayValue(item["receiverThreadIds"]).filter(isString)) {
+        this.#subagentThreads.delete(id);
         this.emit({
           type: "subagent.completed",
           subagent: compact({ id, task: stringValue(item["prompt"]), native: true }),
@@ -688,10 +792,19 @@ function nativePolicy(mode: PermissionMode, cwd: string): NativePolicy {
       sandboxPolicy: { type: "readOnly", networkAccess: false },
     };
   }
+  if (mode === "full-auto") {
+    // "never" is the only policy that stops app-server asking, but it also
+    // removes the escalation path around sandbox denials (e.g. the read-only
+    // `.git` carve-out of workspace-write) — so full-auto drops the sandbox
+    // instead of silently making those commands impossible.
+    return {
+      approvalPolicy: "never",
+      sandbox: "danger-full-access",
+      sandboxPolicy: { type: "dangerFullAccess" },
+    };
+  }
   return {
-    // "never" is the only policy that stops app-server asking; the other modes
-    // route escalations through permission.requested.
-    approvalPolicy: mode === "full-auto" ? "never" : "on-request",
+    approvalPolicy: "on-request",
     sandbox: "workspace-write",
     sandboxPolicy: {
       type: "workspaceWrite",

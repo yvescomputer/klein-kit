@@ -16,6 +16,11 @@ export interface EventBase {
    * Protocol fidelity contract: adapters must always populate this.
    */
   raw?: unknown;
+  /**
+   * Set when the event happened inside a subagent rather than the session's
+   * own agent; holds the `SubagentInfo.id` of the closest enclosing subagent.
+   */
+  subagentId?: string;
 }
 
 export type ChecklistItemStatus = "pending" | "in_progress" | "completed";
@@ -144,6 +149,8 @@ export type AgentEvent =
       type: "subagent.completed";
       subagent: SubagentInfo;
       outcome: "success" | "error" | "canceled";
+      /** The subagent's final report, when the protocol delivers one. */
+      summary?: string;
     })
   | (EventBase & { type: "mode.changed"; mode: string })
   | (EventBase & { type: "model.changed"; model: string })
