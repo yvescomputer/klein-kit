@@ -17,11 +17,34 @@ export interface Usage {
 
 export type StopReason = "completed" | "interrupted" | "error" | "limit";
 
+/** A picture, video or page that belongs under a reply. */
+export interface ReplyMedia {
+  id: string;
+  title: string;
+  /** `page`: a self-contained HTML document. */
+  kind: "image" | "video" | "page";
+  /** A web address, or a reference only the host that made it can resolve. */
+  source: string;
+  caption: string;
+  /** An image the agent looked at while it worked, not one it chose to show. */
+  seen?: true;
+  /** Known for images, so a viewer can leave room before they load. */
+  width?: number;
+  height?: number;
+  bytes?: number;
+}
+
 export interface TurnResult {
   turnId: string;
+  /** What shows under the reply. It stays with the turn after its tool events are gone. */
+  media?: ReplyMedia[];
   /** Final assistant text for the turn. */
   text: string;
   stopReason: StopReason;
+  /** What stopped the turn, in words, when it ended on a limit (e.g. the context window filled). */
+  stopDetail?: string;
+  /** Whether telling the agent to go on can get past that limit (it can't past a full context). */
+  stopContinuable?: boolean;
   usage?: Usage;
   filesChanged: FileChange[];
   /** Native result payload, untranslated. */
@@ -57,7 +80,14 @@ export interface TurnOptions {
   turnId?: string;
   /** Override the session model for this turn, where supported. */
   model?: string;
-  reasoningEffort?: ReasoningEffort;
+  /**
+   * Effort for this turn and, where the agent keeps it, the ones after.
+   * `null` puts back the session's own default once an effort was set;
+   * left out, whatever applies already stays.
+   */
+  reasoningEffort?: ReasoningEffort | null;
+  /** Codex Fast mode. False restores standard speed, omitted keeps the thread's tier. */
+  fastMode?: boolean;
   /** Provider-specific per-turn options, passed through untranslated. */
   providerOptions?: unknown;
 }
@@ -69,11 +99,28 @@ export interface McpServerConfig {
   env?: Record<string, string>;
   /** For HTTP/SSE servers. */
   url?: string;
+  /**
+   * The server asks the user about its own tool calls, so the agent runs them
+   * without an approval prompt of its own (Claude Code: an allow rule for the
+   * server's tools; Codex: approval mode "approve"). Only for servers that
+   * enforce their own approvals.
+   */
+  autoApprove?: boolean;
+  /** How long one tool call may take, in seconds: longer when the server waits for the user. */
+  toolTimeoutSec?: number;
+  /** How long the server may take to start, in seconds (Codex). */
+  startupTimeoutSec?: number;
 }
 
 export interface SessionOptions {
   /** Working directory the agent operates in. Defaults to process.cwd(). */
   cwd?: string;
+  /**
+   * More folders the agent may read and edit besides `cwd`, as absolute paths
+   * (Claude Code: `--add-dir`; Codex: extra sandbox writable roots). Agents
+   * without such a setting are told about them in their system prompt.
+   */
+  additionalDirectories?: string[];
   model?: string;
   reasoningEffort?: ReasoningEffort;
   /** Defaults to "ask" when a handler is given, otherwise "accept-edits". */
@@ -87,8 +134,26 @@ export interface SessionOptions {
   env?: Record<string, string>;
   /** Override the binary/entry discovered by detection. */
   binaryPath?: string;
+  /**
+   * Called with the agent's process id as soon as it is spawned, before it
+   * can connect anywhere. Adapters that run one local process per session
+   * (Claude Code, Codex) call it.
+   */
+  onSpawn?: (pid: number) => void;
   /** Provider-specific session options, passed through untranslated. */
   providerOptions?: unknown;
+  /**
+   * Runs as each turn starts, before its prompt reaches the agent — e.g. to
+   * snapshot the working tree. Errors are ignored, and the prompt waits for
+   * it at most a few seconds (unless `beforeTurnTiming` is `"parallel"`).
+   */
+  beforeTurn?: (turnId: string) => Promise<void>;
+  /**
+   * Controls whether `beforeTurn` blocks prompt dispatch (`"before-send"`,
+   * default) or runs concurrently with `sendNative()` (`"parallel"`) and is
+   * awaited before turn completion / settlement.
+   */
+  beforeTurnTiming?: "before-send" | "parallel";
 }
 
 /**
@@ -154,6 +219,19 @@ export interface AgentSession extends AsyncIterable<AgentEvent> {
    * when the turn is not in the queue (already started, finished, or unknown).
    */
   cancelQueued(turnId: string): boolean;
+
+  /**
+   * Send a queued turn's input now instead of after the running turn. Where
+   * the agent takes input mid-turn (capabilities.steering "native") it reads
+   * it at its next step: a `turn.steered` event says so, and the steered
+   * Turn settles with the result of the turn that took it. An agent that
+   * finished before reading it runs it as its own turn, next. Elsewhere the
+   * running turn is stopped and this one starts next. Returns false when the
+   * turn is not in the queue.
+   */
+  steer(turnId: string): Promise<boolean>;
+  /** Best-effort context for the current turn only. Never queued, retried or sent as a new prompt. */
+  advise?(input: string, turnId: string): Promise<boolean>;
 
   /** Answer a pending permission request by id (alternative to the callback). */
   respond(requestId: string, response: PermissionResponse): Promise<void>;

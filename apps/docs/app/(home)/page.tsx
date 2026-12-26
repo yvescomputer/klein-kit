@@ -1,6 +1,6 @@
 import Link from 'next/link';
 
-const providers = ['Codex', 'Claude Code', 'OpenCode', 'Cursor', 'Pi'];
+const providers = ['Codex', 'Claude Code', 'OpenCode', 'Cursor', 'Pi', 'Antigravity'];
 
 export default function HomePage() {
   return (
@@ -11,7 +11,7 @@ export default function HomePage() {
       <h1 className="mb-4 text-4xl font-bold sm:text-5xl">Klein Kit</h1>
       <p className="mb-8 max-w-xl text-lg text-fd-muted-foreground">
         One TypeScript SDK for every local coding agent. Drive Codex, Claude
-        Code, OpenCode, Cursor, and Pi through a single, protocol-native
+        Code, OpenCode, Cursor, Pi, and Antigravity through a single, protocol-native
         session API — no API keys, no cloud proxy.
       </p>
       <div className="mb-10 flex gap-3">

@@ -107,6 +107,28 @@ describe("klein-remote/1 integration", () => {
     expect(session.queuedTurns).toHaveLength(0);
   });
 
+  it("steers a queued prompt: an agent that can't take it mid-turn stops the turn and runs it next", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+
+    const first = session.prompt("slow:5000");
+    const queued = eventPromise(session, "turn.queued");
+    const second = session.prompt("second");
+    const third = session.prompt("third");
+    await queued;
+    const started: string[] = [];
+    session.on("turn.started", (event) => started.push(event.turnId ?? ""));
+    expect(await session.steer(third.turnId)).toBe(true);
+
+    const [r1, r2, r3] = await Promise.all([first, second, third]);
+    expect(r1.stopReason).toBe("interrupted");
+    expect(r3.text).toBe("echo: third");
+    expect(r2.text).toBe("echo: second");
+    expect(started).toEqual([third.turnId, second.turnId]);
+    expect(await session.steer(second.turnId)).toBe(false);
+  });
+
   it("routes permission requests through a client-side handler", async () => {
     const server = await makeServer();
     const client = await makeClient(server);
@@ -136,6 +158,21 @@ describe("klein-remote/1 integration", () => {
     const result = await turn;
     expect(result.text).toBe("permission deny");
     expect(session.pendingPermissions).toHaveLength(0);
+  });
+
+  it("drops an unanswered approval when its turn is interrupted", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi", permissionMode: "ask" });
+
+    const requested = eventPromise(session, "permission.requested");
+    const turn = session.prompt("ask: deploy");
+    const { request } = (await requested) as Extract<AgentEvent, { type: "permission.requested" }>;
+    await turn.interrupt();
+    expect((await turn).stopReason).toBe("interrupted");
+    const listed = (await client.listSessions()).find((s) => s.sessionId === session.id)!;
+    expect(listed.pendingPermissions).toBe(0);
+    await expect(session.respond(request.id, { behavior: "allow" })).rejects.toThrow();
   });
 
   it("interrupts a running turn", async () => {
@@ -169,6 +206,43 @@ describe("klein-remote/1 integration", () => {
     expect(sessionB.taskState.checklist).toHaveLength(1);
   });
 
+  it("lists sessions with a title and live activity for thread lists", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+
+    const fresh = (await client.listSessions()).find((s) => s.sessionId === session.id)!;
+    expect(fresh.title).toBeUndefined();
+    expect(fresh.busy).toBe(false);
+    expect(fresh.pendingPermissions).toBe(0);
+
+    const requested = eventPromise(session, "permission.requested");
+    const turn = session.prompt("ask:   run the\n  migration  ");
+    const { request } = (await requested) as Extract<AgentEvent, { type: "permission.requested" }>;
+    const waiting = (await client.listSessions()).find((s) => s.sessionId === session.id)!;
+    expect(waiting.title).toBe("ask: run the migration");
+    expect(waiting.busy).toBe(true);
+    expect(waiting.pendingPermissions).toBe(1);
+    expect(waiting.updatedAt).toBeGreaterThanOrEqual(waiting.createdAt);
+
+    await session.respond(request.id, { behavior: "allow", scope: "once" });
+    await turn;
+    await session.prompt(`second ${"x".repeat(200)}`);
+    const settled = (await client.listSessions()).find((s) => s.sessionId === session.id)!;
+    expect(settled.title).toBe("ask: run the migration"); // the first prompt names the thread
+    expect(settled.busy).toBe(false);
+    expect(settled.pendingPermissions).toBe(0);
+  });
+
+  it("titles a thread from attachment names when the prompt has no text", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+    await session.prompt([{ type: "image", path: "/tmp/uploads/ab12-screenshot.png" }]);
+    const listed = (await client.listSessions()).find((s) => s.sessionId === session.id)!;
+    expect(listed.title).toBe("ab12-screenshot.png");
+  });
+
   it("closing from one client ends the session for all", async () => {
     const server = await makeServer();
     const clientA = await makeClient(server);
@@ -190,15 +264,6 @@ describe("klein-remote/1 integration", () => {
     await expect(session.setModel("bigger")).rejects.toBeInstanceOf(CapabilityUnsupportedError);
     const failed = session.prompt("fail: boom");
     await expect(failed).rejects.toThrow("boom");
-  });
-
-  it("discovers models through the remote session contract", async () => {
-    const server = await makeServer();
-    const client = await makeClient(server);
-    const session = await client.createAgent({ provider: "pi" });
-    await expect(session.listModels()).resolves.toEqual([
-      { id: "fake-1", displayName: "Fake One", isDefault: true },
-    ]);
   });
 
   it("rejects a bad token with a blocked client", async () => {
@@ -248,9 +313,15 @@ describe("klein-remote/1 integration", () => {
   it("falls back to a snapshot when the replay window is exceeded", async () => {
     const server = await makeServer({ maxBufferedEvents: 1 });
     const sockets: WebSocketLike[] = [];
+    let outageUntil = 0;
     const factory = (url: string): WebSocketLike => {
       const WS = (globalThis as { WebSocket: new (u: string) => WebSocketLike }).WebSocket;
       const socket = new WS(url);
+      if (Date.now() < outageUntil) {
+        // Simulate an outage lasting longer than the turn so the 1-event replay buffer overflows
+        // even with 0ms first-reconnect retry.
+        setTimeout(() => socket.close(), 0);
+      }
       sockets.push(socket);
       return socket;
     };
@@ -263,6 +334,7 @@ describe("klein-remote/1 integration", () => {
     const started = eventPromise(session, "turn.started");
     const turn = session.prompt("slow:30");
     await started;
+    outageUntil = Date.now() + 80;
     sockets.at(-1)?.close(); // Turn finishes while we're gone; buffer holds 1 event.
 
     const result = await turn; // Settled from snapshot.settledTurns on reattach.
@@ -369,6 +441,52 @@ describe("klein-remote/1 integration", () => {
     expect(result.status).toBe("completed");
   });
 
+  it("resumes a still-running session by attaching to it, not by starting a second agent", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+    const native = session.nativeSessionId;
+    expect(native).toBeDefined();
+
+    const other = await makeClient(server);
+    const resumed = await other.resumeSession({ provider: "pi", sessionId: native! });
+    expect(resumed.id).toBe(session.id);
+    expect(server.sessions()).toHaveLength(1);
+  });
+
+  it("ends a session closed while the connection was down once it is back", async () => {
+    const server = await makeServer();
+    const sockets: WebSocketLike[] = [];
+    const factory = (url: string): WebSocketLike => {
+      const WS = (globalThis as { WebSocket: new (u: string) => WebSocketLike }).WebSocket;
+      const socket = new WS(url);
+      sockets.push(socket);
+      return socket;
+    };
+    const client = await makeClient(server, { webSocket: factory, maxBackoffMs: 200 });
+    const session = await client.createAgent({ provider: "pi", permissionMode: "ask" });
+    const asked = eventPromise(session, "permission.requested");
+    void session.prompt("ask: wait for me").then(
+      () => undefined,
+      () => undefined,
+    );
+    await asked; // Busy: the idle reaper would never close this one.
+
+    const dropped = new Promise<void>((resolve) => {
+      const off = client.onStateChange((state) => {
+        if (state !== "reconnecting") return;
+        off();
+        resolve();
+      });
+    });
+    sockets.at(-1)?.close();
+    await dropped;
+    await session.close(); // Resolves offline; the close waits for the connection.
+
+    for (let i = 0; i < 50 && server.sessions()[0]?.status === "live"; i++) await sleep(20);
+    expect(server.sessions()[0]?.status).toBe("ended");
+  });
+
   it("keeps hosted sessions alive when a client merely disconnects", async () => {
     const server = await makeServer();
     const client = await makeClient(server);
@@ -381,5 +499,128 @@ describe("klein-remote/1 integration", () => {
     const reattached = await client2.attach(sessionId);
     const result = await reattached.prompt("still here");
     expect(result.text).toBe("echo: still here");
+  });
+
+  it("replays what a session did after a saved cursor when a new client attaches", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+    const sessionId = session.id;
+    const cursor = session.lastSeq;
+    await session.prompt("while you were away");
+    await client.close();
+
+    const client2 = await makeClient(server);
+    const reattached = await client2.attach(sessionId, { afterSeq: cursor });
+    expect(reattached.replay).toBe("cursor");
+    const seen: AgentEvent[] = [];
+    const completed = new Promise<void>((resolve) => {
+      void (async () => {
+        for await (const event of reattached) {
+          seen.push(event);
+          if (event.type === "turn.completed") resolve();
+        }
+      })();
+    });
+    await completed;
+    const text = seen.find((event) => event.type === "message.completed");
+    expect(text).toMatchObject({ text: "echo: while you were away" });
+
+    const client3 = await makeClient(server);
+    const fresh = await client3.attach(sessionId);
+    expect(fresh.replay).toBeUndefined();
+  });
+
+  it("starts from the snapshot, and says so, when the cursor is past the server's replay window", async () => {
+    const server = await makeServer({ maxBufferedEvents: 2 });
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+    const sessionId = session.id;
+    await session.prompt("one");
+    await session.prompt("two");
+    await client.close();
+
+    const client2 = await makeClient(server);
+    const reattached = await client2.attach(sessionId, { afterSeq: 1 });
+    expect(reattached.replay).toBe("snapshot");
+  });
+
+  it("uploads files within the server's cap and grants hosted sessions access to the upload folder", async () => {
+    const server = await makeServer({ maxUploadBytes: 64 });
+    const client = await makeClient(server);
+    expect(client.maxUploadBytes).toBe(64);
+    await expect(client.upload("big.bin", new Uint8Array(65))).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      message: expect.stringContaining("exceeds"),
+    });
+    // Oversized upload was refused before sending, so the connection stays open.
+    expect(client.state).toBe("connected");
+
+    const { path } = await client.upload("shot.png", new TextEncoder().encode("png-bytes"));
+    const session = await client.createAgent({ provider: "pi" });
+    const result = await session.prompt([
+      { type: "text", text: "describe" },
+      { type: "image", path },
+    ]);
+    expect(result.text).toBe(`echo: describe ${path}`);
+  });
+
+  it("steers a queued prompt even when called right after prompt() before turn.queued returns", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+
+    const first = session.prompt("slow:5000");
+    await eventPromise(session, "turn.started");
+    const second = session.prompt("second");
+    const third = session.prompt("third");
+    // Steer immediately without waiting for turn.queued to round-trip from the server.
+    expect(await session.steer(third.turnId)).toBe(true);
+
+    const [r1, r2, r3] = await Promise.all([first, second, third]);
+    expect(r1.stopReason).toBe("interrupted");
+    expect(r3.text).toBe("echo: third");
+    expect(r2.text).toBe("echo: second");
+  });
+
+  it("exposes wire prompt inputs to another attached client", async () => {
+    const server = await makeServer();
+    const clientA = await makeClient(server);
+    const clientB = await makeClient(server);
+    const sessionA = await clientA.createAgent({ provider: "pi" });
+    const sessionB = await clientB.attach(sessionA.id);
+
+    const started = eventPromise(sessionB, "turn.started");
+    const turn = sessionA.prompt("from client A");
+    const event = await started;
+    expect(sessionB.inputFor(event.turnId!)).toBe("from client A");
+    await turn;
+  });
+
+  it("serves the host's appearance and pet sheets", async () => {
+    const sheet = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+    const appearance = {
+      themes: [{ id: "nord", name: "Nord", dark: { background: "#2e3440", foreground: "#eceff4", accent: "#88c0d0" } }],
+      theme: "nord",
+      mode: "dark" as const,
+      pets: [{ id: "klein:miku", name: "Miku", description: "", version: 1 as const, updatedAt: 5 }],
+      pet: "klein:miku",
+    };
+    const server = await makeServer({
+      appearance: () => appearance,
+      petSheet: async (id) => (id === "klein:miku" ? sheet : null),
+    });
+    const client = await makeClient(server);
+    expect(await client.request("appearance.get", {})).toEqual(appearance);
+    const { data } = await client.request("pets.sheet", { id: "klein:miku" });
+    expect(new Uint8Array(Buffer.from(data, "base64"))).toEqual(sheet);
+    await expect(client.request("pets.sheet", { id: "klein:gone" })).rejects.toMatchObject({ code: "NOT_FOUND" });
+  });
+
+  it("answers appearance.get with nothing when the host has no themes or pets", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    expect(await client.request("appearance.get", {})).toEqual({ themes: [], theme: "", mode: "system", pets: [], pet: "" });
+    await expect(client.request("pets.sheet", { id: "x" })).rejects.toMatchObject({ code: "NOT_FOUND" });
   });
 });

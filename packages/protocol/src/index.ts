@@ -7,6 +7,13 @@
  * defines them — the protocol only adds envelopes and sequence numbers.
  */
 
+import type { PairedComputerOps } from "./computer.js";
+export type { PairedComputerOps } from "./computer.js";
+import type { MachineOps } from "./machines.js";
+export type * from "./machines.js";
+import type { RemoteHandoffsFrame, RemoteOps } from "./remote.js";
+export * from "./remote.js";
+
 import type {
   WorkflowDefinition,
   WorkflowEvent,
@@ -24,6 +31,7 @@ import type {
   ProviderId,
   ProviderStatus,
   QueuedTurn,
+  ReasoningEffort,
   SessionOptions,
   TaskState,
   TurnOptions,
@@ -39,8 +47,71 @@ export const DEFAULT_PORT = 12199;
 
 export const WS_PATH = "/ws";
 
-/** WebSocket close code sent when token auth fails. */
+/**
+ * Streamable HTTP endpoint of the server's MCP host (same listener as
+ * {@link WS_PATH}). MCP clients authenticate with an API key minted through
+ * the `mcp.keys.create` op, never with the pairing token.
+ */
+export const MCP_PATH = "/mcp";
+
+/**
+ * Authenticated binary HTTP upload endpoint (`POST /blobs/upload?name=<filename>`).
+ * Eliminates base64 +33% inflation and WebSocket head-of-line blocking when the
+ * server advertises `"http-blobs"` in {@link HelloFrame.capabilities}.
+ */
+export const BLOB_UPLOAD_PATH = "/blobs/upload";
+
+/**
+ * Authenticated binary HTTP pet sprite sheet endpoint (`GET /blobs/pets/<id>`).
+ * Supports `If-None-Match` / `304 Not Modified` and raw image bytes when the
+ * server advertises `"http-blobs"` in {@link HelloFrame.capabilities}.
+ */
+export const BLOB_PETS_PREFIX = "/blobs/pets/";
+
+/**
+ * HTTP path prefix for the media under a reply (`GET /blobs/media/:id?sessionId=...`):
+ * the `media` of a turn's result. Only ids a reply of that session shows are served.
+ */
+export const BLOB_MEDIA_PREFIX = "/blobs/media/";
+
+/**
+ * A file on the server's machine that a reply links to
+ * (`GET /blobs/linked?sessionId=...&link=<the link as written>`), when the
+ * server advertises `"linked-files"`. Only what a reply of that session links
+ * to is served. HTML comes as a page that carries its own content policy.
+ * Anything but 200 has a JSON `error` in words.
+ */
+export const BLOB_LINKED_PATH = "/blobs/linked";
+
+/**
+ * Tailscale pair-code exchange endpoint (`POST /pair/exchange`).
+ * Exchanges a short-lived human-typable pair code for permanent credentials
+ * (`{ name, url, token, fingerprint }`).
+ */
+export const PAIR_EXCHANGE_PATH = "/pair/exchange";
+
+/**
+ * Optional HTTP upgrade header for 0-RTT wire capability activation
+ * (comma-separated {@link WireCapability} names).
+ */
+export const CAPABILITIES_HEADER = "x-klein-capabilities";
+
+/** Optional HTTP upgrade header specifying initial event coalescing window in ms. */
+export const BATCH_WINDOW_HEADER = "x-klein-batch-ms";
+
+/** WebSocket close code sent when token auth fails (or the token was rotated). */
 export const CLOSE_UNAUTHORIZED = 4401;
+
+/**
+ * Subprotocol clients offer (and servers select) on the upgrade. Browsers
+ * can't set an Authorization header on a WebSocket, so they carry the token
+ * as a second offered subprotocol instead: {@link TOKEN_SUBPROTOCOL_PREFIX}
+ * followed by the base64url-encoded UTF-8 token. The server never echoes
+ * the token entry back.
+ */
+export const WS_SUBPROTOCOL = "klein-remote.v1";
+
+export const TOKEN_SUBPROTOCOL_PREFIX = "klein-token.";
 
 /** Core error codes plus transport-level additions. */
 export type RemoteErrorCode =
@@ -49,6 +120,9 @@ export type RemoteErrorCode =
   | "BAD_REQUEST"
   | "UNAUTHORIZED"
   | "CONNECTION_LOST"
+  /** Client-side only: a request withdrawn (Stop) before it reached the server. */
+  | "INTERRUPTED"
+  | "TIMEOUT"
   | "INTERNAL";
 
 export interface WireError {
@@ -61,13 +135,59 @@ export interface WireError {
 
 // ---- frames ---------------------------------------------------------------
 
+/** Optional wire extensions advertised in {@link HelloFrame.capabilities} and activated via `client.hello` or 0-RTT upgrade headers. */
+export type WireCapability =
+  | "paired-computer"
+  /** {@link RemoteOps}, the {@link REMOTE_PATH} socket and, once activated, {@link RemoteHandoffsFrame} pushes. */
+  | "remote-control"
+  | "machines"
+  | "terminal"
+  | "event-batch"
+  | "compact-events"
+  | "etag"
+  | "delta-attach"
+  | "session-history"
+  | "http-blobs"
+  /** {@link BLOB_LINKED_PATH}. */
+  | "linked-files"
+  | "push-sync"
+  | "create-with-prompt"
+  | "warm-session";
+
 /** First frame the server sends on every accepted socket. */
 export interface HelloFrame {
   t: "hello";
   protocol: number;
   /** Server package version, informational. */
   version: string;
+  /** Permission modes clients may use, when the server limits them; absent means all. */
+  permissionModes?: PermissionMode[];
+  /**
+   * Largest decoded `upload` the server accepts, in bytes. A bigger frame
+   * closes the socket, so clients check before sending. Absent on older servers.
+   */
+  maxUploadBytes?: number;
+  /**
+   * What clients may do to a thread besides running it: the session.update
+   * fields (rename, pin, archive), session.delete, session.fork and session.handoff. Absent
+   * on servers (or embedding apps) that offer none of them.
+   */
+  threadActions?: ThreadAction[];
+  /**
+   * Optional wire protocol extensions this server supports (RFC 7692
+   * `permessage-deflate` is negotiated separately at the WebSocket layer).
+   * Clients opt in per socket via `client.hello` or 0-RTT upgrade headers. Absent on older servers.
+   */
+  capabilities?: WireCapability[];
+  /**
+   * Capabilities already activated on this socket via 0-RTT upgrade headers
+   * (`X-Klein-Capabilities`), so the client doesn't need a separate `client.hello` RTT.
+   */
+  activeCapabilities?: WireCapability[];
 }
+
+/** Thread housekeeping a server may offer; see {@link HelloFrame.threadActions}. */
+export type ThreadAction = "rename" | "pin" | "archive" | "delete" | "fork" | "handoff";
 
 export interface RequestFrame {
   t: "req";
@@ -92,6 +212,11 @@ export interface EventFrame {
   /** Per-session, monotonically increasing from 1, no gaps within a replay mode. */
   seq: number;
   event: AgentEvent;
+  /**
+   * On `turn.started` and `turn.steered`: the turn's input, when it was issued
+   * through this server, so clients show prompts sent from other devices.
+   */
+  input?: UserInput;
 }
 
 /**
@@ -111,14 +236,108 @@ export interface WorkflowEventFrame {
   event: WireWorkflowEvent;
 }
 
+/**
+ * Wire event carried inside an {@link EventBatchFrame}: when `compact-events`
+ * is negotiated, `sessionId` and `provider` are omitted and inherited from
+ * the enclosing batch frame.
+ */
+export type CompactAgentEvent = Omit<AgentEvent, "sessionId" | "provider"> & {
+  sessionId?: string;
+  provider?: ProviderId;
+};
+
+/** One event (or coalesced run of consecutive delta events) inside an {@link EventBatchFrame}. */
+export interface BatchedEventItem {
+  /** Sequence number of this event, or the last event when consecutive deltas were coalesced. */
+  seq: number;
+  /**
+   * Set only when 2+ consecutive events were coalesced into this item: the
+   * first `seq` in the merged run (`[firstSeq..seq]`), preserving exact
+   * gap detection (`(item.firstSeq ?? item.seq) > lastSeq + 1`).
+   */
+  firstSeq?: number;
+  event: AgentEvent | CompactAgentEvent;
+  /**
+   * On `turn.started` and `turn.steered`: the turn's input, when it was issued
+   * through this server, so clients show prompts sent from other devices.
+   */
+  input?: UserInput;
+}
+
+/**
+ * Multiple events for one session delivered in a single WebSocket frame when
+ * the client negotiated `"event-batch"` via `client.hello`.
+ */
+export interface EventBatchFrame {
+  t: "evts";
+  sessionId: string;
+  /** Shared provider for all items in `events` (restores `event.provider` under `compact-events`). */
+  provider: ProviderId;
+  events: BatchedEventItem[];
+}
+
+/**
+ * Server-pushed session list update delivered automatically when `"push-sync"`
+ * is active, eliminating client polling latency.
+ */
+export interface SessionsFrame {
+  t: "sessions";
+  sessions: SessionInfo[];
+  etag?: string;
+}
+
+/**
+ * Server-pushed project list update delivered automatically when `"push-sync"`
+ * is active.
+ */
+export interface ProjectsFrame {
+  t: "projects";
+  projects: ProjectInfo[];
+  etag?: string;
+}
+
 export type ClientFrame = RequestFrame;
-export type ServerFrame = HelloFrame | ResponseFrame | EventFrame | WorkflowEventFrame;
+export type ServerFrame =
+  | HelloFrame
+  | ResponseFrame
+  | EventFrame
+  | EventBatchFrame
+  | WorkflowEventFrame
+  | SessionsFrame
+  | ProjectsFrame
+  | RemoteHandoffsFrame;
+
+/** Payload returned by `POST /pair/exchange` when a short Tailscale pair code is accepted. */
+export interface PairExchangeResult {
+  name: string;
+  url: string;
+  token: string;
+  fingerprint?: string;
+}
+
+/** Public presence info returned by `GET /healthz` for Tailscale peer discovery. */
+export interface HealthzInfo {
+  name: "klein-kit-server";
+  protocol: number;
+  hostName?: string;
+  pairCodeActive?: boolean;
+}
 
 // ---- snapshots ------------------------------------------------------------
 
-export type SettledTurn =
-  | { turnId: string; input?: UserInput; outcome: "completed"; result: TurnResult }
-  | { turnId: string; input?: UserInput; outcome: "failed"; error: ErrorInfo };
+/** A queued prompt steered into a running turn. */
+export interface SteeredTurn {
+  turnId: string;
+  input?: UserInput;
+}
+
+export type SettledTurn = {
+  turnId: string;
+  input?: UserInput;
+  steered?: SteeredTurn[];
+  /** The first turn after a provider change, for clients opening from a snapshot. */
+  handoff?: { from: ProviderId; to: ProviderId };
+} & ({ outcome: "completed"; result: TurnResult } | { outcome: "failed"; error: ErrorInfo });
 
 /** Full read-model of one hosted session, for attach and gap recovery. */
 export interface Snapshot {
@@ -128,6 +347,8 @@ export interface Snapshot {
   nativeSessionId?: string;
   /** Latest known model, from session.started / model.changed. */
   model?: string;
+  /** Latest known permission mode, from creation, session.started and mode.changed. */
+  permissionMode?: PermissionMode;
   /** False once session.ended was emitted. */
   live: boolean;
   /** Last event seq at snapshot time. */
@@ -138,16 +359,121 @@ export interface Snapshot {
   activeTurnId?: string;
   /** The running turn's input, when it was issued through this server. */
   activeTurnInput?: UserInput;
+  /** Prompts steered into the running turn, in order. */
+  activeTurnSteers?: SteeredTurn[];
+  /** When the running turn started, ms since epoch. */
+  activeTurnStartedAt?: number;
   queuedTurns: QueuedTurn[];
   pendingPermissions: PermissionRequest[];
   /** Recent settled turns, newest last, for snapshot-mode reattach. */
   settledTurns: SettledTurn[];
 }
 
+/**
+ * One mode of a host's colour theme: the desktop app's palette vocabulary
+ * (Omarchy's colors.toml). Colours are `#rrggbb`.
+ */
+export interface ThemePaletteInfo {
+  background: string;
+  foreground: string;
+  accent?: string;
+  sidebar?: string;
+  muted?: string;
+  popover?: string;
+  red?: string;
+  orange?: string;
+  yellow?: string;
+  green?: string;
+  cyan?: string;
+  blue?: string;
+  magenta?: string;
+}
+
+/** A colour theme the host has: a palette per mode it comes in. */
+export interface ThemeInfo {
+  id: string;
+  name: string;
+  light?: ThemePaletteInfo;
+  dark?: ThemePaletteInfo;
+}
+
+/** A pet the host has, in Codex's format; its sheet comes from `pets.sheet`. */
+export interface PetInfo {
+  id: string;
+  name: string;
+  description: string;
+  /** 1: nine state rows (1536x1872). 2: those and two rows of look directions (1536x2288). */
+  version: 1 | 2;
+  /** Changes whenever the sheet does, so a client can keep a copy until then. */
+  updatedAt: number;
+}
+
+/**
+ * How the host looks: its colour themes and the one in use, light or dark,
+ * and its pets and the one on its composer. A host with none (`klein serve`)
+ * answers with empty lists.
+ */
+export interface AppearanceInfo {
+  themes: ThemeInfo[];
+  /** The id of the theme in use; "" when the host has no themes. */
+  theme: string;
+  mode: "system" | "light" | "dark";
+  pets: PetInfo[];
+  /** The id of the host's pet; "" for none. */
+  pet: string;
+}
+
 /** A working directory the server advertises for new sessions. */
 export interface ProjectInfo {
   name: string;
   path: string;
+  /** The `projectId` its sessions carry, when the host has one. */
+  id?: string;
+  /** Kept ahead of the others. The list itself is in the host's own order. */
+  pinned?: boolean;
+}
+
+/**
+ * What makes two clones the same repository, wherever they are: the first
+ * commits of its history, and its remotes' URLs without scheme, user, port or
+ * ".git" (`github.com/owner/repo`), lowercased. Remotes that are paths on the
+ * machine itself are left out.
+ */
+export interface RepoIdentity {
+  roots: string[];
+  remotes: string[];
+}
+
+/** One subdirectory in an fs.list reply. Files are never listed. */
+export interface DirectoryEntry {
+  name: string;
+  /** Absolute path on the server. */
+  path: string;
+  /** Contains a `.git` entry. */
+  repo?: boolean;
+}
+
+export interface DirectoryListing {
+  /**
+   * The directory listed, absolute with symlinks resolved. Null for the top of
+   * a restricted server, whose entries are its project roots.
+   */
+  path: string | null;
+  /**
+   * Where "up" leads. Null at the top: the filesystem root, or (on a restricted
+   * server) a project root, whose "up" is the project list (`path` omitted).
+   */
+  parent: string | null;
+  /** True when the server only lets sessions run inside its projects. */
+  restricted: boolean;
+  /** On a restricted server, the project root that contains `path`. */
+  root?: string;
+  /** The server user's home directory; absent on restricted servers. */
+  home?: string;
+  /** Subdirectories, sorted by name; hidden ones (dot-prefixed) included. */
+  entries: DirectoryEntry[];
+  /** The directory had more subdirectories than the server returns. */
+  truncated?: boolean;
 }
 
 export interface SessionInfo {
@@ -155,11 +481,32 @@ export interface SessionInfo {
   provider: ProviderId;
   nativeSessionId?: string;
   status: "live" | "ended";
+  /** A saved conversation that an embedding app can reopen after its agent ends. */
+  resumable?: boolean;
   /** ms since epoch. */
   createdAt: number;
   cwd?: string;
+  /** Stable project identifier (from desktop workspace or normalized root path), for grouping threads by project. */
+  projectId?: string;
+  /** Human-readable project name, for grouping threads by project (even across worktrees). */
+  projectName?: string;
   model?: string;
+  permissionMode?: PermissionMode;
   lastSeq: number;
+  /** First prompt issued through this server, one line, for thread lists. */
+  title?: string;
+  /** True while a turn runs or waits in the queue. */
+  busy?: boolean;
+  /** Permission requests waiting on an answer. */
+  pendingPermissions?: number;
+  /** When the session last emitted an event or accepted a prompt, ms since epoch. */
+  updatedAt?: number;
+  /** Kept at the top of thread lists. */
+  pinned?: boolean;
+  /** Put away: its agent is stopped and lists fold it into an archive. */
+  archived?: boolean;
+  /** A subthread: the session whose agent started this one to work for it. */
+  startedBy?: string;
 }
 
 export interface WorkflowSnapshot {
@@ -177,53 +524,265 @@ export interface WorkflowSnapshot {
   error?: string;
 }
 
+// ---- MCP host ---------------------------------------------------------------
+
+/** An API key for the server's MCP endpoint. The secret itself is never stored or listed. */
+export interface McpKeyInfo {
+  id: string;
+  name: string;
+  /** First characters of the secret, to tell keys apart. */
+  prefix: string;
+  /**
+   * Highest permission mode a session started or driven with this key may use
+   * (read-only < ask < accept-edits < full-auto).
+   */
+  maxMode: PermissionMode;
+  /** ms since epoch. */
+  createdAt: number;
+  /** ms since epoch; updated at most once a minute. */
+  lastUsedAt?: number;
+}
+
+export interface McpStatus {
+  /** MCP clients are served; when false the endpoint answers 404. */
+  enabled: boolean;
+  /** The endpoint as this server binds it: http(s)://host:port/mcp. */
+  url: string;
+  /**
+   * Where MCP clients should reach the endpoint instead, e.g. a reverse proxy
+   * with a trusted certificate. Informational: the server only records it.
+   */
+  publicUrl?: string;
+  /** SHA-256 of the server's own certificate, when it speaks TLS. */
+  certFingerprint?: string;
+  keys: McpKeyInfo[];
+}
+
+// ---- remote server settings -------------------------------------------------
+
+/** Desktop Klein settings exposed to paired clients for remote control. */
+export interface DesktopRemoteSettings {
+  theme: "system" | "light" | "dark";
+  colorTheme: string;
+  tabLayout: "tabs" | "sidebar";
+  petId: string;
+  defaultMode: PermissionMode;
+  defaultEffort: ReasoningEffort | null;
+  notifications: boolean;
+  notificationStyle?: "island" | "system";
+  composerVimMode: boolean;
+  checkpoints: boolean;
+  worktreeByDefault: boolean;
+  generatedTitles: boolean;
+  computerEnabled: boolean;
+}
+
+/**
+ * Runtime settings of a Klein server (standalone `klein serve` or desktop app).
+ * Changes applied via `settings.update` take effect immediately and persist.
+ */
+export interface ServerSettings {
+  /** Whether the host is a headless `klein serve` instance or the Klein desktop app. */
+  kind: "server" | "desktop";
+  /** Allowed permission modes for remote clients; null means all four are allowed. */
+  permissionModes: PermissionMode[] | null;
+  /** Close idle sessions after this many ms (0 disables). Standalone server only. */
+  idleSessionTimeoutMs?: number;
+  /** Keep closed session history for this many ms. Standalone server only. */
+  retainClosedMs?: number;
+  /** Maximum upload / attachment size in bytes. Standalone server only. */
+  maxUploadBytes?: number;
+  /** Allowed HTTPS hosts for MCP URL attachments (empty = disabled). Standalone server only. */
+  attachAllowHosts?: string[];
+  /** Present when the remote host is the Klein desktop app. */
+  desktop?: DesktopRemoteSettings;
+}
+
+export interface ServerSettingsPatch {
+  /** Non-empty subset of allowed modes, or null to allow all four. */
+  permissionModes?: PermissionMode[] | null;
+  idleSessionTimeoutMs?: number;
+  retainClosedMs?: number;
+  maxUploadBytes?: number;
+  attachAllowHosts?: string[];
+  desktop?: Partial<DesktopRemoteSettings>;
+}
+
 // ---- operations -------------------------------------------------------------
 
 /**
  * Session options as they travel over the wire: everything in core's
  * SessionOptions except the permission callback (functions don't serialize;
  * permission requests flow to clients as events instead).
+ *
+ * Servers honor only the pure-data subset — cwd, additionalDirectories,
+ * model, reasoningEffort, permissionMode, systemPrompt. Anything that would spawn processes or change
+ * their environment (binaryPath, env, mcpServers, providerOptions) is ignored,
+ * as are unknown keys. The type stays wide for backward compatibility.
  */
 export type WireSessionOptions = Omit<SessionOptions, "onPermissionRequest">;
 
+/**
+ * Initial prompt carried inside `session.create` or `session.resume` when the
+ * server advertises `"create-with-prompt"`, eliminating a full network RTT
+ * between session creation and first-turn dispatch.
+ */
+export interface InitialPrompt {
+  turnId: string;
+  input: UserInput;
+  /** Servers honor only model, reasoningEffort and fastMode. */
+  options?: TurnOptions;
+}
+
+interface PromptParams {
+  sessionId: string;
+  turnId: string;
+  input: UserInput;
+  /** Servers honor only model, reasoningEffort and fastMode. */
+  options?: TurnOptions;
+}
+
 /** Params and result of every operation. Requests carry `params`, replies `result`. */
-export interface Ops {
+export interface Ops extends PairedComputerOps, MachineOps, RemoteOps {
   ping: { params: Record<string, never>; result: Record<string, never> };
+  /**
+   * Activate optional wire extensions advertised in {@link HelloFrame.capabilities}
+   * for this socket. Only send when the server advertised `capabilities`.
+   */
+  "client.hello": {
+    params: {
+      capabilities: WireCapability[];
+      /**
+       * Coalescing window in ms for streaming deltas (default 16, clamped to 0..250).
+       * Urgent/lifecycle events always flush immediately regardless of this value.
+       */
+      batchWindowMs?: number;
+    };
+    result: {
+      /** Capabilities actually activated on this connection (intersection). */
+      capabilities: WireCapability[];
+    };
+  };
   detect: {
-    params: { providers?: ProviderId[] };
+    params: { providers?: ProviderId[]; force?: boolean };
     result: { statuses: ProviderStatus[] };
   };
   "session.create": {
-    params: { provider: ProviderId; options?: WireSessionOptions };
+    params: { provider: ProviderId; options?: WireSessionOptions; initialPrompt?: InitialPrompt };
     result: Snapshot;
   };
   "session.resume": {
-    params: { provider: ProviderId; nativeSessionId: string; options?: WireSessionOptions };
+    params: {
+      provider: ProviderId;
+      nativeSessionId: string;
+      options?: WireSessionOptions;
+      initialPrompt?: InitialPrompt;
+    };
     result: Snapshot;
   };
+  /**
+   * Speculatively pre-warm a standby session or multiplexed provider daemon
+   * before the user presses Enter, when the server advertises `"warm-session"`.
+   */
+  "session.warm": {
+    params: {
+      provider: ProviderId;
+      cwd: string;
+      permissionMode?: PermissionMode;
+      model?: string;
+      reasoningEffort?: ReasoningEffort;
+    };
+    result: { warmed: boolean };
+  };
+  /** Read a desktop's persisted conversation without starting or subscribing to its agent. */
+  "session.history": {
+    params: { sessionId: string };
+    result: {
+      /** Attach after this point for output not yet represented in the history. */
+      seq: number;
+      messages: Array<{ role: "user" | "assistant"; text: string; turnId?: string }>;
+      /** Optional desktop display rows. Older clients can use messages alone. */
+      timeline?: { items: unknown[]; userOffset: number };
+    };
+  };
   "session.attach": {
-    params: { sessionId: string; afterSeq?: number };
-    result: { snapshot: Snapshot; replay: "cursor" | "snapshot" };
+    params: {
+      sessionId: string;
+      afterSeq?: number;
+      /**
+       * Optional permission mode to apply as part of attach, eliminating a
+       * follow-up `setPermissionMode` RTT on reconnect/reopen.
+       */
+      permissionMode?: PermissionMode;
+      /**
+       * Client already holds the session snapshot from an earlier attach: when
+       * `replay === "cursor"`, the server omits `settledTurns` (returning `[]`)
+       * and heavy `taskState` arrays so reconnects don't resend megabytes.
+       */
+      cursorOnly?: boolean;
+      /**
+       * Optional cap on recent `settledTurns` included in a full snapshot
+       * (newest N kept; 0 omits all). Absent means all.
+       */
+      maxSettledTurns?: number;
+    };
+    result: {
+      snapshot: Snapshot;
+      replay: "cursor" | "snapshot";
+      /** True when `snapshot.settledTurns` was omitted or capped via `cursorOnly` / `maxSettledTurns`. */
+      snapshotTrimmed?: boolean;
+    };
   };
   "session.detach": {
     params: { sessionId: string };
     result: Record<string, never>;
   };
   "session.list": {
-    params: Record<string, never>;
-    result: { sessions: SessionInfo[] };
+    /** `stopped`: also the sessions whose agent stopped (idle, a restart) that session.attach can bring back. */
+    params: { stopped?: boolean; ifNoneMatch?: string };
+    result: { sessions: SessionInfo[]; etag?: string; notModified?: boolean };
   };
   "session.close": {
     params: { sessionId: string };
     result: Record<string, never>;
   };
+  /**
+   * Rename, pin or archive a thread (each field only when the server offers
+   * that thread action). Archiving stops its agent; unarchiving doesn't start it.
+   */
+  "session.update": {
+    params: { sessionId: string; title?: string; pinned?: boolean; archived?: boolean };
+    result: { session: SessionInfo };
+  };
+  /** Delete a thread for good: its agent, transcript and what was kept for it. */
+  "session.delete": {
+    params: { sessionId: string };
+    result: Record<string, never>;
+  };
+  /** A new thread that carries on from this one's whole conversation; attach to it to use it. */
+  "session.fork": {
+    params: { sessionId: string };
+    result: { session: SessionInfo };
+  };
+  /** Switch an idle thread and send its next prompt together, only when advertised.
+   * A separate op keeps older servers from sending the prompt to the old provider. */
+  "session.handoff": {
+    params: PromptParams & { from: ProviderId; provider: ProviderId; model?: string };
+    result: Ops["prompt"]["result"];
+  };
   prompt: {
-    params: { sessionId: string; turnId: string; input: UserInput; options?: TurnOptions };
+    /** Reject a stale prompt when another client switched this thread in the meantime. */
+    params: PromptParams & { expectedProvider?: ProviderId };
     result: { turnId: string; deduped?: boolean };
   };
   cancelQueued: {
     params: { sessionId: string; turnId: string };
     result: { canceled: boolean };
+  };
+  /** Send a queued prompt into the running turn now; see AgentSession.steer. */
+  steer: {
+    params: { sessionId: string; turnId: string };
+    result: { steered: boolean };
   };
   interrupt: {
     params: { sessionId: string };
@@ -241,6 +800,19 @@ export interface Ops {
     params: { sessionId: string };
     result: ModelInfo[];
   };
+  /**
+   * A provider's models without a session of the client's: the server starts
+   * a throwaway one, asks it, and closes it. It is never listed or attachable.
+   */
+  "models.list": {
+    params: { provider: ProviderId };
+    result: ModelInfo[];
+  };
+  /** ETag-aware variant of `models.list` returning `{ models, etag, notModified }`. */
+  "models.catalog": {
+    params: { provider: ProviderId; ifNoneMatch?: string };
+    result: { models: ModelInfo[]; etag?: string; notModified?: boolean };
+  };
   setPermissionMode: {
     params: { sessionId: string; mode: PermissionMode };
     result: Record<string, never>;
@@ -250,17 +822,49 @@ export interface Ops {
     params: { name: string; data: string };
     result: { path: string };
   };
+  /** The host's themes and pets, and which it uses (see KleinServerOptions.appearance). */
+  "appearance.get": {
+    params: { ifNoneMatch?: string };
+    result: AppearanceInfo & { etag?: string; notModified?: boolean };
+  };
+  /** A pet's sprite sheet, PNG or WebP, base64. NOT_FOUND for a pet the host doesn't have. */
+  "pets.sheet": {
+    params: { id: string; ifNoneMatch?: string };
+    result: { data: string; etag?: string; notModified?: boolean };
+  };
   /** Working directories the host offers for new sessions (see KleinServerOptions.projects). */
   "projects.list": {
-    params: Record<string, never>;
-    result: { projects: ProjectInfo[] };
+    params: { ifNoneMatch?: string };
+    result: { projects: ProjectInfo[]; etag?: string; notModified?: boolean };
+  };
+  /**
+   * Subdirectories of `path` (default: home, or the project roots on a
+   * restricted server). Restricted servers refuse paths outside their projects.
+   */
+  "fs.list": {
+    params: { path?: string };
+    result: DirectoryListing;
+  };
+  /** Create one directory, `name`, inside `parent`; same restrictions as fs.list. */
+  "fs.mkdir": {
+    params: { parent: string; name: string };
+    result: { path: string };
+  };
+  /**
+   * Each folder's git identity, in order: null for one that isn't in a
+   * repository, or that the server won't show (outside a restricted server's
+   * projects). At most 200 paths.
+   */
+  "fs.repo": {
+    params: { paths: string[] };
+    result: { repos: Array<RepoIdentity | null> };
   };
   "workflow.run": {
     /** workflowId is client-generated; a re-sent run with a known id dedupes. */
     params: {
       workflowId: string;
       definition: WorkflowDefinition;
-      options?: { autoProviders?: ProviderId[] };
+      options?: { autoProviders?: ProviderId[]; background?: boolean };
     };
     result: WorkflowSnapshot;
   };
@@ -280,8 +884,51 @@ export interface Ops {
     params: Record<string, never>;
     result: { workflows: WorkflowSnapshot[] };
   };
+  /** The MCP host's settings and keys. NOT_FOUND on servers started without one. */
+  "mcp.status": {
+    params: Record<string, never>;
+    result: McpStatus;
+  };
+  /** Turn the MCP endpoint on or off, or set (null clears) its public URL. */
+  "mcp.configure": {
+    params: { enabled?: boolean; publicUrl?: string | null };
+    result: McpStatus;
+  };
+  /** Mint an API key. `secret` is returned once and cannot be recovered. */
+  "mcp.keys.create": {
+    params: { name: string; maxMode?: PermissionMode };
+    result: { key: McpKeyInfo; secret: string; status: McpStatus };
+  };
+  /** Revoke a key; requests carrying it fail from now on. */
+  "mcp.keys.revoke": {
+    params: { keyId: string };
+    result: McpStatus;
+  };
+  /** Read the remote server's current settings. */
+  "settings.get": {
+    params: { ifNoneMatch?: string };
+    result: ServerSettings & { etag?: string; notModified?: boolean };
+  };
+  /** Update the remote server's settings live (and persist them when supported). */
+  "settings.update": {
+    params: ServerSettingsPatch;
+    result: ServerSettings;
+  };
 }
 
 export type OpName = keyof Ops;
 export type OpParams<O extends OpName> = Ops[O]["params"];
 export type OpResult<O extends OpName> = Ops[O]["result"];
+
+export {
+  decodePairCode,
+  encodePairCode,
+  formatPairCode,
+  isLoopbackHost,
+  isTailscaleHost,
+  isTailscaleIp,
+  isTailscaleIpv4,
+  PAIR_SECRET_MAX_CUSTOM,
+  PAIR_SECRET_MAX_DEFAULT,
+} from "./pair-code.js";
+export type { DecodedPairCode } from "./pair-code.js";

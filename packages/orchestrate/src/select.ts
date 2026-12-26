@@ -8,26 +8,25 @@ import type { StepDefinition, StepRole } from "./types.js";
  * genuinely independent.
  */
 const ROLE_PREFERENCES: Record<StepRole, ProviderId[]> = {
-  plan: ["claude", "codex", "opencode", "cursor", "pi"],
-  implement: ["codex", "claude", "opencode", "cursor", "pi"],
-  review: ["claude", "codex", "opencode", "pi", "cursor"],
-  verify: ["codex", "claude", "opencode", "cursor", "pi"],
-  custom: ["claude", "codex", "opencode", "cursor", "pi"],
+  plan: ["claude", "codex", "opencode", "cursor", "pi", "antigravity"],
+  implement: ["codex", "claude", "opencode", "cursor", "pi", "antigravity"],
+  review: ["claude", "codex", "opencode", "pi", "cursor", "antigravity"],
+  verify: ["codex", "claude", "opencode", "cursor", "pi", "antigravity"],
+  custom: ["claude", "codex", "opencode", "cursor", "pi", "antigravity"],
 };
 
-let installedCache: Promise<ProviderId[]> | undefined;
-
-async function installedProviders(): Promise<ProviderId[]> {
-  installedCache ??= detectProviders().then((statuses) =>
-    statuses.filter((s) => s.installed && s.authenticated !== false).map((s) => s.provider),
-  );
-  return installedCache;
+/**
+ * Installed, signed-in providers, probed fresh on every call: a run memoizes
+ * it for its own steps, so an agent set up (or signed out) between runs is
+ * seen by the next one.
+ */
+export async function installedProviders(): Promise<ProviderId[]> {
+  const statuses = await detectProviders();
+  return statuses.filter((s) => s.installed && s.authenticated !== false).map((s) => s.provider);
 }
 
-/** Test hook / cache reset. */
-export function resetProviderCache(): void {
-  installedCache = undefined;
-}
+/** @deprecated Detection is no longer cached across runs; kept for compatibility. */
+export function resetProviderCache(): void {}
 
 export async function selectAgent(
   step: StepDefinition,
@@ -42,8 +41,18 @@ export async function selectAgent(
   if (available.length === 0) {
     throw new Error("no installed coding agents available for auto selection");
   }
-  const ranked = ROLE_PREFERENCES[step.role].filter((p) => available.includes(p));
-  const pool = ranked.length > 0 ? ranked : available;
-  const independent = pool.filter((p) => p !== options.avoid);
-  return (independent[0] ?? pool[0]) as ProviderId;
+  const availableSet = new Set(available);
+  const prefs = ROLE_PREFERENCES[step.role];
+  let fallback: ProviderId | undefined;
+  for (let i = 0; i < prefs.length; i++) {
+    const provider = prefs[i]!;
+    if (!availableSet.has(provider)) continue;
+    if (provider !== options.avoid) return provider;
+    fallback ??= provider;
+  }
+  if (fallback !== undefined) return fallback;
+  for (let i = 0; i < available.length; i++) {
+    if (available[i] !== options.avoid) return available[i]!;
+  }
+  return available[0] as ProviderId;
 }

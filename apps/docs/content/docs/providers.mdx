@@ -8,24 +8,28 @@ icon: Boxes
 
 `"native"` — the backend supports it directly. `"emulated"` — Klein Kit fills the gap. `"none"` — absent; check before building UI on it.
 
-| Capability | codex | claude | opencode | cursor | pi |
-|---|---|---|---|---|---|
-| modelDiscovery | native | native | native | native | native |
-| checklist | native | native | native | none | none |
-| permissionCallback | native | native | native | **none** | emulated |
-| permissionModes | native | native | native | emulated | emulated |
-| resume | native | native | native | native | native |
-| subagents | native | native | native | none | none |
-| reasoningControls | native | native | native | none | native |
-| usage | native | native | native | **none** | native |
-| reasoningStream | native | native | native | none | native |
-| interrupt | native | native | native | emulated | native |
-| mcp | native | native | none | none | none |
-| midSessionModelChange | native | native | emulated | emulated | native |
+| Capability | codex | claude | opencode | cursor | pi | antigravity |
+| --- | --- | --- | --- | --- | --- | --- |
+| fileInput | emulated | emulated | native | emulated | emulated | native |
+| imageInput | native | emulated | native | emulated | native | native |
+| modelDiscovery | native | native | native | native | native | native |
+| checklist | native | native | native | none | none | native |
+| permissionCallback | native | native | native | none | emulated | native |
+| permissionModes | native | native | emulated | emulated | emulated | native |
+| resume | native | native | native | native | native | native |
+| fork | native | native | none | none | none | none |
+| subagents | native | native | native | none | none | native |
+| reasoningControls | native | native | native | none | native | native |
+| usage | native | native | native | native | native | native |
+| reasoningStream | native | native | native | native | native | native |
+| interrupt | native | native | native | emulated | native | native |
+| mcp | native | native | native | none | native | native |
+| midSessionModelChange | native | native | emulated | emulated | native | native |
+| steering | native | native | emulated | emulated | emulated | native |
 
 ## Model catalogues
 
-Every built-in adapter discovers models from the active account rather than a Klein Kit roster: Codex uses `model/list`, Claude uses the control-channel initialize response, OpenCode uses configured providers, Cursor runs `agent models`, and Pi asks its RPC process for available models. The normalized shape and UI rules live in [Model discovery](/docs/sessions#model-discovery).
+Every built-in adapter discovers models from the active account rather than a Klein Kit roster: Codex uses `model/list`, Claude uses the control-channel initialize response, OpenCode uses configured providers, Cursor runs `agent models`, Pi asks its RPC process for available models, and Antigravity reads the model options returned by `agy acp`. The normalized shape and UI rules live in [Model discovery](/docs/sessions#model-discovery).
 
 ## Codex
 
@@ -54,14 +58,13 @@ Spawns `opencode serve` and talks HTTP + SSE.
 - Models must be `"provider/model"` form (e.g. `"anthropic/claude-sonnet-4-5"`).
 - Discovery returns only configured/usable providers and marks each provider's own default.
 - `setModel` is emulated and applies the selected model to the next turn.
-- `mcpServers` throws `CapabilityUnsupportedError` — configure MCP in opencode itself.
+- `mcpServers` are included in the OpenCode server configuration.
 - SSE reconnects can't replay missed frames; Klein Kit emits a `notice` and reconciles state.
-- End-to-end verification pending a configured model provider.
 
 ## Cursor
 
 <Callout type="warn">
-Experimental — built against docs only, never run against the real binary. Do not use in production.
+Cursor print mode cannot pause for per-tool approvals.
 </Callout>
 
 - One `agent -p` process per turn; no approval protocol in print mode (`respond()` throws).
@@ -76,7 +79,11 @@ Spawns `pi --mode rpc`. Install: `@earendil-works/pi-coding-agent`.
 - Pi has no approval protocol, so Klein Kit injects a permission-gate extension that blocks tool calls and asks over RPC. Reads/searches always auto-allow; `accept-edits` also auto-allows edits.
 - Discovered and selected models use `"provider/model"` ids because Pi can expose several upstream vendors.
 - Auth detected from `~/.pi/agent/auth.json` or provider env keys.
-- `mcpServers` produce a `notice` warning (not attached).
+- `mcpServers` require Pi 1.1 or later. Older versions emit a notice when the servers cannot attach.
+
+## Antigravity
+
+Sign in to the `agy` CLI and use `provider: "antigravity"`. Each session runs `agy acp` over stdio. It supports model changes, reasoning controls, tool approvals and cancellation. Steering a running turn requires agy 1.5 or later.
 
 ## Provider options
 
@@ -100,7 +107,7 @@ Notes:
 - `.ps1` launchers use `powershell.exe` unless `POWERSHELL_EXE` points at `pwsh`.
 - A shim that can't be modeled falls back to `cmd.exe`, where arguments containing newlines (e.g. a multi-line `systemPrompt`) are rejected rather than silently truncated.
 
-## Known limits (0.1)
+## Known limits
 
 - **`full-auto` maps to each backend's bypass mode.** Only expose it in trusted contexts.
-- Provider CLIs churn. Adapters emit anything unrecognized as `unknown` events rather than breaking, but pin the versions each adapter was built against: codex 0.146.0, claude 2.1.220, opencode 1.3.0, pi 0.74.0.
+- Provider CLIs change independently. Check the installed version with `detectProviders()` and read the session capabilities before exposing optional controls.

@@ -1,6 +1,6 @@
 # @klein-kit/react
 
-**React hooks for [klein-kit](https://github.com/yvescomputer/klein-kit).** Stream local coding-agent sessions — Codex, Claude Code, OpenCode, Cursor, Pi — straight into your UI: messages, tool runs, checklists, approval prompts, token usage, and cross-agent workflows.
+**React hooks for [klein-kit](https://github.com/yvescomputer/klein-kit).** Stream local coding-agent sessions — Codex, Claude Code, OpenCode, Cursor, Pi, Antigravity — straight into your UI: messages, tool runs, checklists, approval prompts, token usage, and cross-agent workflows.
 
 ```bash
 npm install @klein-kit/react @klein-kit/core react

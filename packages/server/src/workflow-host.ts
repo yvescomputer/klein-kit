@@ -20,6 +20,7 @@ export class WorkflowHost {
   readonly id: string;
   readonly name: string;
   readonly goal: string;
+  readonly cwd: string | undefined;
   readonly startedAt = Date.now();
   status: WorkflowSnapshot["status"] = "running";
   result: WorkflowResult | undefined;
@@ -40,10 +41,12 @@ export class WorkflowHost {
     options: { autoProviders?: ProviderId[] } | undefined,
     limits: HostLimits,
     onRetired: (host: WorkflowHost) => void,
+    onSettled?: (snapshot: WorkflowSnapshot) => void,
   ) {
     this.id = id;
     this.name = definition.name;
     this.goal = definition.goal;
+    this.cwd = definition.session?.cwd;
     this.#limits = limits;
     this.#onRetired = onRetired;
 
@@ -56,12 +59,14 @@ export class WorkflowHost {
         this.result = result;
         this.status = this.#canceled ? "canceled" : result.status;
         this.#onEvent({ type: "workflow.settled", result });
+        onSettled?.(this.snapshot());
         this.#scheduleRetire();
       },
       (cause: unknown) => {
         this.error = cause instanceof Error ? cause.message : String(cause);
         this.status = this.#canceled ? "canceled" : "failed";
         this.#onEvent({ type: "workflow.settled", error: this.error });
+        onSettled?.(this.snapshot());
         this.#scheduleRetire();
       },
     );

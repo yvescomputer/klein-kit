@@ -2,7 +2,7 @@
   <img src="./assets/klein-kit-banner.png" alt="Klein Kit by Yves Computer Co." width="600">
 </p>
 
-**One TypeScript SDK for every local coding agent.** klein-kit drives the coding agents already installed and logged in on your machine — Codex, Claude Code, OpenCode, Cursor, and Pi — through a single, protocol-native session API. Build your own AI coding product without picking a vendor or re-implementing five protocols.
+**One TypeScript SDK for every local coding agent.** klein-kit drives the coding agents already installed and logged in on your machine — Codex, Claude Code, OpenCode, Cursor, Pi, and Antigravity — through a single, protocol-native session API. Build your own AI coding product without picking a vendor or re-implementing six protocols.
 
 Think AI SDK, but for local agent CLIs: no API keys, no cloud proxy. Each adapter spawns the user's own binary and inherits whatever auth is already on the machine (ChatGPT login for Codex, Claude subscription for Claude Code, and so on).
 
@@ -16,8 +16,15 @@ Think AI SDK, but for local agent CLIs: no API keys, no cloud proxy. Each adapte
 | `@klein-kit/server` | Host core sessions and workflows over the `klein-remote/1` WebSocket protocol. |
 | `@klein-kit/client` | Drive remote sessions through the same `AgentSession` and `Turn` interfaces as core. |
 | `@klein-kit/protocol` | Shared wire types and constants for custom remote clients and servers. |
+| `@klein-kit/computer` | Background desktop automation on Linux with Hyprland and on macOS. Requires native helpers. |
 
 ## Quick start
+
+Install Node.js 20 or later and sign in to at least one supported agent CLI.
+
+```sh
+npm install @klein-kit/core
+```
 
 ```ts
 import { createAgent, detectProviders } from "@klein-kit/core";
@@ -106,21 +113,15 @@ Use `--cwd`, `--mode`, and `--help` for the remaining options. The CLI asks befo
 
 Inside the interactive CLI, use `/switch claude` (or any installed provider) to change agents. Each provider's conversation stays live while parked, so switching back restores its session. Use `/model opus` to change that provider's model; model selections are remembered separately for every provider. Run `/providers` to see availability and `/new` to reset only the active conversation.
 
-## Status
+## Upgrading to 0.3
 
-Early (0.1). Protocol evidence for each provider lives in `docs/research/`; the adapter source and public types are normative, fixture tests replay recorded protocol traffic, and a live smoke suite is available through `pnpm --filter klein-kit-reference smoke`.
+Upgrade the Klein Kit packages you use together. The React hooks expect `@klein-kit/core` 0.3.x and the workflow hooks also need `@klein-kit/orchestrate` 0.3.x. Add `"antigravity"` to any exhaustive switch over `ProviderId`.
 
-| Provider | Built against | Live-verified end to end |
-|---|---|---|
-| codex | 0.146.0 | ✅ turn, tools, usage, resume |
-| claude | 2.1.220 | ✅ incl. permission round-trip |
-| pi | 0.74.0 | ✅ incl. permission gate |
-| opencode | 1.3.0 | protocol verified; end-to-end pending a configured model provider |
-| cursor | docs only | ⚠️ **experimental — never run against the real binary** |
+Core now exposes provider accounts, usage reports, session prewarming, and local Claude and Codex history. Remote clients can use workspace transfers, machine jobs and screen control when the server advertises those capabilities. The wire protocol remains at version 1.
 
-Known limits for 0.1:
+## Known limits
 
 - **Windows** — supported. Executable discovery honors `PATHEXT`, npm `.cmd` shims are read and their interpreter is run directly so arguments stay byte-exact, and process trees are cleaned up with `taskkill`. One edge: a shim that can't be modeled falls back to `cmd.exe`, where arguments containing newlines (e.g. a multi-line `systemPrompt`) are rejected rather than silently truncated.
 - **`full-auto` maps to each backend's bypass mode** (e.g. Claude's `bypassPermissions`, Codex `approval_policy: never`). Only expose it in trusted contexts.
 - Codex's `ask` mode inherits its sandbox semantics: in-workspace file edits are auto-approved natively and won't reach your permission handler; shell commands outside the sandbox will.
-- Provider CLIs churn. Adapters emit anything unrecognized as `unknown` events rather than breaking, but pin the CLI versions above for best results.
+- Provider CLIs change independently. Check `session.capabilities` before enabling optional controls.

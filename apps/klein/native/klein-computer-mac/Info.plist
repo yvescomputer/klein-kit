@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.yvescomputer.klein.computer</string>
+	<key>CFBundleName</key>
+	<string>Klein Computer</string>
+	<key>CFBundleDisplayName</key>
+	<string>Klein Computer</string>
+	<key>CFBundleExecutable</key>
+	<string>klein-computer-mac</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>LSBackgroundOnly</key>
+	<true/>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>Klein Computer lets your coding agents use apps in the background, and lets you control this Mac from your own devices.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Yves Computer Company</string>
+</dict>
+</plist>

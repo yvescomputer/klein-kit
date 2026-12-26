@@ -18,7 +18,7 @@ export interface CmdShimTarget {
  * bare `node` cannot resolve to a `node.js`. Anything else — `@SET FOO=bar`
  * from a `#!/usr/bin/env FOO=bar node` shebang — would be lost by bypassing.
  */
-const HARMLESS_ASSIGNMENT = /^(?:dp0=%~dp0|"?_prog=|PATHEXT=)/i;
+const HARMLESS_ASSIGNMENT = /^(?:"?dp0=%~dp0"?|"?_prog=|"?PATHEXT=)/i;
 const ASSIGNMENT = /@?\bSET[ \t]+([^\r\n&]*)/gi;
 const PROG_ASSIGNMENT = /@?\bSET[ \t]+"?_prog=([^"\r\n]*)"?/gi;
 /** `%dp0%` and `%~dp0` both expand to the shim's own directory, trailing separator included. */
@@ -26,20 +26,23 @@ const SHIM_DIRECTORY = /%dp0%|%~dp0/gi;
 const HAS_SEPARATOR = /[\\/]/;
 
 /**
- * Every line shape cmd-shim emits around the invocation. Requiring the whole
- * file to be boilerplate means a hand-written wrapper that also does real work
- * — `call setup.cmd`, a copy, a mkdir — is declined instead of having that work
- * silently skipped. Declining is always safe: the caller just uses cmd.exe.
+ * Every line shape cmd-shim / pnpm / yarn / bun / volta emits around the
+ * invocation. Requiring the whole file to be boilerplate means a hand-written
+ * wrapper that also does real work — `call setup.cmd`, a copy, a mkdir — is
+ * declined instead of having that work silently skipped. Declining is always
+ * safe: the caller just uses cmd.exe.
  */
 const BOILERPLATE = [
   /^$/,
+  /^::/,
+  /^REM\b/i,
   /^ECHO\s+off$/i,
   /^GOTO\s+\S+$/i,
   /^:\S+$/,
   /^SET\b/i,
   /^SETLOCAL$/i,
   /^ENDLOCAL$/i,
-  /^EXIT\s+\/b$/i,
+  /^EXIT\s+\/b(?:\s+%errorlevel%)?$/i,
   /^CALL\s+:find_dp0$/i,
   /^IF\s+EXIST\s+.*\($/i,
   /^\)\s*ELSE\s*\($/i,

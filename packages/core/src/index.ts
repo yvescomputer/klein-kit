@@ -2,8 +2,15 @@ import { registerBuiltinAdapters } from "./providers/index.js";
 
 registerBuiltinAdapters();
 
-export { createAgent, resumeSession, detectProviders } from "./create.js";
-export type { CreateAgentOptions, ResumeSessionOptions } from "./create.js";
+export {
+  createAgent,
+  resumeSession,
+  detectProviders,
+  clearProviderDetectionCache,
+  warmSession,
+  disposeWarmPools,
+} from "./create.js";
+export type { CreateAgentOptions, ResumeSessionOptions, WarmSessionOptions } from "./create.js";
 
 export type { ProviderAdapter } from "./adapter.js";
 export { registerAdapter, getAdapter, registeredProviders } from "./adapter.js";
@@ -49,6 +56,7 @@ export type {
 export type {
   PermissionMode,
   PermissionKind,
+  PermissionQuestion,
   PermissionRequest,
   PermissionResponse,
   PermissionHandler,
@@ -60,6 +68,7 @@ export type {
   SessionOptions,
   Turn,
   TurnOptions,
+  ReplyMedia,
   TurnResult,
   StopReason,
   Usage,
@@ -77,4 +86,35 @@ export {
 export type { TaskState, HandoffRecord } from "./types/task-state.js";
 
 export { BaseSession } from "./internal/base-session.js";
+export { onProcessGroup } from "./internal/process.js";
+export { RetryHistory } from "./internal/retry-history.js";
 export { EventHub } from "./internal/event-hub.js";
+
+export { fetchUsage, periodStart } from "./usage/index.js";
+export type {
+  AccountUsage,
+  DailyActivity,
+  FetchUsageOptions,
+  LocalActivity,
+  PlanUsage,
+  PlanUsageState,
+  ProviderUsage,
+  ProviderUsageUpdate,
+  UsageSpend,
+  UsageWindow,
+} from "./usage/index.js";
+
+export { listClaudeSessions, readClaudeSession, summarizeClaudeSession, claudeProjectsDir } from "./history/claude.js";
+export { CodexHistory } from "./history/codex.js";
+export type {
+  HistoryAttachment,
+  HistoryInput,
+  HistoryQuote,
+  HistoryProvider,
+  HistoryStep,
+  SessionHistory,
+  SessionSummary,
+} from "./history/types.js";
+
+export { listProviderAccounts, addProviderAccount, updateProviderAccount, removeProviderAccount } from "./accounts.js";
+export type { ProviderAccount, AddProviderAccount } from "./accounts.js";

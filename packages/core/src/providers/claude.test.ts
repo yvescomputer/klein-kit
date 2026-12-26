@@ -1,9 +1,12 @@
 import { EventEmitter } from "node:events";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentEvent } from "../types/events.js";
 import type { SessionOptions } from "../types/session.js";
-import { buildClaudeArgs, buildClaudeEnv, CLAUDE_CAPABILITIES } from "./claude.js";
+import { buildClaudeArgs, buildClaudeEnv, CLAUDE_CAPABILITIES, createClaudeAdapter } from "./claude.js";
 import {
   ClaudeSession,
   parseClaudeModels,
@@ -41,11 +44,14 @@ interface Harness {
 async function startSession(
   options: SessionOptions = {},
   initialize: "success" | "error" = "success",
+  /** Answers the control requests after initialize, the way the CLI would. */
+  answer?: (child: FakeClaudeProcess) => void,
 ): Promise<Harness> {
   const child = new FakeClaudeProcess();
   const chunks: string[] = [];
   child.stdin.setEncoding("utf8");
   child.stdin.on("data", (chunk: string) => chunks.push(chunk));
+  answer?.(child);
   const session = new ClaudeSession(CLAUDE_CAPABILITIES, options, child);
   const events: AgentEvent[] = [];
   void (async () => {
@@ -77,6 +83,18 @@ afterEach(() => {
 });
 
 describe("Claude CLI setup", () => {
+  it.skipIf(process.platform === "win32")("names the agent's process as soon as it is spawned", async () => {
+    // A stand-in that takes any flags and reads its stdin until it closes.
+    const binary = join(mkdtempSync(join(tmpdir(), "klein-claude-")), "claude");
+    writeFileSync(binary, "#!/bin/sh\nexec cat >/dev/null\n", { mode: 0o755 });
+    const pids: number[] = [];
+    const session = await createClaudeAdapter().createSession({ binaryPath: binary, onSpawn: (pid) => pids.push(pid) });
+    const child = session.raw<ClaudeRawSession>().child as ClaudeProcess & { pid?: number };
+    expect(pids).toEqual([child.pid]);
+    expect(child.pid).toBeGreaterThan(0);
+    await session.close();
+  });
+
   it("normalizes the account model catalogue from initialize", () => {
     expect(parseClaudeModels({ models: [{
       value: "fable",
@@ -115,11 +133,12 @@ describe("Claude CLI setup", () => {
       "--include-partial-messages",
       "--permission-prompt-tool", "stdio",
       "--model", "opus",
-      "--effort", "high",
       "--append-system-prompt", "Be precise",
       "--permission-mode", "bypassPermissions",
       "--allow-dangerously-skip-permissions",
     ]));
+    // The session applies it once it has read its own level, for subagents.
+    expect(args).not.toContain("--effort");
     expect(flagValue(args, "--resume")).toBe("session-123");
     expect(JSON.parse(flagValue(args, "--mcp-config") ?? "{}")).toEqual({
       mcpServers: {
@@ -127,6 +146,32 @@ describe("Claude CLI setup", () => {
         remote: { type: "http", url: "https://mcp.example.test" },
       },
     });
+  });
+
+  it("allows the tools of auto-approved MCP servers and passes their timeouts", () => {
+    const args = buildClaudeArgs({
+      mcpServers: [
+        { name: "klein-computer", command: "klein", args: ["mcp.mjs"], autoApprove: true, toolTimeoutSec: 1800 },
+        { name: "plain", command: "node" },
+        { name: "remote", url: "https://mcp.example.test", autoApprove: true },
+        { name: "broken", autoApprove: true },
+      ],
+    });
+    expect(flagValue(args, "--allowedTools")).toBe("mcp__klein-computer,mcp__remote");
+    expect(JSON.parse(flagValue(args, "--mcp-config") ?? "{}")).toEqual({
+      mcpServers: {
+        "klein-computer": { type: "stdio", command: "klein", args: ["mcp.mjs"], timeout: 1_800_000 },
+        plain: { type: "stdio", command: "node" },
+        remote: { type: "http", url: "https://mcp.example.test" },
+      },
+    });
+    expect(buildClaudeArgs({ mcpServers: [{ name: "plain", command: "node" }] })).not.toContain("--allowedTools");
+  });
+
+  it("adds each additional folder once, leaving out the working directory", () => {
+    const args = buildClaudeArgs({ cwd: "/work/app", additionalDirectories: ["/work/lib", "/work/app", "/work/lib", "/docs"] });
+    expect(args.flatMap((arg, at) => (arg === "--add-dir" ? [args[at + 1]] : []))).toEqual(["/work/lib", "/docs"]);
+    expect(buildClaudeArgs({})).not.toContain("--add-dir");
   });
 
   it("maps permission modes and omits resume when there is nothing to resume", () => {
@@ -140,6 +185,47 @@ describe("Claude CLI setup", () => {
     // works mid-session; the launch mode still governs enforcement.
     expect(withHandler).toContain("--allow-dangerously-skip-permissions");
     expect(buildClaudeArgs({})).not.toContain("--resume");
+  });
+
+  it("forks a resumed session only when asked, and keeps an ephemeral one off disk", () => {
+    const forked = buildClaudeArgs({ resume: "session-123", fork: true, providerOptions: { ephemeral: true } });
+    expect(flagValue(forked, "--resume")).toBe("session-123");
+    expect(forked).toContain("--fork-session");
+    expect(forked).toContain("--no-session-persistence");
+    expect(buildClaudeArgs({ resume: "session-123" })).not.toContain("--fork-session");
+    // Nothing to fork from: a fresh session is a new one anyway.
+    expect(buildClaudeArgs({ fork: true })).not.toContain("--fork-session");
+    expect(buildClaudeArgs({})).not.toContain("--no-session-persistence");
+  });
+
+  it("isolates textOnly sessions by replacing the coding prompt and disabling tools, MCPs, skills, and settings", () => {
+    const args = buildClaudeArgs({
+      model: "haiku",
+      systemPrompt: "Write a 4-word title.",
+      mcpServers: [{ name: "klein-ui", url: "http://127.0.0.1:1/mcp/t", autoApprove: true }],
+      providerOptions: { ephemeral: true, textOnly: true },
+    });
+    expect(flagValue(args, "--system-prompt")).toBe("Write a 4-word title.");
+    expect(args).not.toContain("--append-system-prompt");
+    expect(flagValue(args, "--tools")).toBe("");
+    expect(args).toContain("--strict-mcp-config");
+    expect(args).toContain("--disable-slash-commands");
+    expect(flagValue(args, "--setting-sources")).toBe("");
+    expect(args).toContain("--no-session-persistence");
+    expect(args).not.toContain("--mcp-config");
+    expect(args).not.toContain("--allowedTools");
+  });
+
+  it("enables MCP Tool Search deferral by default in buildClaudeEnv unless overridden or textOnly", () => {
+    const prev = process.env["ENABLE_TOOL_SEARCH"];
+    delete process.env["ENABLE_TOOL_SEARCH"];
+    try {
+      expect(buildClaudeEnv({})["ENABLE_TOOL_SEARCH"]).toBe("true");
+      expect(buildClaudeEnv({ env: { ENABLE_TOOL_SEARCH: "false" } })["ENABLE_TOOL_SEARCH"]).toBe("false");
+      expect(buildClaudeEnv({ providerOptions: { textOnly: true } })["ENABLE_TOOL_SEARCH"]).toBeUndefined();
+    } finally {
+      if (prev !== undefined) process.env["ENABLE_TOOL_SEARCH"] = prev;
+    }
   });
 
   it("inherits auth by default and strips every credential override on request", () => {
@@ -245,6 +331,8 @@ describe("Claude stream-json translation", () => {
         tool_use_id: "bash-1",
       },
     });
+    // The CLI waits on the answer; the turn only ends after it.
+    await nextTick();
     child.send({
       type: "result",
       subtype: "success",
@@ -323,6 +411,250 @@ describe("Claude stream-json translation", () => {
 
     await session.close();
     expect(child.killed).toBe(true);
+  });
+
+  it("reports how full the context is from each call's usage, not the turn's summed totals", async () => {
+    const { child, session, events } = await startSession();
+
+    const turn = session.prompt("look around");
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "first" }],
+        usage: { input_tokens: 5, cache_creation_input_tokens: 1000, cache_read_input_tokens: 9000, output_tokens: 20 },
+      },
+    });
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: "task-1",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "a subagent's own context" }],
+        usage: { input_tokens: 99_999, output_tokens: 1 },
+      },
+    });
+    child.send({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "first",
+      usage: { input_tokens: 50, output_tokens: 90, cache_read_input_tokens: 30_000 },
+      modelUsage: { "claude-sonnet-5": { contextWindow: 200_000 } },
+    });
+    const result = await turn;
+    await nextTick();
+
+    expect(events).toContainEqual(expect.objectContaining({ type: "usage.updated", usage: { contextUsed: 10_025 } }));
+    expect(result.usage).toEqual(expect.objectContaining({ contextUsed: 10_025, contextWindow: 200_000 }));
+    await session.close();
+  });
+
+  describe("steering", () => {
+    async function steering(capabilities = ["msg_lifecycle_v1"]) {
+      const harness = await startSession();
+      const first = harness.session.prompt("count to ten");
+      await nextTick();
+      harness.child.send({ type: "system", subtype: "init", session_id: "s-1", capabilities });
+      const second = harness.session.prompt("skip the odd ones");
+      const third = harness.session.prompt("then say done");
+      // Closing settles whatever a test leaves running.
+      for (const turn of [first, second, third]) Promise.resolve(turn).catch(() => undefined);
+      await nextTick();
+      return { ...harness, first, second, third };
+    }
+
+    const userMessages = (written: unknown[]) =>
+      written.filter((message): message is { type: "user"; uuid?: string; message: { content: unknown } } =>
+        (message as { type?: string }).type === "user");
+
+    it("sends a steered prompt mid-turn and folds it in when the CLI starts it there", async () => {
+      const { child, session, written, events, first, second } = await steering();
+      expect(await session.steer(second.turnId)).toBe(true);
+      const steer = userMessages(written())[1]!;
+      expect(steer.uuid).toBeTypeOf("string");
+      expect(steer.message.content).toEqual([{ type: "text", text: "skip the odd ones" }]);
+
+      child.send({ type: "command_lifecycle", command_uuid: steer.uuid, state: "queued" });
+      child.send({ type: "command_lifecycle", command_uuid: steer.uuid, state: "started" });
+      await nextTick();
+      expect(events).toContainEqual(expect.objectContaining({
+        type: "turn.steered",
+        turnId: second.turnId,
+        intoTurnId: first.turnId,
+      }));
+
+      child.send({ type: "command_lifecycle", command_uuid: steer.uuid, state: "completed" });
+      child.send({ type: "result", subtype: "success", result: "2, 4, 6", usage: {} });
+      await expect(second).resolves.toMatchObject({ turnId: first.turnId, text: "2, 4, 6" });
+      // Its lifecycle is the steer's business, not an unknown message.
+      expect(events.filter((event) => event.type === "unknown" && event.nativeType === "command_lifecycle")).toEqual([]);
+      await session.close();
+    });
+
+    it("runs a steered prompt the CLI started after the turn as its own turn, then the queue", async () => {
+      const { child, session, written, events, first, second, third } = await steering();
+      await session.steer(second.turnId);
+      const uuid = userMessages(written())[1]!.uuid;
+
+      child.send({ type: "result", subtype: "success", result: "1, 2, 3", usage: {} });
+      await expect(first).resolves.toMatchObject({ text: "1, 2, 3" });
+      await nextTick();
+      // The CLI runs the steered message next; "then say done" waits behind it.
+      expect(userMessages(written())).toHaveLength(2);
+
+      child.send({ type: "command_lifecycle", command_uuid: uuid, state: "started" });
+      await nextTick();
+      expect(events).toContainEqual(expect.objectContaining({ type: "turn.started", turnId: second.turnId }));
+      child.send({ type: "result", subtype: "success", result: "2, 4", usage: {} });
+      await expect(second).resolves.toMatchObject({ turnId: second.turnId, text: "2, 4" });
+      await nextTick();
+      await nextTick();
+      expect(userMessages(written())[2]!.message.content).toEqual([{ type: "text", text: "then say done" }]);
+      child.send({ type: "result", subtype: "success", result: "done", usage: {} });
+      await third;
+      await session.close();
+    });
+
+    const sendNowRequests = (written: unknown[]) =>
+      written.filter((message): message is { request_id: string; request: { message_uuid?: string } } =>
+        (message as { request?: { send_now?: boolean } }).request?.send_now === true);
+
+    function answerSendNow(
+      child: FakeClaudeProcess,
+      request: { request_id: string },
+      outcome: "stopped" | "delivering" | "nothing_waiting",
+    ): void {
+      child.send({
+        type: "control_response",
+        response: { subtype: "success", request_id: request.request_id, response: { send_now: outcome } },
+      });
+    }
+
+    it("asks the CLI to send the message now, and runs it after the turn that stopped for it", async () => {
+      const { child, session, written, events, first, second } = await steering([
+        "msg_lifecycle_v1",
+        "interrupt_send_now_v1",
+      ]);
+      const steered = session.steer(second.turnId);
+      await nextTick();
+      const steer = userMessages(written())[1]!;
+      expect(steer).toMatchObject({ priority: "now", message: { content: [{ type: "text", text: "skip the odd ones" }] } });
+      const request = sendNowRequests(written())[0]!;
+      expect(request.request).toEqual({ subtype: "interrupt", send_now: true, message_uuid: steer.uuid });
+
+      // started can beat both the send_now answer and the stopped turn's result.
+      child.send({ type: "command_lifecycle", command_uuid: steer.uuid, state: "started" });
+      await nextTick();
+      expect(events.some((event) =>
+        event.type === "turn.steered" || (event.type === "turn.started" && event.turnId === second.turnId),
+      )).toBe(false);
+
+      answerSendNow(child, request, "stopped");
+      await steered;
+      await nextTick();
+      expect(events.some((event) => event.type === "turn.steered")).toBe(false);
+
+      child.send({
+        type: "result",
+        subtype: "error_during_execution",
+        is_error: false,
+        terminal_reason: "aborted_streaming",
+        result: "1",
+        usage: {},
+      });
+      await expect(first).resolves.toMatchObject({ stopReason: "interrupted", text: "1" });
+      await nextTick();
+      expect(events).toContainEqual(expect.objectContaining({ type: "turn.started", turnId: second.turnId }));
+      expect(events.some((event) => event.type === "turn.steered")).toBe(false);
+
+      child.send({ type: "result", subtype: "success", result: "2, 4", usage: {} });
+      await expect(second).resolves.toMatchObject({ turnId: second.turnId, text: "2, 4" });
+      await session.close();
+    });
+
+    it("folds a message the CLI is delivering into the running turn", async () => {
+      const { child, session, written, events, first, second } = await steering([
+        "msg_lifecycle_v1",
+        "interrupt_send_now_v1",
+      ]);
+      const steered = session.steer(second.turnId);
+      await nextTick();
+      const request = sendNowRequests(written())[0]!;
+      const uuid = userMessages(written())[1]!.uuid;
+      answerSendNow(child, request, "delivering");
+      await steered;
+      child.send({ type: "command_lifecycle", command_uuid: uuid, state: "started" });
+      await nextTick();
+      expect(events).toContainEqual(expect.objectContaining({
+        type: "turn.steered",
+        turnId: second.turnId,
+        intoTurnId: first.turnId,
+      }));
+      child.send({ type: "result", subtype: "success", result: "2, 4, 6", usage: {} });
+      await expect(second).resolves.toMatchObject({ turnId: first.turnId, text: "2, 4, 6" });
+      await session.close();
+    });
+
+    it("retries send_now once the steered message reaches the CLI queue", async () => {
+      const { child, session, written, second } = await steering([
+        "msg_lifecycle_v1",
+        "interrupt_send_now_v1",
+      ]);
+      const steered = session.steer(second.turnId);
+      await nextTick();
+      const uuid = userMessages(written())[1]!.uuid;
+      const firstRequest = sendNowRequests(written())[0]!;
+      child.send({ type: "command_lifecycle", command_uuid: uuid, state: "queued" });
+      answerSendNow(child, firstRequest, "nothing_waiting");
+      await nextTick();
+      const retry = sendNowRequests(written())[1];
+      expect(retry?.request).toEqual({ subtype: "interrupt", send_now: true, message_uuid: uuid });
+      answerSendNow(child, retry!, "delivering");
+      await steered;
+      expect(sendNowRequests(written())).toHaveLength(2);
+      await session.close();
+    });
+
+    it("drops a steered message the CLI refuses, then runs what is queued behind it", async () => {
+      const { child, session, written, events, first, second, third } = await steering();
+      await session.steer(second.turnId);
+      const uuid = userMessages(written())[1]!.uuid;
+      child.send({ type: "command_lifecycle", command_uuid: uuid, state: "refused" });
+      await expect(second).rejects.toThrow("Claude declined the steered message");
+      await nextTick();
+      expect(events).toContainEqual(expect.objectContaining({
+        type: "notice",
+        message: "Claude declined the steered message",
+      }));
+
+      child.send({ type: "result", subtype: "success", result: "1, 2, 3", usage: {} });
+      await expect(first).resolves.toMatchObject({ text: "1, 2, 3" });
+      await nextTick();
+      await nextTick();
+      expect(userMessages(written()).at(-1)!.message.content).toEqual([{ type: "text", text: "then say done" }]);
+      child.send({ type: "result", subtype: "success", result: "done", usage: {} });
+      await third;
+      await session.close();
+    });
+
+    it("stops the turn and runs the steered prompt next on a CLI without message lifecycles", async () => {
+      const { child, session, written, first, second } = await steering([]);
+      const steered = session.steer(second.turnId);
+      await nextTick();
+      const interrupt = written().find((message) =>
+        (message as { request?: { subtype?: string } }).request?.subtype === "interrupt") as { request_id: string };
+      expect(interrupt).toBeDefined();
+      child.send({ type: "control_response", response: { subtype: "success", request_id: interrupt.request_id, response: {} } });
+      await steered;
+      child.send({ type: "result", subtype: "error_during_execution", is_error: false, terminal_reason: "aborted_streaming", usage: {} });
+      await first.then(() => undefined, () => undefined);
+      await nextTick();
+      await nextTick();
+      expect(userMessages(written()).at(-1)!.message.content).toEqual([{ type: "text", text: "skip the odd ones" }]);
+      await session.close();
+    });
   });
 
   it("fails the turn on an error result and reports the native subtype", async () => {
@@ -445,6 +777,290 @@ describe("Claude stream-json translation", () => {
     await session.close();
   });
 
+  it("marks a background shell as a shell and keeps it running until it reports back", async () => {
+    const { child, session, events } = await startSession();
+
+    const turn = session.prompt("typecheck in the background");
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: {
+        content: [{
+          type: "tool_use",
+          id: "bash-bg",
+          name: "Bash",
+          input: { command: "pnpm -r typecheck", description: "Typecheck every package", run_in_background: true },
+        }],
+      },
+    });
+    child.send({
+      type: "system",
+      subtype: "task_started",
+      task_id: "b1",
+      tool_use_id: "bash-bg",
+      task_type: "local_bash",
+      description: "Typecheck every package",
+    });
+    // Its result only says it launched.
+    child.send({
+      type: "user",
+      parent_tool_use_id: null,
+      message: { content: [{ type: "tool_result", tool_use_id: "bash-bg", content: "Command running in background with ID: b1" }] },
+      tool_use_result: { backgroundTaskId: "b1" },
+    });
+    child.send({ type: "result", subtype: "success", is_error: false, result: "started it" });
+    await turn;
+    await nextTick();
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "subagent.started",
+      subagent: { id: "bash-bg", native: true, task: "Typecheck every package", background: true, kind: "shell" },
+    }));
+    expect(events.filter((event) => event.type === "subagent.completed")).toEqual([]);
+
+    child.send({ type: "system", subtype: "task_notification", task_id: "b1", status: "failed", summary: "exit 2" });
+    await nextTick();
+    expect(events.filter((event) => event.type === "subagent.completed")).toEqual([
+      expect.objectContaining({ subagent: expect.objectContaining({ id: "bash-bg", kind: "shell" }), outcome: "error" }),
+    ]);
+
+    await session.close();
+  });
+
+  it("keeps a background agent running until it reports back", async () => {
+    const { child, session, events } = await startSession();
+
+    const turn = session.prompt("audit in the background");
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: {
+        content: [{
+          type: "tool_use",
+          id: "agent-bg",
+          name: "Agent",
+          input: { subagent_type: "general-purpose", description: "audit tests", prompt: "audit", run_in_background: true },
+        }],
+      },
+    });
+    // The tool result only says it launched; its text is internal metadata.
+    child.send({
+      type: "user",
+      parent_tool_use_id: null,
+      message: { content: [{ type: "tool_result", tool_use_id: "agent-bg", content: "Async agent launched successfully. agentId: a1" }] },
+      tool_use_result: { isAsync: true, status: "async_launched", agentId: "a1", description: "audit tests" },
+    });
+    child.send({ type: "result", subtype: "success", is_error: false, result: "started it" });
+    await turn;
+    await nextTick();
+    expect(events.filter((event) => event.type === "subagent.completed")).toEqual([]);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "subagent.started",
+      subagent: expect.objectContaining({ id: "agent-bg", background: true }),
+    }));
+
+    child.send({ type: "system", subtype: "task_notification", task_id: "a1", status: "completed", summary: "3 gaps found" });
+    await nextTick();
+    expect(events.filter((event) => event.type === "subagent.completed")).toEqual([
+      expect.objectContaining({
+        subagent: expect.objectContaining({ id: "agent-bg", name: "general-purpose" }),
+        outcome: "success",
+        summary: "3 gaps found",
+      }),
+    ]);
+    await session.close();
+  });
+
+  it("runs the turn Claude starts on its own when a background agent reports back", async () => {
+    const { child, session, events } = await startSession();
+
+    const turn = session.prompt("audit in the background");
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: {
+        content: [{
+          type: "tool_use",
+          id: "agent-bg",
+          name: "Agent",
+          input: { subagent_type: "general-purpose", description: "audit tests", prompt: "audit", run_in_background: true },
+        }],
+      },
+    });
+    child.send({
+      type: "user",
+      parent_tool_use_id: null,
+      message: { content: [{ type: "tool_result", tool_use_id: "agent-bg", content: "Async agent launched successfully. agentId: a1" }] },
+      tool_use_result: { isAsync: true, status: "async_launched", agentId: "a1", description: "audit tests" },
+    });
+    child.send({ type: "result", subtype: "success", is_error: false, result: "started it" });
+    const first = await turn;
+    await nextTick();
+
+    // Idle, the report arrives and the CLI answers it as a turn nobody prompted.
+    child.send({ type: "system", subtype: "task_notification", task_id: "a1", status: "completed", summary: "3 gaps found" });
+    child.send({ type: "system", subtype: "init", session_id: "native-1", model: "claude-opus" });
+    child.send({ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "text", text: "The audit found 3 gaps." }] } });
+    child.send({ type: "result", subtype: "success", is_error: false, result: "The audit found 3 gaps." });
+    await nextTick();
+
+    const started = events.filter((event) => event.type === "turn.started");
+    expect(started).toHaveLength(2);
+    const own = started[1]!.turnId;
+    expect(own).not.toBe(first.turnId);
+    expect(events).toContainEqual(expect.objectContaining({ type: "message.completed", text: "The audit found 3 gaps.", turnId: own }));
+    expect(events.filter((event) => event.type === "turn.completed").map((event) => event.turnId)).toEqual([first.turnId, own]);
+    await session.close();
+  });
+
+  it("shows the CLI's own error reply once, as the turn's failure", async () => {
+    const { child, session, events } = await startSession();
+
+    const turn = session.prompt("hello");
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: null,
+      error: "authentication_failed",
+      message: { content: [{ type: "text", text: "Invalid API key · Please run /login" }] },
+    });
+    child.send({ type: "result", subtype: "success", is_error: true, result: "Invalid API key · Please run /login" });
+    await expect(turn).rejects.toThrow("Invalid API key");
+    await nextTick();
+
+    expect(events.filter((event) => event.type === "message.completed" || event.type === "notice")).toEqual([]);
+    expect(events.filter((event) => event.type === "turn.failed")).toEqual([expect.objectContaining({
+      error: { message: "Invalid API key · Please run /login", code: "authentication_failed" },
+    })]);
+    await session.close();
+  });
+
+  it("says when Claude retries, falls back to another model, or nears a usage limit", async () => {
+    const { child, session, events } = await startSession();
+
+    child.send({
+      type: "system",
+      subtype: "api_retry",
+      attempt: 2,
+      max_retries: 10,
+      retry_delay_ms: 4_800,
+      error_status: 529,
+      error: "overloaded",
+    });
+    child.send({
+      type: "system",
+      subtype: "model_refusal_fallback",
+      direction: "retry",
+      scope: "session",
+      original_model: "claude-fable-5",
+      fallback_model: "claude-opus-4-7",
+      request_id: null,
+      api_refusal_category: null,
+    });
+    const resetsAt = Math.floor(Date.now() / 1_000) + 2 * 3_600;
+    const warning = {
+      type: "rate_limit_event",
+      rate_limit_info: { status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.82, resetsAt },
+    };
+    child.send(warning);
+    // The same status again is not news.
+    child.send(warning);
+    await nextTick();
+
+    expect(events.filter((event) => event.type === "notice")).toEqual([
+      expect.objectContaining({
+        level: "warning",
+        message: "Claude's API is overloaded (529); retrying in 5s (attempt 2 of 10)",
+        key: "claude-retry",
+      }),
+      expect.objectContaining({ level: "warning", message: "claude-fable-5 declined; claude-opus-4-7 answered instead" }),
+      expect.objectContaining({ level: "warning", message: "82% of Claude's 5-hour limit used; it resets in 2h." }),
+    ]);
+    expect(events).toContainEqual(expect.objectContaining({ type: "model.changed", model: "claude-opus-4-7" }));
+    expect(events.filter((event) => event.type === "limits.updated").at(-1)).toMatchObject({
+      limits: [{ name: "five_hour", usedPercent: 82, windowMinutes: 300, resetsAt }],
+    });
+    await session.close();
+  });
+
+  it("words a refusal fallback from the fields the CLI sends", async () => {
+    const { child, session, events } = await startSession();
+    const refusal = {
+      type: "system",
+      subtype: "model_refusal_fallback",
+      trigger: "refusal",
+      scope: "session",
+      original_model: "claude-fable-5",
+      fallback_model: "claude-opus-4-7",
+      request_id: null,
+    };
+    child.send({ ...refusal, direction: "retry", api_refusal_explanation: "This looks like malware development." });
+    child.send({ ...refusal, direction: "revert", api_refusal_explanation: null });
+    await nextTick();
+
+    expect(events.filter((event) => event.type === "notice").map((event) => event.type === "notice" && event.message))
+      .toEqual(["This looks like malware development.", "Back on claude-fable-5"]);
+    expect(events.filter((event) => event.type === "model.changed").map((event) => event.type === "model.changed" && event.model))
+      .toEqual(["claude-opus-4-7", "claude-fable-5"]);
+    await session.close();
+  });
+
+  it("says why a turn stopped at a limit, and offers to go on only where that helps", async () => {
+    const { child, session } = await startSession();
+    const full = session.prompt("huge");
+    child.send({ type: "result", subtype: "success", is_error: true, terminal_reason: "prompt_too_long", result: "Prompt is too long" });
+    const fullResult = await full;
+    expect(fullResult).toEqual(expect.objectContaining({
+      stopReason: "limit",
+      stopDetail: "The context window is full. Compact the chat (/compact) or start a new one.",
+    }));
+    // "Continue" would only run into the full context again.
+    expect(fullResult.stopContinuable).toBeUndefined();
+
+    const capped = session.prompt("long job");
+    child.send({ type: "result", subtype: "error_max_turns", is_error: true, result: "" });
+    expect(await capped).toEqual(expect.objectContaining({
+      stopReason: "limit",
+      stopDetail: "Claude stopped at its maximum number of turns.",
+      stopContinuable: true,
+    }));
+    await session.close();
+  });
+
+  it("never sends a prompt that was stopped before the CLI was ready for it", async () => {
+    const child = new FakeClaudeProcess();
+    const chunks: string[] = [];
+    child.stdin.setEncoding("utf8");
+    child.stdin.on("data", (chunk: string) => chunks.push(chunk));
+    const session = new ClaudeSession(CLAUDE_CAPABILITIES, {}, child);
+    await nextTick();
+    const handshake = parseWrites(chunks)[0] as { request_id: string };
+
+    // The CLI is still starting: the prompt waits for the handshake.
+    const turn = session.prompt("long job");
+    const interrupt = session.interrupt();
+    await nextTick();
+    const stop = parseWrites(chunks)[1] as { request_id: string; request: unknown };
+    expect(stop.request).toEqual({ subtype: "interrupt" });
+    child.send({ type: "control_response", response: { subtype: "success", request_id: stop.request_id, response: {} } });
+    child.send({
+      type: "control_response",
+      response: { subtype: "success", request_id: handshake.request_id, response: { commands: [], models: [] } },
+    });
+    await interrupt;
+
+    expect(await turn).toEqual(expect.objectContaining({ stopReason: "interrupted" }));
+    expect(parseWrites(chunks).some((message) => (message as { type?: string }).type === "user")).toBe(false);
+    await session.close();
+  });
+
+  it("fails a turn the CLI walked out of, even with exit code 0, and says why", async () => {
+    const { child, session } = await startSession();
+    const turn = session.prompt("hello");
+    child.stderr.write("Error: settings.json is not valid JSON\n");
+    await nextTick();
+    child.emit("exit", 0, null);
+    await expect(turn).rejects.toThrow("Claude Code exited before the turn finished: Error: settings.json is not valid JSON");
+  });
+
   it("scopes a subagent's messages and results and reports its final text", async () => {
     const { child, session, events } = await startSession();
 
@@ -507,6 +1123,128 @@ describe("Claude stream-json translation", () => {
     }));
 
     await session.close();
+  });
+
+  it("reports each tool result as the tool's output, errors included", async () => {
+    const { child, session, events } = await startSession();
+
+    const turn = session.prompt("look around");
+    const result = (id: string, content: unknown, extra: Record<string, unknown> = {}) =>
+      child.send({
+        type: "user",
+        parent_tool_use_id: null,
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, ...extra }] },
+        ...(extra["tool_use_result"] !== undefined ? { tool_use_result: extra["tool_use_result"] } : {}),
+      });
+    result("bash-1", "a.ts\nb.ts", { tool_use_result: { stdout: "a.ts\nb.ts", stderr: "" } });
+    result("read-1", [{ type: "text", text: "line one" }, { type: "image", source: {} }]);
+    result("bash-2", "", { tool_use_result: { stdout: "", stderr: "boom" } });
+    result("bash-3", "Exit code 1\nnope", { is_error: true });
+    child.send({ type: "result", subtype: "success", is_error: false, result: "done" });
+    await turn;
+    await nextTick();
+
+    const outputs = events.filter((event) => event.type === "tool.output");
+    expect(outputs.map((event) => [event.toolId, event.chunk])).toEqual([
+      ["bash-1", "a.ts\nb.ts"],
+      ["read-1", "line one\n[image]"],
+      ["bash-2", "boom"],
+      ["bash-3", "Exit code 1\nnope"],
+    ]);
+    // The output lands before the tool settles, so a timeline can show it as soon as the row stops.
+    const order = events.map((event) => `${event.type}:${"toolId" in event ? event.toolId : ""}`);
+    expect(order.indexOf("tool.output:bash-3")).toBeLessThan(order.indexOf("tool.completed:bash-3"));
+
+    await session.close();
+  });
+
+  it("proposes edits as whole hunks and reports the patch that landed", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "klein-claude-edit-"));
+    writeFileSync(join(dir, "old.txt"), "before\n");
+    const { child, session, events } = await startSession({ cwd: dir });
+
+    const turn = session.prompt("edit things");
+    const ask = (id: string, tool: string, input: Record<string, unknown>) =>
+      child.send({
+        type: "control_request",
+        request_id: id,
+        request: { subtype: "can_use_tool", tool_name: tool, input, tool_use_id: `${id}-tool` },
+      });
+    ask("p-edit", "Edit", { file_path: "a.ts", old_string: "one\ntwo", new_string: "one\n2\nthree" });
+    ask("p-new", "Write", { file_path: "new.txt", content: "hello\nworld\n" });
+    ask("p-old", "Write", { file_path: "old.txt", content: "after" });
+    ask("p-empty", "Write", { file_path: "__init__.py", content: "" });
+    await nextTick();
+
+    const proposed = events.flatMap((event) =>
+      event.type === "permission.requested" ? (event.request.changes ?? []) : []);
+    expect(proposed).toEqual([
+      { path: "a.ts", kind: "modify", diff: "--- a.ts\n+++ a.ts\n@@ -1,2 +1,3 @@\n-one\n-two\n+one\n+2\n+three" },
+      { path: "new.txt", kind: "create", diff: "--- /dev/null\n+++ new.txt\n@@ -0,0 +1,2 @@\n+hello\n+world" },
+      { path: "old.txt", kind: "modify", diff: "--- old.txt\n+++ old.txt\n@@ -1,1 +1,1 @@\n-before\n+after" },
+      { path: "__init__.py", kind: "create", diff: "--- /dev/null\n+++ __init__.py" },
+    ]);
+
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: {
+        content: [{
+          type: "tool_use",
+          id: "edit-1",
+          name: "Edit",
+          input: { file_path: "a.ts", old_string: "two", new_string: "2" },
+        }],
+      },
+    });
+    child.send({
+      type: "user",
+      parent_tool_use_id: null,
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "edit-1", content: "ok" }] },
+      tool_use_result: {
+        filePath: "a.ts",
+        structuredPatch: [{ oldStart: 40, oldLines: 3, newStart: 40, newLines: 3, lines: [" one", "-two", "+2", " three"] }],
+      },
+    });
+    child.send({
+      type: "assistant",
+      parent_tool_use_id: null,
+      message: {
+        content: [{
+          type: "tool_use",
+          id: "edit-2",
+          name: "Edit",
+          input: { file_path: "a.ts", old_string: "gone", new_string: "here" },
+        }],
+      },
+    });
+    child.send({
+      type: "user",
+      parent_tool_use_id: null,
+      message: {
+        role: "user",
+        content: [{
+          type: "tool_result",
+          tool_use_id: "edit-2",
+          is_error: true,
+          content: "<tool_use_error>String to replace not found in file.</tool_use_error>",
+        }],
+      },
+    });
+    child.send({ type: "result", subtype: "success", is_error: false, result: "done" });
+    await turn;
+    await nextTick();
+
+    expect(events.find((event) => event.type === "tool.output" && event.toolId === "edit-2")).toMatchObject({
+      chunk: "String to replace not found in file.",
+    });
+    const landed = events.flatMap((event) => (event.type === "file.changed" ? event.changes : []));
+    expect(landed).toEqual([
+      { path: "a.ts", kind: "modify", diff: "--- a.ts\n+++ a.ts\n@@ -40,3 +40,3 @@\n one\n-two\n+2\n three" },
+    ]);
+
+    await session.close();
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it("keeps the result text as the turn's answer when subagent text lands last", async () => {
@@ -632,6 +1370,53 @@ describe("Claude stream-json translation", () => {
     await session.close();
   });
 
+  it("allows what Claude Code still asks about in bypass mode when full-auto, but not its questions", async () => {
+    const { child, session, written } = await startSession({ permissionMode: "full-auto" });
+
+    const turn = session.prompt("go");
+    // A bypass-immune check: Claude Code asks even under bypassPermissions.
+    child.send({
+      type: "control_request",
+      request_id: "bypass-1",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        tool_use_id: "bash-1",
+        input: { command: "cd /tmp/x && rm -f m1/*" },
+        decision_reason: "Dangerous rm operation on 'm1/*': Claude Code can't follow the directory changes in this command",
+        decision_reason_type: "subcommandResults",
+        classifier_approvable: false,
+      },
+    });
+    child.send({
+      type: "control_request",
+      request_id: "question-1",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "AskUserQuestion",
+        tool_use_id: "ask-1",
+        input: { questions: [{ question: "Which?", header: "Pick", options: [{ label: "A" }, { label: "B" }], multiSelect: false }] },
+      },
+    });
+    await nextTick();
+
+    expect(written()).toContainEqual(expect.objectContaining({
+      type: "control_response",
+      response: expect.objectContaining({
+        request_id: "bypass-1",
+        response: expect.objectContaining({ behavior: "allow", updatedInput: { command: "cd /tmp/x && rm -f m1/*" } }),
+      }),
+    }));
+    expect(written()).not.toContainEqual(expect.objectContaining({
+      type: "control_response",
+      response: expect.objectContaining({ request_id: "question-1" }),
+    }));
+
+    child.send({ type: "result", subtype: "success", is_error: false, result: "done" });
+    await turn;
+    await session.close();
+  });
+
   it("surfaces plan mode as a permission request and a step list", async () => {
     const { child, session, written, events } = await startSession({ permissionMode: "read-only" });
 
@@ -647,20 +1432,11 @@ describe("Claude stream-json translation", () => {
       },
     });
     await nextTick();
-    // read-only auto-denies, keeping the session in plan mode with feedback for the model.
-    expect(written()).toContainEqual({
+    // Leaving plan mode is the user's call even when read-only: the card waits.
+    expect(written()).not.toContainEqual(expect.objectContaining({
       type: "control_response",
-      response: {
-        subtype: "success",
-        request_id: "plan-permission-1",
-        response: {
-          behavior: "deny",
-          message: "session is read-only",
-          decisionClassification: "user_reject",
-          toolUseID: "plan-1",
-        },
-      },
-    });
+      response: expect.objectContaining({ request_id: "plan-permission-1" }),
+    }));
 
     child.send({
       type: "assistant",
@@ -680,7 +1456,8 @@ describe("Claude stream-json translation", () => {
       request: expect.objectContaining({
         id: "plan-permission-1",
         kind: "other",
-        title: "ExitPlanMode requires permission",
+        title: "Ready to leave plan mode?",
+        requiresUserInteraction: true,
       }),
     }));
     expect(events).toContainEqual(expect.objectContaining({
@@ -694,6 +1471,34 @@ describe("Claude stream-json translation", () => {
     }));
     expect(session.taskState.checklist).toHaveLength(3);
 
+    await session.close();
+  });
+
+  it("settles a permission request the CLI cancels, and answers nothing for it", async () => {
+    const { child, session, written, events } = await startSession();
+
+    const turn = session.prompt("run it");
+    child.send({
+      type: "control_request",
+      request_id: "cancel-1",
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "bash-1", input: { command: "make" } },
+    });
+    await nextTick();
+    // Stop: the CLI withdraws the prompt it was blocked on.
+    child.send({ type: "control_cancel_request", request_id: "cancel-1" });
+    await nextTick();
+
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "permission.resolved",
+      requestId: "cancel-1",
+      behavior: "canceled",
+      turnId: turn.turnId,
+    }));
+    await expect(session.respond("cancel-1", { behavior: "allow" })).rejects.toThrow(/no pending/);
+    expect(written()).not.toContainEqual(expect.objectContaining({ type: "control_response" }));
+
+    child.send({ type: "result", subtype: "success", is_error: false, result: "" });
+    await turn;
     await session.close();
   });
 
@@ -761,6 +1566,240 @@ describe("Claude stream-json translation", () => {
       },
     });
 
+    await session.close();
+  });
+
+  it("clears an applied effort when a turn goes back to Auto", async () => {
+    const cli = settingsCli(() => "high");
+    const { child, session } = await startSession({}, "success", cli.attach);
+    const run = async (effort: "high" | null) => {
+      const before = cli.flags.length;
+      const turn = session.prompt("go", { reasoningEffort: effort });
+      await nextTick();
+      await nextTick();
+      child.send({ type: "result", subtype: "success", is_error: false, result: "ok" });
+      await turn;
+      return cli.flags.slice(before);
+    };
+
+    // Nothing applied yet: Auto sends nothing.
+    expect(await run(null)).toEqual([]);
+    expect(await run("high")).toEqual([{ effortLevel: "high", env: { CLAUDE_CODE_SUBAGENT_EFFORT: "high" } }]);
+    expect(await run(null)).toEqual([{ effortLevel: null, env: { CLAUDE_CODE_SUBAGENT_EFFORT: null } }]);
+    expect(await run(null)).toEqual([]);
+    await session.close();
+  });
+
+  it("keeps subagents at the session's own effort, not the one it was given", async () => {
+    // The CLI hands the session's effort to every subagent that names none.
+    const own: Record<string, string> = { opus: "high", sonnet: "medium" };
+    const cli = settingsCli((model) => own[model ?? "opus"]);
+    const { child, session } = await startSession({ model: "opus", reasoningEffort: "max" }, "success", cli.attach);
+    await nextTick();
+    await nextTick();
+    // Read before ours goes on, then held there.
+    expect(cli.requests).toEqual(["initialize", "get_settings", "apply_flag_settings"]);
+    expect(cli.flags).toEqual([{ effortLevel: "max", env: { CLAUDE_CODE_SUBAGENT_EFFORT: "high" } }]);
+
+    const run = async (options: { model?: string; reasoningEffort: "low" | "max" }) => {
+      const before = cli.flags.length;
+      const turn = session.prompt("go", options);
+      for (let tick = 0; tick < 8; tick += 1) await nextTick();
+      child.send({ type: "result", subtype: "success", is_error: false, result: "ok" });
+      await turn;
+      return cli.flags.slice(before);
+    };
+    // Another level for the session leaves subagents where they are, without asking again.
+    expect(await run({ model: "opus", reasoningEffort: "low" })).toEqual([{ effortLevel: "low" }]);
+    expect(cli.requests.filter((subtype) => subtype === "get_settings")).toHaveLength(1);
+    // Another model has its own level: ours comes off to read it, and the turn's goes on.
+    expect(await run({ model: "sonnet", reasoningEffort: "max" })).toEqual([
+      { effortLevel: null, env: { CLAUDE_CODE_SUBAGENT_EFFORT: null } },
+      { effortLevel: "low", env: { CLAUDE_CODE_SUBAGENT_EFFORT: "medium" } },
+      { effortLevel: "max" },
+    ]);
+    expect(cli.applied()).toEqual({ effortLevel: "max", env: { CLAUDE_CODE_SUBAGENT_EFFORT: "medium" } });
+    await session.close();
+  });
+
+  it("still applies an effort when the CLI can't say its own", async () => {
+    const cli = settingsCli(() => undefined, { getSettings: "error" });
+    const { session } = await startSession({ reasoningEffort: "max" }, "success", cli.attach);
+    await nextTick();
+    await nextTick();
+    expect(cli.flags).toEqual([{ effortLevel: "max" }]);
+    await session.close();
+  });
+
+  it("keeps a chat-scoped allow out of the project's settings files", async () => {
+    const { child, session, written } = await startSession();
+
+    child.send({
+      type: "control_request",
+      request_id: "bash-1",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        tool_use_id: "bash-tool-1",
+        input: { command: "npm test" },
+        permission_suggestions: [
+          { type: "addRules", behavior: "allow", destination: "localSettings", rules: [{ toolName: "Bash", ruleContent: "npm test:*" }] },
+        ],
+      },
+    });
+    await nextTick();
+    const resolved = new Promise((resolve) => session.on("permission.resolved", resolve));
+    await session.respond("bash-1", { behavior: "allow", scope: "session" });
+    expect(written()).toContainEqual(expect.objectContaining({
+      response: expect.objectContaining({
+        request_id: "bash-1",
+        response: expect.objectContaining({
+          updatedPermissions: [
+            { type: "addRules", behavior: "allow", destination: "session", rules: [{ toolName: "Bash", ruleContent: "npm test:*" }] },
+          ],
+        }),
+      }),
+    }));
+    expect(await resolved).toMatchObject({ requestId: "bash-1", behavior: "allow", scope: "session" });
+    await session.close();
+  });
+
+  it("asks AskUserQuestion's questions and answers with the picks, even when read-only", async () => {
+    const { child, session, written, events } = await startSession({ permissionMode: "read-only" });
+    const input = {
+      questions: [
+        {
+          question: "Which database?",
+          header: "Database",
+          multiSelect: false,
+          options: [{ label: "Postgres", description: "Relational" }, { label: "SQLite" }],
+        },
+        { question: "Which extras?", header: "Extras", multiSelect: true, options: [{ label: "Auth" }, { label: "Billing" }] },
+      ],
+    };
+    child.send({
+      type: "control_request",
+      request_id: "ask-1",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "AskUserQuestion",
+        tool_use_id: "ask-tool-1",
+        input,
+        requires_user_interaction: true,
+      },
+    });
+    await nextTick();
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "permission.requested",
+      request: expect.objectContaining({
+        kind: "question",
+        title: "Claude has some questions",
+        requiresUserInteraction: true,
+        questions: [
+          {
+            id: "Which database?",
+            header: "Database",
+            question: "Which database?",
+            options: [{ label: "Postgres", description: "Relational" }, { label: "SQLite" }],
+            allowOther: true,
+          },
+          {
+            id: "Which extras?",
+            header: "Extras",
+            question: "Which extras?",
+            options: [{ label: "Auth" }, { label: "Billing" }],
+            multiSelect: true,
+            allowOther: true,
+          },
+        ],
+      }),
+    }));
+    // Read-only denies tools, not questions: nothing was answered on the user's behalf.
+    expect(written().some((message) => JSON.stringify(message).includes("ask-1"))).toBe(false);
+
+    await session.respond("ask-1", {
+      behavior: "allow",
+      answers: { "Which database?": ["SQLite"], "Which extras?": ["Auth", "Billing"] },
+    });
+    expect(written()).toContainEqual({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "ask-1",
+        response: {
+          behavior: "allow",
+          updatedInput: { ...input, answers: { "Which database?": "SQLite", "Which extras?": "Auth, Billing" } },
+          decisionClassification: "user_temporary",
+          toolUseID: "ask-tool-1",
+        },
+      },
+    });
+    await session.close();
+  });
+
+  it("shows what a non-shell tool is about to touch", async () => {
+    const { child, events, session } = await startSession();
+    const request = (id: string, tool_name: string, input: Record<string, unknown>, extra = {}) =>
+      child.send({
+        type: "control_request",
+        request_id: id,
+        request: { subtype: "can_use_tool", tool_name, tool_use_id: `${id}-tool`, input, ...extra },
+      });
+    request("fetch", "WebFetch", { url: "https://example.com", prompt: "summarize" });
+    request("read", "Read", { file_path: "/etc/hosts" }, { blocked_path: "/etc" });
+    request("mcp", "mcp__docs__search", { q: "x".repeat(400) });
+    await nextTick();
+    const details = new Map(events.flatMap((event) =>
+      event.type === "permission.requested" ? [[event.request.id, event.request.detail]] : []));
+    expect(details.get("fetch")).toBe("https://example.com");
+    expect(details.get("read")).toBe("/etc");
+    expect(details.get("mcp")).toMatch(/^\{"q":"x+…$/);
+    expect(details.get("mcp")?.length).toBe(300);
+    await session.close();
+  });
+
+  it("reports the CLI's own mode changes in Klein's names", async () => {
+    const { child, events, session } = await startSession();
+    child.send({ type: "system", subtype: "status", permissionMode: "acceptEdits" });
+    child.send({ type: "system", subtype: "status", permissionMode: "dontAsk" });
+    await nextTick();
+    expect(events.filter((event) => event.type === "mode.changed")).toEqual([
+      expect.objectContaining({ mode: "accept-edits" }),
+    ]);
+    await session.close();
+  });
+
+  it("leaves ExitPlanMode to the user after Claude enters plan mode on its own", async () => {
+    const { child, events, session, written } = await startSession();
+    const turn = session.prompt("plan first");
+    // EnterPlanMode: the CLI switches itself to plan, which Klein reads as read-only.
+    child.send({ type: "system", subtype: "status", permissionMode: "plan" });
+    child.send({
+      type: "control_request",
+      request_id: "exit-plan-1",
+      request: { subtype: "can_use_tool", tool_name: "ExitPlanMode", tool_use_id: "exit-1", input: { plan: "1. Do it" } },
+    });
+    await nextTick();
+    expect(events).toContainEqual(expect.objectContaining({ type: "mode.changed", mode: "read-only" }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "permission.requested",
+      request: expect.objectContaining({ id: "exit-plan-1", requiresUserInteraction: true }),
+    }));
+    expect(written()).not.toContainEqual(expect.objectContaining({
+      type: "control_response",
+      response: expect.objectContaining({ request_id: "exit-plan-1" }),
+    }));
+
+    await session.respond("exit-plan-1", { behavior: "allow" });
+    expect(written()).toContainEqual(expect.objectContaining({
+      type: "control_response",
+      response: expect.objectContaining({
+        request_id: "exit-plan-1",
+        response: expect.objectContaining({ behavior: "allow" }),
+      }),
+    }));
+    child.send({ type: "result", subtype: "success", is_error: false, result: "done" });
+    await turn;
     await session.close();
   });
 
@@ -868,7 +1907,6 @@ describe("Claude stream-json translation", () => {
 
     const nativeMessages: unknown[] = [
       { type: "system", subtype: "compact_boundary" },
-      { type: "system", subtype: "api_retry" },
       { type: "system", subtype: "task_updated" },
       { type: "system", subtype: "task_progress" },
       { type: "system", subtype: "background_tasks_changed" },
@@ -901,19 +1939,23 @@ describe("Claude stream-json translation", () => {
     for (const message of nativeMessages) child.send(message);
     child.send({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning" } });
     child.send({ type: "system", subtype: "permission_denied", tool_use_id: "bash-9", message: "denied by rule" });
+    // The CLI still tells the model about the denial, with the same text.
+    child.send({
+      type: "user",
+      parent_tool_use_id: null,
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "bash-9", content: "denied by rule", is_error: true }],
+      },
+    });
     await nextTick();
 
     expect(unknown).toHaveLength(nativeMessages.length);
     for (const event of unknown) expect(event.raw).toBeDefined();
-    expect(events).toContainEqual(expect.objectContaining({
-      type: "notice",
+    expect(events.filter((event) => event.type === "notice")).toEqual([expect.objectContaining({
       level: "warning",
-      message: "Claude rate limit: allowed_warning",
-    }));
-    expect(events).not.toContainEqual(expect.objectContaining({
-      type: "notice",
-      message: "Claude rate limit: allowed",
-    }));
+      message: "Nearing Claude's usage limit.",
+    })]);
     // Auto-denials never reach the permission callback; they close the tool instead.
     expect(events).toContainEqual(expect.objectContaining({
       type: "tool.completed",
@@ -921,10 +1963,120 @@ describe("Claude stream-json translation", () => {
       outcome: "error",
       result: "denied by rule",
     }));
+    // The denial is the tool's output once, not again from the tool_result.
+    expect(events.filter((event) => event.type === "tool.output" && event.toolId === "bash-9")).toEqual([
+      expect.objectContaining({ chunk: "denied by rule" }),
+    ]);
 
     await session.close();
   });
 });
+
+/** Real stream-json stdout recorded from Claude Code 2.1.283 (Write in ask mode). */
+describe("Claude recorded 2.1.283 stream", () => {
+  const messages = readFileSync(
+    new URL("../../test/fixtures/claude-2.1.283-write-file.jsonl", import.meta.url),
+    "utf8",
+  ).split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+
+  it("normalizes a real permissioned Write turn end to end", async () => {
+    const asked: string[] = [];
+    const { child, session, written, events } = await startSession({
+      permissionMode: "ask",
+      onPermissionRequest: async (request) => {
+        asked.push(request.kind);
+        return { behavior: "allow" };
+      },
+    });
+    const turn = session.prompt("Use the Write tool to create ok.txt containing ok. Then reply with just: done");
+    await nextTick();
+    for (const message of messages) {
+      child.send(message);
+      await nextTick();
+    }
+    const result = await turn;
+
+    expect(asked).toEqual(["file_edit"]);
+    const decision = written().find((frame) =>
+      (frame as { type?: string }).type === "control_response") as
+      { response: { response: { behavior: string } } } | undefined;
+    expect(decision?.response.response.behavior).toBe("allow");
+    expect(result.text).toBe("done");
+    expect(result.stopReason).toBe("completed");
+    expect(result.filesChanged).toEqual([
+      {
+        path: expect.stringMatching(/\/ok\.txt$/),
+        kind: "create",
+        diff: expect.stringMatching(/^--- \/dev\/null\n\+\+\+ .*\/ok\.txt\n@@ -0,0 \+1,1 @@\n\+ok$/),
+      },
+    ]);
+    expect(result.usage?.costUSD).toBeGreaterThan(0);
+    expect(events.find((event) => event.type === "session.started")).toMatchObject({
+      model: "claude-opus-5-5",
+      mode: "ask",
+    });
+    expect(events.some((event) => event.type === "tool.started" && event.tool.name === "Write")).toBe(true);
+    await session.close();
+  });
+});
+
+/**
+ * A CLI's side of the settings control requests: get_settings reports the
+ * applied effort (ours, else the model's own), apply_flag_settings merges.
+ */
+function settingsCli(
+  own: (model: string | undefined) => string | undefined,
+  options: { getSettings?: "error" } = {},
+) {
+  const requests: string[] = [];
+  const flags: Array<Record<string, unknown>> = [];
+  let model: string | undefined;
+  let merged: Record<string, unknown> = {};
+  return {
+    requests,
+    flags,
+    applied: () => merged,
+    attach(child: FakeClaudeProcess): void {
+      let buffer = "";
+      child.stdin.on("data", (chunk: string) => {
+        buffer += chunk;
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines.filter(Boolean)) {
+          const frame = JSON.parse(line) as { type?: string; request_id?: string; request?: Record<string, unknown> };
+          if (frame.type !== "control_request" || frame.request === undefined) continue;
+          const subtype = String(frame.request["subtype"]);
+          requests.push(subtype);
+          const reply = (response: unknown) => child.send({
+            type: "control_response",
+            response: { subtype: "success", request_id: frame.request_id, response },
+          });
+          if (subtype === "set_model") {
+            model = String(frame.request["model"]);
+            reply({});
+          } else if (subtype === "get_settings") {
+            if (options.getSettings === "error") {
+              child.send({ type: "control_response", response: { subtype: "error", request_id: frame.request_id, error: "unknown" } });
+              continue;
+            }
+            const effort = typeof merged["effortLevel"] === "string" ? merged["effortLevel"] : own(model);
+            reply({ applied: { effort } });
+          } else if (subtype === "apply_flag_settings") {
+            const settings = frame.request["settings"] as Record<string, unknown>;
+            flags.push(settings);
+            const env = { ...(merged["env"] as Record<string, unknown> | undefined), ...(settings["env"] as Record<string, unknown> | undefined) };
+            merged = { ...merged, ...settings };
+            for (const key of Object.keys(env)) if (env[key] === null) delete env[key];
+            if (Object.keys(env).length > 0) merged["env"] = env;
+            else delete merged["env"];
+            if (merged["effortLevel"] === null) delete merged["effortLevel"];
+            reply({});
+          }
+        }
+      });
+    },
+  };
+}
 
 function parseWrites(chunks: string[]): unknown[] {
   return chunks.join("").split("\n").filter(Boolean).map((line) => JSON.parse(line) as unknown);

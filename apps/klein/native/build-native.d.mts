@@ -1,0 +1,10 @@
+export function buildKleinInput(outDir: string): Promise<string | undefined>;
+export function buildKleinScreen(outDir: string): Promise<string | undefined>;
+export function buildKleinNnp(outDir: string): Promise<string | undefined>;
+export function buildBrowserHost(outDir: string): Promise<string | undefined>;
+export function buildNative(outDir: string): Promise<string[]>;
+export const MAC_HELPER_BUNDLE: "Klein Computer.app";
+export function buildKleinComputerMac(outDir: string): Promise<string | undefined>;
+export function macArchs(env?: Record<string, string | undefined>, arch?: string): string[];
+export function isSwiftCompileError(output: string): boolean;
+export function buildIslandBlur(outFile: string): Promise<string | undefined>;

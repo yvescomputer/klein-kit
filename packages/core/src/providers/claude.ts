@@ -1,8 +1,13 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ProviderAdapter } from "../adapter.js";
 import { ProviderNotInstalledError } from "../errors.js";
-import { mergeEnvironment } from "../internal/platform.js";
+import { additionalDirectories } from "../internal/directories.js";
+import { claudeBinaryFallbacks, mergeEnvironment } from "../internal/platform.js";
 import { spawnPipedAgentProcess } from "../internal/process.js";
-import { probe, which } from "../internal/which.js";
+import { probe, whichFirst } from "../internal/which.js";
 import type { ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import type { SessionOptions } from "../types/session.js";
 import { ClaudeSession, toClaudePermissionMode } from "./claude/protocol.js";
@@ -16,6 +21,7 @@ export const CLAUDE_CAPABILITIES: ProviderCapabilities = {
   permissionCallback: "native",
   permissionModes: "native",
   resume: "native",
+  fork: "native",
   subagents: "native",
   reasoningControls: "native",
   usage: "native",
@@ -23,6 +29,9 @@ export const CLAUDE_CAPABILITIES: ProviderCapabilities = {
   interrupt: "native",
   mcp: "native",
   midSessionModelChange: "native",
+  // A steered message is sent with priority "now"; CLIs that advertise it
+  // (interrupt_send_now_v1) then make the running turn take it or stop for it.
+  steering: "native",
 };
 
 /**
@@ -53,16 +62,20 @@ interface ClaudeProviderOptions {
   /** Remove credential overrides so Claude uses the local subscription login. */
   subscriptionAuth?: boolean;
   auth?: "subscription";
+  /** Keep the session off disk (`--no-session-persistence`): it can't be resumed or listed later. */
+  ephemeral?: boolean;
+  /** Strip Claude's coding system prompt, built-in tools, user MCPs, skills, and CLAUDE.md for lightweight text-only tasks. */
+  textOnly?: boolean;
 }
 
-type ClaudeSessionOptions = SessionOptions & { resume?: string };
+type ClaudeSessionOptions = SessionOptions & { resume?: string; fork?: boolean };
 
 export function createClaudeAdapter(): ProviderAdapter {
   return {
     id: "claude",
     capabilities: CLAUDE_CAPABILITIES,
     async detect() {
-      const path = await which("claude");
+      const path = await resolveClaudeBinary();
       if (!path) return { provider: "claude", installed: false };
       const versionOutput = await probe(path, ["--version"]);
       const status: ProviderStatus = {
@@ -79,7 +92,7 @@ export function createClaudeAdapter(): ProviderAdapter {
       return status;
     },
     async createSession(options) {
-      const path = options.binaryPath ?? (await which("claude"));
+      const path = options.binaryPath ?? (await resolveClaudeBinary());
       if (!path) {
         throw new ProviderNotInstalledError(
           "claude",
@@ -87,16 +100,58 @@ export function createClaudeAdapter(): ProviderAdapter {
         );
       }
 
-      const child = spawnPipedAgentProcess(path, buildClaudeArgs(options), {
-        cwd: options.cwd ?? process.cwd(),
-        env: buildClaudeEnv(options),
+      let mcpConfigDir: string | undefined;
+      let mcpConfigPath: string | undefined;
+      if (asClaudeProviderOptions(options.providerOptions).textOnly !== true && options.mcpServers && options.mcpServers.length > 0) {
+        mcpConfigDir = await mkdtemp(join(tmpdir(), "klein-claude-mcp-"));
+        mcpConfigPath = join(mcpConfigDir, "mcp-config.json");
+        await writeFile(
+          mcpConfigPath,
+          JSON.stringify(toClaudeMcpConfig(options.mcpServers)),
+          { mode: 0o600 },
+        );
+      }
+
+      let cleaned = false;
+      const cleanupTempDir = async (): Promise<void> => {
+        if (cleaned || mcpConfigDir === undefined) return;
+        cleaned = true;
+        const dir = mcpConfigDir;
+        mcpConfigDir = undefined;
+        await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      };
+      const cleanupSync = (): void => {
+        if (cleaned || mcpConfigDir === undefined) return;
+        cleaned = true;
+        const dir = mcpConfigDir;
+        mcpConfigDir = undefined;
+        try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+      };
+      if (mcpConfigDir !== undefined && typeof process !== "undefined") {
+        process.once("exit", cleanupSync);
+      }
+
+      let child;
+      try {
+        child = spawnPipedAgentProcess(path, buildClaudeArgs(options, mcpConfigPath), {
+          cwd: options.cwd ?? process.cwd(),
+          env: buildClaudeEnv(options),
+        });
+      } catch (error) {
+        if (typeof process !== "undefined") process.off("exit", cleanupSync);
+        await cleanupTempDir();
+        throw error;
+      }
+      if (child.pid !== undefined) options.onSpawn?.(child.pid);
+      return new ClaudeSession(CLAUDE_CAPABILITIES, options, child, async () => {
+        if (typeof process !== "undefined") process.off("exit", cleanupSync);
+        await cleanupTempDir();
       });
-      return new ClaudeSession(CLAUDE_CAPABILITIES, options, child);
     },
   };
 }
 
-export function buildClaudeArgs(options: ClaudeSessionOptions): string[] {
+export function buildClaudeArgs(options: ClaudeSessionOptions, mcpConfigPath?: string): string[] {
   const args = [
     "--input-format",
     "stream-json",
@@ -110,12 +165,34 @@ export function buildClaudeArgs(options: ClaudeSessionOptions): string[] {
     "stdio",
   ];
 
+  const providerOptions = asClaudeProviderOptions(options.providerOptions);
+  const textOnly = providerOptions.textOnly === true;
+
   pushOption(args, "--model", options.model);
-  pushOption(args, "--append-system-prompt", options.systemPrompt);
-  pushOption(args, "--effort", options.reasoningEffort);
+  // Text-only helpers replace Claude's large coding system prompt and disable all built-in tools,
+  // user MCP servers, skills, and CLAUDE.md settings (~15-30k input tokens saved per call).
+  if (textOnly) {
+    pushOption(args, "--system-prompt", options.systemPrompt ?? "You are a concise assistant.");
+    args.push("--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--setting-sources", "");
+  } else {
+    pushOption(args, "--append-system-prompt", options.systemPrompt);
+  }
+  // No --effort: the session applies it over the control channel, after reading
+  // its own level for subagents (ClaudeSession#applyEffort).
   pushOption(args, "--resume", options.resume);
-  if (options.mcpServers && options.mcpServers.length > 0) {
-    pushOption(args, "--mcp-config", JSON.stringify(toClaudeMcpConfig(options.mcpServers)));
+  if (options.resume !== undefined && options.fork === true) args.push("--fork-session");
+  if (providerOptions.ephemeral === true) args.push("--no-session-persistence");
+  if (!textOnly) {
+    for (const dir of additionalDirectories(options)) args.push("--add-dir", dir);
+    if (options.mcpServers && options.mcpServers.length > 0) {
+      // Prefer a private 0600 temp file so MCP tokens/env never appear in /proc/<pid>/cmdline.
+      pushOption(args, "--mcp-config", mcpConfigPath ?? JSON.stringify(toClaudeMcpConfig(options.mcpServers)));
+      // "mcp__<server>" allows every tool of that server: it asks the user itself.
+      const allowed = options.mcpServers
+        .filter((server) => server.autoApprove === true && (server.command || server.url))
+        .map((server) => `mcp__${server.name}`);
+      if (allowed.length > 0) pushOption(args, "--allowedTools", allowed.join(","));
+    }
   }
 
   const permissionMode = options.permissionMode
@@ -135,8 +212,14 @@ export function buildClaudeArgs(options: ClaudeSessionOptions): string[] {
  * that would outrank the machine's `/login` session.
  */
 export function buildClaudeEnv(options: SessionOptions): NodeJS.ProcessEnv {
-  const env = mergeEnvironment([process.env, options.env]);
   const providerOptions = asClaudeProviderOptions(options.providerOptions);
+  // Suppress startup auto-updater checks and enable MCP Tool Search deferral by default
+  // (defers unused MCP tool schemas from turn 1 even on 1M-context models); user's env still wins.
+  const defaults: NodeJS.ProcessEnv = {
+    DISABLE_AUTOUPDATER: "1",
+    ...(providerOptions.textOnly !== true ? { ENABLE_TOOL_SEARCH: "true" } : {}),
+  };
+  const env = mergeEnvironment([defaults, process.env, options.env]);
   if (providerOptions.subscriptionAuth === true || providerOptions.auth === "subscription") {
     for (const name of NON_SUBSCRIPTION_AUTH_ENV) delete env[name];
   }
@@ -146,8 +229,10 @@ export function buildClaudeEnv(options: SessionOptions): NodeJS.ProcessEnv {
 function toClaudeMcpConfig(servers: NonNullable<SessionOptions["mcpServers"]>): object {
   const mcpServers: Record<string, object> = {};
   for (const server of servers) {
+    // Claude's per-server tool-call timeout is in milliseconds.
+    const timeout = server.toolTimeoutSec !== undefined ? { timeout: Math.round(server.toolTimeoutSec * 1000) } : {};
     if (server.url) {
-      mcpServers[server.name] = { type: "http", url: server.url };
+      mcpServers[server.name] = { type: "http", url: server.url, ...timeout };
       continue;
     }
     if (!server.command) continue;
@@ -156,6 +241,7 @@ function toClaudeMcpConfig(servers: NonNullable<SessionOptions["mcpServers"]>): 
       command: server.command,
       ...(server.args !== undefined ? { args: server.args } : {}),
       ...(server.env !== undefined ? { env: server.env } : {}),
+      ...timeout,
     };
   }
   return { mcpServers };
@@ -172,7 +258,13 @@ function asClaudeProviderOptions(value: unknown): ClaudeProviderOptions {
       ? { subscriptionAuth: value["subscriptionAuth"] }
       : {}),
     ...(value["auth"] === "subscription" ? { auth: "subscription" as const } : {}),
+    ...(value["ephemeral"] === true ? { ephemeral: true } : {}),
+    ...(value["textOnly"] === true ? { textOnly: true } : {}),
   };
+}
+
+async function resolveClaudeBinary(): Promise<string | undefined> {
+  return whichFirst(["claude", ...claudeBinaryFallbacks()]);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

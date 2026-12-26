@@ -53,7 +53,9 @@ export function createTaskState(goal: string): TaskState {
 export function applyEventToTaskState(state: TaskState, event: AgentEvent): TaskState {
   switch (event.type) {
     case "turn.started":
-      if (state.status === "pending") state.status = "in_progress";
+      // A new turn is the agent working again, after a failure too; completed
+      // and failed are an orchestrator's verdicts and stay.
+      if (state.status === "pending" || state.status === "blocked") state.status = "in_progress";
       break;
     case "checklist.updated":
       // A subagent's own checklist never replaces the session's task document;
@@ -64,6 +66,9 @@ export function applyEventToTaskState(state: TaskState, event: AgentEvent): Task
       for (const change of event.changes) upsertFileChange(state.filesTouched, change);
       break;
     case "turn.failed":
+      // A queued prompt cancelled before it ran blocked nothing.
+      if (event.error.code !== "QUEUE_CANCELED") state.status = "blocked";
+      break;
     case "session.error":
       state.status = "blocked";
       break;
@@ -73,10 +78,35 @@ export function applyEventToTaskState(state: TaskState, event: AgentEvent): Task
   return state;
 }
 
+const fileChangeIndex = new WeakMap<FileChange[], { map: Map<string, FileChange>; len: number }>();
+
 function upsertFileChange(list: FileChange[], change: FileChange): void {
-  const existing = list.find((c) => c.path === change.path);
+  let existing: FileChange | undefined;
+  let index = fileChangeIndex.get(list);
+  if (index !== undefined) {
+    if (index.len !== list.length) {
+      index.map.clear();
+      for (const item of list) index.map.set(item.path, item);
+      index.len = list.length;
+    }
+    existing = index.map.get(change.path);
+  } else if (list.length >= 8) {
+    const map = new Map<string, FileChange>();
+    for (const item of list) map.set(item.path, item);
+    index = { map, len: list.length };
+    fileChangeIndex.set(list, index);
+    existing = map.get(change.path);
+  } else {
+    existing = list.find((c) => c.path === change.path);
+  }
+
   if (!existing) {
-    list.push({ ...change });
+    const copy = { ...change };
+    list.push(copy);
+    if (index !== undefined) {
+      index.map.set(copy.path, copy);
+      index.len = list.length;
+    }
     return;
   }
   // A later delete wins; create followed by modify stays create.

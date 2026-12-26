@@ -1,6 +1,6 @@
 # klein-remote/1 — wire protocol for `@klein-kit/server` and `@klein-kit/client`
 
-Status: v1, implemented by `@klein-kit/server` and `@klein-kit/client` 0.1.0.
+The 0.3 packages still use protocol version 1. This document covers the original session protocol. See the [wire types](../../packages/protocol/src/index.ts) for the complete current contract, including optional capabilities negotiated through `client.hello` or upgrade headers.
 
 ## Goals
 
@@ -12,23 +12,20 @@ Status: v1, implemented by `@klein-kit/server` and `@klein-kit/client` 0.1.0.
 - Reconnects are cheap: sequence-numbered events with bounded replay, full-snapshot
   fallback when the gap is too large.
 
-## Non-goals (v1)
+## Optional features
 
-- No PTY terminals, VCS checkpoints, file browsing.
-- No OAuth/pairing; a single bearer token. Bind to loopback by default and use SSH or
-  Tailscale to reach the server from other machines.
-- No persistence: server restart loses hosted sessions (native sessions remain
-  resumable via each provider's own `resume`).
+- [Machine operations](../../packages/protocol/src/machines.ts) cover workspace transfers, jobs and terminals. The host controls access to compute.
+- [Screen control](../../packages/protocol/src/remote.ts) uses a separate media socket on hosts that enable it.
+- [Pairing codes](../../packages/protocol/src/pair-code.ts) let a client exchange a short-lived code for credentials.
 
 ## Transport
 
-One WebSocket per client, JSON text frames, one message per frame.
+The session socket carries JSON text frames.
 
 - Endpoint: `ws://host:port/ws`. Default port **12199** (`0x2FA7` — International
   Klein Blue, `#002FA7`).
 - `GET /healthz` answers `{ "name": "klein-kit-server", "protocol": 1 }`.
-- Auth: token in `?token=` query param or `Authorization: Bearer` header. Browsers
-  can only use the query param. Failed auth closes the socket with code **4401**.
+- Send the token through the `Authorization: Bearer` header or the `klein-token.` WebSocket subprotocol. Legacy clients can use `?token=`. Failed auth closes the socket with code **4401**.
 - On accept, the server sends `{ "t": "hello", "protocol": 1, "version": "<pkg>" }`
   before anything else. Clients must reject a `protocol` they don't speak.
 - Server pings every 30 s and terminates unresponsive sockets. Idle clients may send

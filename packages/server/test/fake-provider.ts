@@ -1,5 +1,6 @@
 import { BaseSession, registerAdapter } from "@klein-kit/core";
 import type {
+  ModelInfo,
   PermissionRequest,
   PermissionResponse,
   ProviderAdapter,
@@ -10,22 +11,44 @@ import type {
 } from "@klein-kit/core";
 
 const capabilities: ProviderCapabilities = {
+  fileInput: "native",
+  imageInput: "native",
   modelDiscovery: "native",
   checklist: "native",
   permissionCallback: "native",
   permissionModes: "native",
   resume: "native",
   subagents: "none",
-  reasoningControls: "none",
+  reasoningControls: "native",
   usage: "native",
   reasoningStream: "none",
   interrupt: "native",
   mcp: "none",
-  midSessionModelChange: "none",
+  midSessionModelChange: "native",
+  steering: "emulated",
 };
 
 let sessionCounter = 0;
+
+/** Every SessionOptions / TurnOptions the fake received, newest last (tests inspect these). */
+export const seenSessionOptions: Array<SessionOptions & { resume?: string }> = [];
+export const seenTurnOptions: TurnOptions[] = [];
+/** Every prompt input the fake received, newest last. */
+export const seenInputs: UserInput[] = [];
+/** setModel calls, newest last (tests check per-turn switches don't use it). */
+export const setModelCalls: string[] = [];
+export let closedSessions = 0;
+/** How long createSession takes, like a real agent spawning; tests set it. */
+let createDelayMs = 0;
+export function setCreateDelay(ms: number): void {
+  createDelayMs = ms;
+}
 let permissionCounter = 0;
+/** Off by default: the fake reports models only when a test turns this on. */
+let modelSupport = false;
+export function setModelSupport(on: boolean): void {
+  modelSupport = on;
+}
 
 /**
  * Scripted in-process backend, registered under the "pi" id (tests only).
@@ -38,6 +61,7 @@ let permissionCounter = 0;
 export class FakeSession extends BaseSession {
   #slowTimer: ReturnType<typeof setTimeout> | undefined;
   #slowTurnId: string | undefined;
+  #askTurnId: string | undefined;
 
   constructor(options: SessionOptions & { resume?: string }) {
     super("pi", capabilities, options);
@@ -45,11 +69,9 @@ export class FakeSession extends BaseSession {
     this.emit({ type: "session.started", nativeSessionId: native, model: "fake-1" });
   }
 
-  override async listModels() {
-    return [{ id: "fake-1", displayName: "Fake One", isDefault: true }];
-  }
-
-  protected async sendNative(input: UserInput, _options: TurnOptions, turnId: string): Promise<void> {
+  protected async sendNative(input: UserInput, options: TurnOptions, turnId: string): Promise<void> {
+    seenTurnOptions.push(options);
+    seenInputs.push(input);
     const text =
       typeof input === "string"
         ? input
@@ -62,6 +84,7 @@ export class FakeSession extends BaseSession {
         title: text.slice(4).trim(),
         command: text.slice(4).trim(),
       };
+      this.#askTurnId = turnId;
       this.emit({ type: "permission.requested", request, turnId });
       return; // Turn continues in respondNative.
     }
@@ -104,11 +127,19 @@ export class FakeSession extends BaseSession {
     response: PermissionResponse,
   ): Promise<void> {
     const text = `permission ${response.behavior}`;
+    this.#askTurnId = undefined;
     this.emit({ type: "message.completed", text });
     this.completeTurn();
   }
 
   protected async interruptNative(): Promise<void> {
+    if (this.#askTurnId !== undefined) {
+      this.#askTurnId = undefined;
+      // Like Pi: nothing outlives the stopped run, so what it asked is settled with it.
+      this.withdrawPermissions();
+      this.completeTurn({ stopReason: "interrupted" });
+      return;
+    }
     if (this.#slowTimer !== undefined) {
       clearTimeout(this.#slowTimer);
       this.#slowTimer = undefined;
@@ -119,7 +150,30 @@ export class FakeSession extends BaseSession {
     }
   }
 
+  override async listModels(): Promise<ModelInfo[]> {
+    if (!modelSupport) return super.listModels();
+    return [
+      {
+        id: "fake-1",
+        displayName: "Fake 1",
+        isDefault: true,
+        reasoningEfforts: ["low", "high", "max"],
+        defaultReasoningEffort: "high",
+        supportsImages: true,
+      },
+      { id: "fake-2", displayName: "Fake 2", supportsImages: false },
+      { id: "fake-old", displayName: "Fake Old", hidden: true },
+    ];
+  }
+
+  override async setModel(model: string): Promise<void> {
+    setModelCalls.push(model);
+    if (!modelSupport) return super.setModel(model);
+    this.emit({ type: "model.changed", model });
+  }
+
   protected async closeNative(): Promise<void> {
+    closedSessions += 1;
     if (this.#slowTimer !== undefined) clearTimeout(this.#slowTimer);
   }
 
@@ -132,7 +186,11 @@ const adapter: ProviderAdapter = {
   id: "pi",
   capabilities,
   detect: async () => ({ provider: "pi", installed: true, version: "fake" }),
-  createSession: async (options) => new FakeSession(options),
+  createSession: async (options) => {
+    seenSessionOptions.push(options);
+    if (createDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, createDelayMs));
+    return new FakeSession(options);
+  },
 };
 
 /** Override the built-in "pi" adapter with the scripted fake. */

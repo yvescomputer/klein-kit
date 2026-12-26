@@ -1,6 +1,6 @@
 {
   "name": "@klein-kit/protocol",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Wire types and constants for klein-remote/1, the protocol between @klein-kit/server and @klein-kit/client.",
   "license": "MIT",
   "author": "Yves Computer Company",
@@ -26,7 +26,7 @@
     "@klein-kit/orchestrate": "workspace:^"
   },
   "devDependencies": {
-    "typescript": "^5.7.3",
+    "typescript": "^7.1.2",
     "@types/node": "^22.10.0"
   },
   "engines": {

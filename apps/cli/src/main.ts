@@ -525,7 +525,7 @@ Usage:
   pnpm cli -- serve [--port <n>] [--host <addr>] [--token <secret>]
 
 Options:
-  -p, --provider <id>  codex | claude | opencode | cursor | pi
+  -p, --provider <id>  codex | claude | opencode | cursor | pi | antigravity
   -C, --cwd <path>     agent working directory (default: current directory)
   -m, --mode <mode>    read-only | ask | accept-edits | full-auto
       --model <name>   provider-specific model name

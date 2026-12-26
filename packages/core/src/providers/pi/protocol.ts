@@ -6,7 +6,7 @@ import type { StopReason, Usage } from "../../types/session.js";
 export type PiRecord = Record<string, unknown>;
 
 export type PiNormalizedEvent =
-  | { type: "session.started"; nativeSessionId?: string; model?: string; mode?: string; raw: unknown }
+  | { type: "session.started"; nativeSessionId?: string; model?: string; raw: unknown }
   | { type: "session.error"; error: { message: string }; raw: unknown }
   | { type: "message.delta"; text: string; raw: unknown }
   | { type: "message.completed"; text: string; raw: unknown }
@@ -25,7 +25,7 @@ export type PiNormalizedEvent =
   | { type: "permission.requested"; request: PermissionRequest; raw: unknown }
   | { type: "usage.updated"; usage: Usage; raw: unknown }
   | { type: "model.changed"; model: string; raw: unknown }
-  | { type: "mode.changed"; mode: string; raw: unknown }
+  | { type: "effort.changed"; effort: string; raw: unknown }
   | { type: "notice"; level: "info" | "warning" | "error"; message: string; raw: unknown }
   | { type: "unknown"; nativeType?: string; raw: unknown };
 
@@ -65,49 +65,77 @@ export function createPiTranslationState(): PiTranslationState {
   };
 }
 
-/** Strict LF-only framing. Node readline is not valid for Pi's RPC protocol. */
+/**
+ * Strict LF-only framing. Node readline is not valid for Pi's RPC protocol.
+ * Self-contained O(N) chunk-array splitter: `apps/klein` unpacks only
+ * `dist/providers/pi/*.js` outside app.asar, so this module must not carry
+ * runtime imports to sibling internal directories.
+ */
 export class PiJsonLineDecoder {
   readonly #decoder = new StringDecoder("utf8");
-  #buffer = "";
+  readonly #parts: string[] = [];
 
   push(chunk: Uint8Array): string[] {
-    this.#buffer += this.#decoder.write(chunk);
-    return this.#takeLines();
+    return this.#collect(this.#decoder.write(chunk));
   }
 
   end(chunk?: Uint8Array): string[] {
-    if (chunk) this.#buffer += this.#decoder.end(chunk);
-    else this.#buffer += this.#decoder.end();
-    const lines = this.#takeLines();
-    if (this.#buffer.length > 0) {
-      lines.push(stripCarriageReturn(this.#buffer));
-      this.#buffer = "";
+    const tail = chunk ? this.#decoder.end(chunk) : this.#decoder.end();
+    const lines = this.#collect(tail);
+    if (this.#parts.length > 0) {
+      const rest = this.#parts.length === 1 ? this.#parts[0]! : this.#parts.join("");
+      this.#parts.length = 0;
+      if (rest.length > 0) {
+        lines.push(rest.endsWith("\r") ? rest.slice(0, -1) : rest);
+      }
     }
     return lines;
   }
 
-  #takeLines(): string[] {
+  #collect(chunk: string): string[] {
     const lines: string[] = [];
-    let newline = this.#buffer.indexOf("\n");
-    while (newline !== -1) {
-      lines.push(stripCarriageReturn(this.#buffer.slice(0, newline)));
-      this.#buffer = this.#buffer.slice(newline + 1);
-      newline = this.#buffer.indexOf("\n");
+    if (chunk.length === 0) return lines;
+    let nl = chunk.indexOf("\n");
+    if (nl < 0) {
+      this.#parts.push(chunk);
+      return lines;
+    }
+
+    if (this.#parts.length > 0) {
+      if (nl > 0) this.#parts.push(chunk.slice(0, nl));
+      const first = this.#parts.length === 1 ? this.#parts[0]! : this.#parts.join("");
+      this.#parts.length = 0;
+      lines.push(first.endsWith("\r") ? first.slice(0, -1) : first);
+    } else {
+      const end = nl > 0 && chunk.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+      lines.push(chunk.slice(0, end));
+    }
+
+    let start = nl + 1;
+    while ((nl = chunk.indexOf("\n", start)) >= 0) {
+      const end = nl > start && chunk.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+      lines.push(chunk.slice(start, end));
+      start = nl + 1;
+    }
+
+    if (start < chunk.length) {
+      this.#parts.push(chunk.slice(start));
     }
     return lines;
   }
 }
 
-function stripCarriageReturn(line: string): string {
-  return line.endsWith("\r") ? line.slice(0, -1) : line;
-}
+const PI_SHELL_TOOLS = new Set(["bash", "shell", "exec", "execute"]);
+const PI_READ_TOOLS = new Set(["read", "read_file", "cat"]);
+const PI_EDIT_TOOLS = new Set(["edit", "write", "apply_patch", "patch"]);
+const PI_SEARCH_TOOLS = new Set(["grep", "find", "ls", "search", "rg", "glob", "tool_search"]);
 
 export function classifyPiTool(name: string): ToolInvocation["kind"] {
   const normalized = name.toLowerCase();
-  if (["bash", "shell", "exec", "execute"].includes(normalized)) return "shell";
-  if (["read", "read_file", "cat"].includes(normalized)) return "file_read";
-  if (["edit", "write", "apply_patch", "patch"].includes(normalized)) return "file_edit";
-  if (["grep", "find", "ls", "search", "rg", "glob"].includes(normalized)) return "search";
+  if (PI_SHELL_TOOLS.has(normalized)) return "shell";
+  if (PI_READ_TOOLS.has(normalized)) return "file_read";
+  if (PI_EDIT_TOOLS.has(normalized)) return "file_edit";
+  if (PI_SEARCH_TOOLS.has(normalized)) return "search";
   if (normalized.includes("web") || normalized.includes("fetch")) return "web";
   if (normalized.includes("mcp")) return "mcp";
   if (normalized.includes("task") || normalized.includes("agent")) return "task";
@@ -148,6 +176,13 @@ export function translatePiRecord(
       recordStop(state, stopReasonFromMessage(recordValue(raw["message"])));
       return [unknown(raw, type)];
     case "agent_end": {
+      // An automatic retry or overflow recovery follows; the turn is not over,
+      // and its failure is not final. The retry's own agent_end settles it.
+      if (raw["willRetry"] === true) {
+        state.pendingStopReason = undefined;
+        state.pendingError = undefined;
+        return [unknown(raw, "agent_end.will_retry")];
+      }
       recordStop(state, stopReasonFromMessage(lastAssistantMessage(raw["messages"])));
       const stopReason = state.pendingStopReason;
       const error = state.pendingError;
@@ -157,6 +192,10 @@ export function translatePiRecord(
         return [{ kind: "fail", message: error ?? "Pi turn failed", raw }];
       }
       return [{ kind: "complete", ...(stopReason ? { stopReason } : {}), raw }];
+    }
+    case "thinking_level_changed": {
+      const level = stringValue(raw["level"]);
+      return level ? [event({ type: "effort.changed", effort: level, raw })] : [unknown(raw, type)];
     }
     case "extension_ui_request":
       return translateExtensionUiRequest(raw);
@@ -207,15 +246,9 @@ export function translatePiRecord(
 }
 
 function translateResponse(raw: PiRecord, state: PiTranslationState): PiTranslation[] {
-  if (raw["success"] === false) {
-    return [
-      event({
-        type: "session.error",
-        error: { message: stringValue(raw["error"]) ?? "Pi rejected an RPC command" },
-        raw,
-      }),
-    ];
-  }
+  // The command's sender hears of the rejection (a prompt's fails its turn),
+  // so it isn't an event as well; the session reports one nobody sent.
+  if (raw["success"] === false) return [unknown(raw, "response.rejected")];
   const command = stringValue(raw["command"]);
   const data = recordValue(raw["data"]);
   if (command === "get_state" && data) {
@@ -230,7 +263,7 @@ function translateResponse(raw: PiRecord, state: PiTranslationState): PiTranslat
     return [event({ type: "usage.updated", usage: { ...state.usage }, raw })];
   }
   // `set_model` answers with the resolved Model; `set_thinking_level` answers with
-  // no data at all, so the session emits `mode.changed` from the requested level.
+  // no data at all, so the session emits `effort.changed` from the requested level.
   if (command === "set_model" && data) {
     rememberModel(state, data);
     const model = modelLabel(data);
@@ -255,12 +288,11 @@ function modelLabel(model: PiRecord | undefined): string | undefined {
 function sessionStarted(data: PiRecord, raw: unknown): PiNormalizedEvent {
   const displayModel = modelLabel(recordValue(data["model"]));
   const nativeSessionId = stringValue(data["sessionId"]) ?? stringValue(data["id"]);
-  const mode = stringValue(data["thinkingLevel"]);
+  // thinkingLevel is a reasoning level, not a permission mode; it stays in raw.
   return {
     type: "session.started",
     ...(nativeSessionId ? { nativeSessionId } : {}),
     ...(displayModel ? { model: displayModel } : {}),
-    ...(mode ? { mode } : {}),
     raw,
   };
 }
@@ -296,12 +328,9 @@ function translateMessageUpdate(raw: PiRecord, state: PiTranslationState): PiTra
       state.pendingError = stringValue(recordValue(update["error"])?.["errorMessage"])
         ?? stringValue(recordValue(raw["message"])?.["errorMessage"])
         ?? `Pi generation ${reason ?? "failed"}`;
-      return [event({
-        type: "notice",
-        level: aborted ? "warning" : "error",
-        message: state.pendingError,
-        raw,
-      })];
+      // A failure is reported once, by the turn it fails (or the retry that follows it).
+      if (!aborted) return [unknown(raw, `message_update.${updateType}`)];
+      return [event({ type: "notice", level: "warning", message: state.pendingError, raw })];
     }
     case "done":
       recordStop(state, stopReason(stringValue(update["reason"])));

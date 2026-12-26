@@ -1,5 +1,5 @@
 /** Identifiers for the coding-agent backends klein-kit can drive. */
-export type ProviderId = "codex" | "claude" | "opencode" | "cursor" | "pi";
+export type ProviderId = "codex" | "claude" | "opencode" | "cursor" | "pi" | "antigravity";
 
 export const PROVIDER_IDS: readonly ProviderId[] = [
   "codex",
@@ -7,6 +7,7 @@ export const PROVIDER_IDS: readonly ProviderId[] = [
   "opencode",
   "cursor",
   "pi",
+  "antigravity",
 ];
 
 /** Result of probing the local machine for a provider. */
@@ -53,6 +54,11 @@ export interface ProviderCapabilities {
   permissionModes: Support;
   /** Resuming a persisted session by id. */
   resume: Support;
+  /**
+   * Resuming as a new session: a copy of a persisted one's history that
+   * goes its own way, leaving the original as it was. Absent means "none".
+   */
+  fork?: Support;
   /** Spawning subagents within a session. */
   subagents: Support;
   /** Reasoning-effort / thinking controls. */
@@ -67,6 +73,12 @@ export interface ProviderCapabilities {
   mcp: Support;
   /** Changing model mid-session. */
   midSessionModelChange: Support;
+  /**
+   * Steering a queued prompt into the running turn: "native" means the agent
+   * reads it at its next step, "emulated" that the running turn stops and
+   * the prompt starts next. Left out by older servers; read that as "emulated".
+   */
+  steering?: Support;
 }
 
 /** A model the active provider account/install can select. */
@@ -83,6 +95,12 @@ export interface ModelInfo {
   hidden?: boolean;
   status?: "active" | "alpha" | "beta" | "deprecated";
   reasoningEfforts?: string[];
+  /** The effort the model runs at when none is set, where the agent says. */
+  defaultReasoningEffort?: string;
+  /** Absent when the provider does not report speed tiers. */
+  supportsFastMode?: boolean;
+  /** Fast mode from the provider's configuration or model default. */
+  defaultFastMode?: boolean;
   contextWindow?: number;
   supportsImages?: boolean;
 }

@@ -65,14 +65,23 @@ export async function runSubagent(options: SubagentOptions): Promise<SubagentRes
     const result: TurnResult = await session.prompt(
       `${context}Your task: ${options.task}\n\nWhen done, summarize what you did and anything the parent task must know.`,
     );
-    const state = structuredClone(session.taskState) as TaskState;
-    if (state.goal === "") state.goal = options.task;
+    const src = session.taskState;
+    const hasState = src.checklist.length > 0 || src.filesTouched.length > 0;
+    const taskState: TaskState = hasState
+      ? {
+          goal: src.goal === "" ? options.task : src.goal,
+          status: src.status,
+          checklist: src.checklist.map((item) => ({ ...item })),
+          decisions: [...src.decisions],
+          openQuestions: [...src.openQuestions],
+          filesTouched: src.filesTouched.map((change) => ({ ...change })),
+          history: src.history.map((entry) => ({ ...entry })),
+        }
+      : createTaskState(options.task);
     return {
       provider: options.provider,
       result,
-      taskState: state.checklist.length || state.filesTouched.length
-        ? state
-        : createTaskState(options.task),
+      taskState,
       ...(session.nativeSessionId !== undefined
         ? { nativeSessionId: session.nativeSessionId }
         : {}),

@@ -26,8 +26,10 @@ await restored.prompt("continue where you left off");
 
 `ResumeSessionOptions` is `SessionOptions` plus `provider` and `sessionId` — you can change model, permission mode, or handlers on resume.
 
+To branch from an existing session, pass `fork: true` when `session.capabilities.fork === "native"`. Unsupported adapters throw `CapabilityUnsupportedError`.
+
 Notes:
 
 - `nativeSessionId` is `undefined` until the backend reports it — it arrives with the `session.started` event.
-- Resume is **native on all five providers** (see [Providers](/docs/providers)).
+- Resume is **native on all six providers** (see [Providers](/docs/providers)).
 - Cross-agent continuity is different from resume: no provider can read another's session. For that, Klein Kit carries a [task document](/docs/task-document) across handoffs.

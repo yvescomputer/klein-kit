@@ -10,7 +10,7 @@ icon: MessagesSquare
 import { createAgent } from "@klein-kit/core";
 
 const session = await createAgent({
-  provider: "claude",        // "codex" | "claude" | "opencode" | "cursor" | "pi"
+  provider: "claude",        // "codex" | "claude" | "opencode" | "cursor" | "pi" | "antigravity"
   cwd: "/path/to/repo",      // defaults to process.cwd()
   model: "opus",             // optional, provider-native model name
   permissionMode: "ask",

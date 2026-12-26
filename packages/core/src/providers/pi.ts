@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { ProviderAdapter } from "../adapter.js";
 import type { ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import { ProtocolError, ProviderNotInstalledError } from "../errors.js";
-import { piAgentDirectory } from "../internal/platform.js";
+import { asarUnpackedPath, piAgentDirectory } from "../internal/platform.js";
 import { probe, which } from "../internal/which.js";
 import { PiSession } from "./pi/session.js";
 
@@ -21,8 +21,10 @@ export const PI_CAPABILITIES: ProviderCapabilities = {
   usage: "native",
   reasoningStream: "native",
   interrupt: "native",
-  mcp: "none",
+  mcp: "native",
   midSessionModelChange: "native",
+  // Stops the running turn and sends the steered prompt next.
+  steering: "emulated",
 };
 
 export function createPiAdapter(): ProviderAdapter {
@@ -55,9 +57,10 @@ export function createPiAdapter(): ProviderAdapter {
           "install @earendil-works/pi-coding-agent and ensure pi is on PATH",
         );
       }
-      const permissionExtensionPath = fileURLToPath(
+      // Pi runs the gate itself, so in a packaged app it needs the unpacked copy.
+      const permissionExtensionPath = asarUnpackedPath(fileURLToPath(
         new URL("./pi/permission-gate.js", import.meta.url),
-      );
+      ));
       if (!(await isFile(permissionExtensionPath))) {
         throw new ProtocolError(
           "pi",
@@ -101,7 +104,9 @@ async function inspectPiAuth(): Promise<AuthInspection> {
   let stored: boolean;
   try {
     const metadata = await stat(authPath);
-    stored = metadata.isFile() && metadata.size > 0;
+    // Pi writes `{}` when nothing is logged in; no real credential entry fits in
+    // a few bytes, so size alone tells an empty store apart without reading it.
+    stored = metadata.isFile() && metadata.size > EMPTY_STORE_MAX_BYTES;
   } catch (error) {
     if (errorCode(error) !== "ENOENT") {
       return {
@@ -125,6 +130,9 @@ async function inspectPiAuth(): Promise<AuthInspection> {
   };
 }
 
+/** `{}`, optionally with whitespace or a trailing newline. */
+const EMPTY_STORE_MAX_BYTES = 4;
+
 /**
  * The common slice of the ~30 provider keys `pi --help` documents. Checked for
  * presence only, so a partial list under-reports but never mis-reports.
@@ -141,9 +149,14 @@ const PROVIDER_KEY_VARS = [
   "XAI_API_KEY",
 ];
 
+const verifiedFiles = new Set<string>();
+
 async function isFile(path: string): Promise<boolean> {
+  if (verifiedFiles.has(path)) return true;
   try {
-    return (await stat(path)).isFile();
+    const ok = (await stat(path)).isFile();
+    if (ok) verifiedFiles.add(path);
+    return ok;
   } catch {
     return false;
   }

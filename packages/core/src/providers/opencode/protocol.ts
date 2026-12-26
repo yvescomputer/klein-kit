@@ -2,10 +2,11 @@ import type { AgentEvent, ChecklistItem, FileChange, SubagentInfo, ToolKind } fr
 import type {
   PermissionKind,
   PermissionMode,
+  PermissionQuestion,
   PermissionRequest,
   PermissionResponse,
 } from "../../types/permissions.js";
-import type { StopReason, Usage } from "../../types/session.js";
+import type { StopReason } from "../../types/session.js";
 
 type WithoutEnvelope<T> = T extends unknown
   ? Omit<T, "provider" | "sessionId" | "timestamp" | "turnId">
@@ -31,6 +32,32 @@ export interface OpencodeTranslatorState {
   readonly children: Map<string, SubagentInfo>;
   readonly completedChildren: Set<string>;
   readonly seenPermissions: Set<string>;
+  readonly seenQuestions: Set<string>;
+  /** Role per message id, from `message.updated`: user text parts are not replies. */
+  readonly messageRoles: Map<string, string>;
+  /** Edit tools in flight, the root's or a subagent's; their `file.edited` echo is reported by the tool part. */
+  readonly runningEditTools: Set<string>;
+  /** Each subagent's latest finished reply, which becomes its card's summary. */
+  readonly childReplies: Map<string, string>;
+  /** Last usage total emitted, so a new zero-token message does not re-announce it. */
+  lastUsage: UsageSnapshot | undefined;
+  /**
+   * The run has already ended the turn. OpenCode reports one failure (or a
+   * Stop) twice, as `session.error` and on the message, and then goes idle;
+   * those trailers must not end the next queued turn too. Cleared once the
+   * next prompt is under way.
+   */
+  turnSettled: boolean;
+  /** The failure that settled the turn, so its second report is recognized. */
+  settledError: string | undefined;
+  /**
+   * A prompt was posted and its run has not shown up yet. A run that fails
+   * before storing the user message reports only a `session.error`, which
+   * must fail this turn rather than pass for the last run's trailer.
+   */
+  awaitingRun: boolean;
+  /** The newest prompt's message id: an error on a reply to an older one is stale. */
+  latestPrompt: string | undefined;
 }
 
 export interface OpencodeTranslation {
@@ -38,6 +65,14 @@ export interface OpencodeTranslation {
   turn?:
     | { kind: "complete"; stopReason?: StopReason; raw: unknown }
     | { kind: "fail"; message: string; raw: unknown };
+  /** A request OpenCode no longer waits on, and how it was settled. */
+  settled?: {
+    requestId: string;
+    behavior: "allow" | "deny";
+    answers?: Record<string, string[]>;
+    /** How long a permission's allow lasts: "always" holds for the whole chat. */
+    scope?: "once" | "session";
+  };
 }
 
 export interface OpencodeModel {
@@ -63,6 +98,15 @@ export function createOpencodeTranslatorState(rootSessionId: string): OpencodeTr
     children: new Map(),
     completedChildren: new Set(),
     seenPermissions: new Set(),
+    seenQuestions: new Set(),
+    messageRoles: new Map(),
+    runningEditTools: new Set(),
+    childReplies: new Map(),
+    lastUsage: undefined,
+    turnSettled: false,
+    settledError: undefined,
+    awaitingRun: false,
+    latestPrompt: undefined,
   };
 }
 
@@ -85,6 +129,8 @@ export function arbitrateOpencodePermission(
   mode: PermissionMode,
   kind: PermissionKind,
 ): "allow" | "deny" | undefined {
+  // Only the user can answer a question, whatever the mode.
+  if (kind === "question") return undefined;
   if (mode === "full-auto") return "allow";
   if (mode === "read-only" && (kind === "shell" || kind === "file_edit")) return "deny";
   if (mode === "accept-edits" && kind === "file_edit") return "allow";
@@ -115,6 +161,122 @@ export function opencodePermissionResponseRequest(
   };
 }
 
+interface OpencodeQuestionReply {
+  path: string;
+  body?: { answers: string[][] };
+}
+
+/**
+ * A question is answered on its own route: the picked labels per question, in
+ * the order asked, or a rejection, which the model sees as the user declining.
+ */
+export function opencodeQuestionResponseRequest(
+  request: PermissionRequest,
+  response: PermissionResponse,
+): OpencodeQuestionReply {
+  const id = encodeURIComponent(request.id);
+  if (response.behavior === "deny") return { path: `/question/${id}/reject` };
+  return {
+    path: `/question/${id}/reply`,
+    body: { answers: (request.questions ?? []).map((question) => response.answers?.[question.id] ?? []) },
+  };
+}
+
+/**
+ * Zero-quadratic stateful SSE frame decoder. Scans only newly arriving bytes
+ * and accumulates incomplete lines in a chunk array so multi-megabyte SSE
+ * payloads arriving in small chunks stay strictly O(N).
+ */
+export class SseFrameDecoder {
+  readonly #lineParts: string[] = [];
+  readonly #dataLines: string[] = [];
+  #pendingCr = false;
+
+  push(chunk: string): string[] {
+    const frames: string[] = [];
+    if (chunk.length === 0) return frames;
+
+    let pos = 0;
+    if (this.#pendingCr) {
+      this.#pendingCr = false;
+      this.#finishLine(frames);
+      if (chunk.charCodeAt(0) === 10) pos = 1;
+    }
+
+    const trailingCr = chunk.length > pos && chunk.charCodeAt(chunk.length - 1) === 13;
+    const limit = trailingCr ? chunk.length - 1 : chunk.length;
+
+    // Fast path: no CR in this chunk (standard LF-delimited SSE).
+    if (chunk.indexOf("\r", pos) < 0 || chunk.indexOf("\r", pos) >= limit) {
+      let nl = chunk.indexOf("\n", pos);
+      while (nl >= 0 && nl < limit) {
+        this.#consumeSegment(chunk, pos, nl, frames);
+        pos = nl + 1;
+        nl = chunk.indexOf("\n", pos);
+      }
+      if (pos < limit) {
+        this.#lineParts.push(pos === 0 && limit === chunk.length ? chunk : chunk.slice(pos, limit));
+      }
+    } else {
+      let start = pos;
+      for (let i = pos; i < limit; i++) {
+        const code = chunk.charCodeAt(i);
+        if (code === 10) {
+          this.#consumeSegment(chunk, start, i, frames);
+          start = i + 1;
+        } else if (code === 13) {
+          this.#consumeSegment(chunk, start, i, frames);
+          if (i + 1 < limit && chunk.charCodeAt(i + 1) === 10) i++;
+          start = i + 1;
+        }
+      }
+      if (start < limit) {
+        this.#lineParts.push(chunk.slice(start, limit));
+      }
+    }
+
+    if (trailingCr) this.#pendingCr = true;
+    return frames;
+  }
+
+  #consumeSegment(chunk: string, start: number, end: number, frames: string[]): void {
+    if (this.#lineParts.length === 0) {
+      if (start === end) {
+        this.#emitFrame(frames);
+      } else {
+        this.#handleLine(chunk.slice(start, end));
+      }
+      return;
+    }
+    if (end > start) this.#lineParts.push(chunk.slice(start, end));
+    this.#finishLine(frames);
+  }
+
+  #finishLine(frames: string[]): void {
+    if (this.#lineParts.length === 0) {
+      this.#emitFrame(frames);
+      return;
+    }
+    const line = this.#lineParts.length === 1 ? this.#lineParts[0]! : this.#lineParts.join("");
+    this.#lineParts.length = 0;
+    if (line.length === 0) this.#emitFrame(frames);
+    else this.#handleLine(line);
+  }
+
+  #handleLine(line: string): void {
+    if (line.startsWith("data:")) {
+      this.#dataLines.push(line.charCodeAt(5) === 32 ? line.slice(6) : line.slice(5));
+    }
+  }
+
+  #emitFrame(frames: string[]): void {
+    if (this.#dataLines.length === 0) return;
+    const payload = this.#dataLines.length === 1 ? this.#dataLines[0]! : this.#dataLines.join("\n");
+    this.#dataLines.length = 0;
+    if (payload) frames.push(payload);
+  }
+}
+
 /**
  * Split accumulated SSE bytes into complete frames' `data` payloads, returning
  * the unconsumed tail. OpenCode sends bare `data:` lines with no `event:` or
@@ -126,19 +288,55 @@ export function splitSseFrames(pending: string): { data: string[]; rest: string 
   // newline and falsely end the frame.
   const trailingCarriageReturn = pending.endsWith("\r");
   const complete = trailingCarriageReturn ? pending.slice(0, -1) : pending;
-  const normalized = complete.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
-  const frames = normalized.split("\n\n");
-  const rest = `${frames.pop() ?? ""}${trailingCarriageReturn ? "\r" : ""}`;
-  const data: string[] = [];
-  for (const frame of frames) {
-    const payload = frame
-      .split("\n")
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => (line.startsWith("data: ") ? line.slice(6) : line.slice(5)))
-      .join("\n");
-    if (payload) data.push(payload);
+  const normalized = complete.includes("\r")
+    ? complete.replaceAll("\r\n", "\n").replaceAll("\r", "\n")
+    : complete;
+
+  let sep = normalized.indexOf("\n\n");
+  if (sep < 0) {
+    return { data: [], rest: trailingCarriageReturn ? `${normalized}\r` : normalized };
   }
-  return { data, rest };
+
+  const data: string[] = [];
+  let start = 0;
+  while (sep >= 0) {
+    const payload = extractSseData(normalized, start, sep);
+    if (payload) data.push(payload);
+    start = sep + 2;
+    sep = normalized.indexOf("\n\n", start);
+  }
+  const tail = start < normalized.length ? normalized.slice(start) : "";
+  return { data, rest: trailingCarriageReturn ? `${tail}\r` : tail };
+}
+
+function extractSseData(text: string, frameStart: number, frameEnd: number): string {
+  let lineStart = frameStart;
+  let first: string | undefined;
+  let parts: string[] | undefined;
+  while (lineStart <= frameEnd) {
+    let lineEnd = text.indexOf("\n", lineStart);
+    if (lineEnd < 0 || lineEnd > frameEnd) lineEnd = frameEnd;
+    if (
+      lineEnd - lineStart >= 5
+      && text.charCodeAt(lineStart) === 100 // 'd'
+      && text.startsWith("data:", lineStart)
+    ) {
+      const valueStart = lineEnd - lineStart >= 6 && text.charCodeAt(lineStart + 5) === 32
+        ? lineStart + 6
+        : lineStart + 5;
+      const value = text.slice(valueStart, lineEnd);
+      if (first === undefined) {
+        first = value;
+      } else {
+        if (parts === undefined) parts = [first];
+        parts.push(value);
+      }
+    }
+    if (lineEnd === frameEnd) break;
+    lineStart = lineEnd + 1;
+  }
+  if (parts !== undefined) return parts.join("\n");
+  return first ?? "";
 }
 
 /** The server's readiness line on stdout; the port is chosen by the OS (`--port=0`). */
@@ -175,13 +373,30 @@ export function translateOpencodePermissions(
   return { events };
 }
 
+/** `GET /question` after an SSE reconnect, for the same reason as permissions. */
+export function translateOpencodeQuestions(
+  raw: unknown,
+  state: OpencodeTranslatorState,
+): OpencodeTranslation {
+  if (!Array.isArray(raw)) return { events: [] };
+  const events: TranslatedOpencodeEvent[] = [];
+  for (const entry of raw) {
+    if (isRecord(entry)) events.push(...translateQuestion(entry, entry, state));
+  }
+  return { events };
+}
+
+const OPENCODE_EDIT_TOOLS = new Set(["edit", "write", "patch", "apply_patch"]);
+const OPENCODE_SEARCH_TOOLS = new Set(["grep", "glob", "codesearch"]);
+const OPENCODE_WEB_TOOLS = new Set(["webfetch", "websearch"]);
+
 export function classifyOpencodeTool(name: string): ToolKind {
   const normalized = name.toLowerCase();
   if (normalized === "bash") return "shell";
-  if (["edit", "write", "patch", "apply_patch"].includes(normalized)) return "file_edit";
+  if (OPENCODE_EDIT_TOOLS.has(normalized)) return "file_edit";
   if (normalized === "read") return "file_read";
-  if (["grep", "glob", "codesearch"].includes(normalized)) return "search";
-  if (["webfetch", "websearch"].includes(normalized)) return "web";
+  if (OPENCODE_SEARCH_TOOLS.has(normalized)) return "search";
+  if (OPENCODE_WEB_TOOLS.has(normalized)) return "web";
   if (normalized === "task") return "task";
   if (normalized.startsWith("mcp")) return "mcp";
   return "other";
@@ -211,21 +426,35 @@ function translateKnownEvent(
   state: OpencodeTranslatorState,
 ): OpencodeTranslation {
   switch (nativeType) {
+    // A subagent's activity fills its card; a session we never saw start (a
+    // subagent's own subagent) stays out, as does its usage.
     case "message.part.updated": {
       const part = properties["part"];
       if (hasDifferentSession(part, state.rootSessionId)) {
-        return { events: [{ type: "unknown", nativeType: "child.message.part.updated", raw }] };
+        const child = childSession(part, state);
+        if (child === undefined) {
+          return { events: [{ type: "unknown", nativeType: "child.message.part.updated", raw }] };
+        }
+        return { events: scoped(translatePart(part, raw, state, child), child) };
       }
       return { events: translatePart(properties["part"], raw, state) };
     }
     case "message.part.delta":
       if (hasDifferentSession(properties, state.rootSessionId)) {
-        return { events: [{ type: "unknown", nativeType: "child.message.part.delta", raw }] };
+        const child = childSession(properties, state);
+        if (child === undefined) {
+          return { events: [{ type: "unknown", nativeType: "child.message.part.delta", raw }] };
+        }
+        return { events: scoped(translatePartDelta(properties, raw, state), child) };
       }
       return { events: translatePartDelta(properties, raw, state) };
     case "message.updated": {
       const info = properties["info"];
       if (hasDifferentSession(info, state.rootSessionId)) {
+        // Only the role: it keeps the subagent's prompt out of its replies.
+        const id = isRecord(info) ? stringValue(info["id"]) : undefined;
+        const role = isRecord(info) ? stringValue(info["role"]) : undefined;
+        if (id && role) state.messageRoles.set(id, role);
         return { events: [{ type: "unknown", nativeType: "child.message.updated", raw }] };
       }
       return translateMessageInfo(properties["info"], raw, state);
@@ -234,6 +463,38 @@ function translateKnownEvent(
     // unanswered blocks the tool call — and with it the whole turn.
     case "permission.asked":
       return { events: translatePermission(properties, raw, state) };
+    case "question.asked":
+    case "question.v2.asked":
+      return { events: translateQuestion(properties, raw, state) };
+    // Answered, by us or another client attached to the server, or dropped.
+    // Ours is settled already; any other request's card has nobody waiting.
+    case "permission.replied":
+    case "question.replied":
+    case "question.v2.replied":
+    case "question.rejected":
+    case "question.v2.rejected": {
+      const requestId = stringValue(properties["requestID"]);
+      if (!requestId) return { events: [] };
+      const rejected = nativeType.endsWith(".rejected") || properties["reply"] === "reject";
+      // Answers come back in the order asked, which is how the questions are keyed.
+      const answers = Array.isArray(properties["answers"])
+        ? Object.fromEntries(properties["answers"].map((picks, index) => [String(index), stringArray(picks)]))
+        : undefined;
+      const scope = nativeType === "permission.replied" && !rejected
+        ? (properties["reply"] === "always" ? "session" : "once")
+        : undefined;
+      return {
+        events: [],
+        settled: {
+          requestId,
+          behavior: rejected ? "deny" : "allow",
+          ...(answers !== undefined ? { answers } : {}),
+          ...(scope !== undefined ? { scope } : {}),
+        },
+      };
+    }
+    case "session.status":
+      return { events: translateSessionStatus(properties, raw, state) };
     case "todo.updated":
       if (hasDifferentSession(properties, state.rootSessionId)) {
         return { events: [{ type: "unknown", nativeType: "todo.updated", raw }] };
@@ -253,9 +514,13 @@ function translateKnownEvent(
       return { events: translateFileDiffs(properties["diff"], raw, nativeType) };
     case "file.edited": {
       const file = properties["file"];
-      return typeof file === "string"
-        ? { events: [{ type: "file.changed", changes: [{ path: file, kind: "modify" }], raw }] }
-        : { events: [{ type: "unknown", nativeType, raw }] };
+      // The root session's own edit tool reports this change (with its diff)
+      // when it completes; only edits nothing else reports — a subagent's —
+      // surface from here, or the turn would list the file twice.
+      if (typeof file !== "string" || state.runningEditTools.size > 0) {
+        return { events: [{ type: "unknown", nativeType, raw }] };
+      }
+      return { events: [{ type: "file.changed", changes: [{ path: file, kind: "modify" }], raw }] };
     }
     default:
       return { events: [{ type: "unknown", nativeType, raw }] };
@@ -266,6 +531,7 @@ function translatePart(
   value: unknown,
   raw: unknown,
   state: OpencodeTranslatorState,
+  child?: string,
 ): TranslatedOpencodeEvent[] {
   if (!isRecord(value) || typeof value["type"] !== "string") {
     return [{ type: "unknown", nativeType: "message.part.updated", raw }];
@@ -275,9 +541,20 @@ function translatePart(
   const partId = stringValue(part["id"]);
   if (partId) state.partTypes.set(partId, partType);
 
+  // OpenCode streams the user's own prompt as a text part too; it is not a reply.
+  const messageId = stringValue(part["messageID"]);
+  if (messageId && state.messageRoles.get(messageId) === "user") {
+    return [{ type: "unknown", nativeType: `user.part.${partType}`, raw }];
+  }
+
   switch (partType) {
-    case "text":
-      return translateTextPart(part, partId, raw, state, false);
+    case "text": {
+      const events = translateTextPart(part, partId, raw, state, false);
+      for (const event of events) {
+        if (child !== undefined && event.type === "message.completed") state.childReplies.set(child, event.text);
+      }
+      return events;
+    }
     case "reasoning":
       return translateTextPart(part, partId, raw, state, true);
     case "tool":
@@ -366,6 +643,10 @@ function translateToolPart(
     translatorState.startedTools.add(callId);
     events.push({ type: "tool.started", tool, raw });
   };
+  if (kind === "file_edit") {
+    if (status === "pending" || status === "running") translatorState.runningEditTools.add(callId);
+    else translatorState.runningEditTools.delete(callId);
+  }
 
   if (status === "pending" || status === "running") {
     // `pending` always carries an empty input; the first `running` frame is
@@ -396,6 +677,12 @@ function translateToolPart(
 
   if (status === "error") {
     started();
+    // The error is all a failed tool has to say; it follows whatever output streamed.
+    const error = stringValue(toolState["error"]);
+    if (error) {
+      const chunk = translatorState.toolOutputs.get(callId) ? `\n${error}` : error;
+      events.push({ type: "tool.output", toolId: callId, chunk, raw });
+    }
     events.push({ type: "tool.completed", toolId: callId, outcome: "error", result: toolState, raw });
     return events;
   }
@@ -421,7 +708,15 @@ function translateMessageInfo(
   state: OpencodeTranslatorState,
 ): OpencodeTranslation {
   if (!isRecord(value)) return { events: [{ type: "unknown", nativeType: "message.updated", raw }] };
-  if (value["role"] !== "assistant") {
+  const role = stringValue(value["role"]);
+  const infoId = stringValue(value["id"]);
+  // A user message never seen before is the next prompt: the last run is over.
+  if (infoId && role === "user" && !state.messageRoles.has(infoId)) {
+    settle(state, false);
+    state.latestPrompt = infoId;
+  }
+  if (infoId && role) state.messageRoles.set(infoId, role);
+  if (role !== "assistant") {
     return { events: [{ type: "unknown", nativeType: "message.updated", raw }] };
   }
 
@@ -432,21 +727,48 @@ function translateMessageInfo(
     const previous = state.messageUsage.get(messageId);
     if (!previous || !sameUsage(previous, snapshot)) {
       state.messageUsage.set(messageId, snapshot);
-      events.push({ type: "usage.updated", usage: aggregateUsage(state.messageUsage), raw });
+      const usage = updateAggregateUsage(state, previous, snapshot);
+      // A freshly created message reports zero tokens; the total is unchanged.
+      if (!state.lastUsage || !sameUsage(state.lastUsage, usage)) {
+        state.lastUsage = usage;
+        events.push({ type: "usage.updated", usage, raw });
+      }
     }
   }
 
-  if (value["error"] !== undefined) {
-    // An abort is the interrupt we asked for, not a failure.
-    if (isRecord(value["error"]) && value["error"]["name"] === "MessageAbortedError") {
-      return { events, turn: { kind: "complete", stopReason: "interrupted", raw } };
-    }
-    const message = errorMessage(value["error"]);
-    events.push({ type: "session.error", error: { message }, raw });
-    return { events, turn: { kind: "fail", message, raw } };
+  const parent = stringValue(value["parentID"]);
+  const stale = parent !== undefined && state.latestPrompt !== undefined && parent !== state.latestPrompt;
+  if (value["error"] !== undefined && !stale) {
+    const turn = runEnded(value["error"], raw, state);
+    if (turn !== undefined) return { events, turn };
   }
   if (events.length === 0) events.push({ type: "unknown", nativeType: "message.updated", raw });
   return { events };
+}
+
+/**
+ * How the run's error ends the turn, the first time it is reported. An abort
+ * is the interrupt we asked for, not a failure. The turn's failure is the
+ * error's only report: a `session.error` event beside it would show it twice.
+ */
+function runEnded(
+  error: unknown,
+  raw: unknown,
+  state: OpencodeTranslatorState,
+): OpencodeTranslation["turn"] {
+  const aborted = isRecord(error) && error["name"] === "MessageAbortedError";
+  const message = aborted ? undefined : errorMessage(error);
+  if (state.turnSettled) return undefined;
+  settle(state, true, message);
+  return aborted
+    ? { kind: "complete", stopReason: "interrupted", raw }
+    : { kind: "fail", message: message as string, raw };
+}
+
+function settle(state: OpencodeTranslatorState, settled: boolean, error?: string): void {
+  state.turnSettled = settled;
+  state.settledError = error;
+  state.awaitingRun = false;
 }
 
 function translatePermission(
@@ -461,25 +783,78 @@ function translatePermission(
   state.seenPermissions.add(id);
 
   const patterns = stringArray(properties["patterns"]);
+  const metadata = isRecord(properties["metadata"]) ? properties["metadata"] : {};
+  // Patterns are relative to the project worktree (which is `/` outside a git
+  // repo); the edit tool's metadata carries the absolute path and the diff.
+  const filepath = stringValue(metadata["filepath"]);
+  const diff = stringValue(metadata["diff"]);
+  const changes: FileChange[] = filepath !== undefined
+    ? [{ path: filepath, kind: "modify", ...(diff !== undefined ? { diff } : {}) }]
+    : patterns.map((path) => ({ path, kind: "modify" as const }));
   const request: PermissionRequest = {
     id,
     kind: classifyPermission(permission),
     title: patterns.length > 0 ? `${permission}: ${patterns.join(", ")}` : permission,
     ...(permission === "bash" && patterns[0] !== undefined ? { command: patterns[0] } : {}),
-    ...(permission === "edit" && patterns.length > 0
-      ? { changes: patterns.map((path) => ({ path, kind: "modify" as const })) }
-      : {}),
+    ...(permission === "edit" && changes.length > 0 ? { changes } : {}),
     raw: properties,
   };
   return [{ type: "permission.requested", request, raw }];
 }
 
+/** `question.asked`: the question tool waits for the user, so it is a question card. */
+function translateQuestion(
+  properties: Record<string, unknown>,
+  raw: unknown,
+  state: OpencodeTranslatorState,
+): TranslatedOpencodeEvent[] {
+  const id = stringValue(properties["id"]);
+  const questions: PermissionQuestion[] = [];
+  for (const [index, value] of (Array.isArray(properties["questions"]) ? properties["questions"] : []).entries()) {
+    if (!isRecord(value)) continue;
+    const question = stringValue(value["question"]);
+    if (!question) continue;
+    const header = stringValue(value["header"]);
+    const options = (Array.isArray(value["options"]) ? value["options"] : []).flatMap((option) => {
+      const label = isRecord(option) ? stringValue(option["label"]) : undefined;
+      if (!label) return [];
+      const description = isRecord(option) ? stringValue(option["description"]) : undefined;
+      return [{ label, ...(description ? { description } : {}) }];
+    });
+    questions.push({
+      // Answers go back in the order asked, so the position is the key.
+      id: String(index),
+      ...(header ? { header } : {}),
+      question,
+      options,
+      ...(value["multiple"] === true ? { multiSelect: true } : {}),
+      // A typed answer is allowed unless the tool says otherwise.
+      ...(value["custom"] !== false || options.length === 0 ? { allowOther: true } : {}),
+    });
+  }
+  if (!id || questions.length === 0) return [{ type: "unknown", nativeType: "question.asked", raw }];
+  if (state.seenQuestions.has(id)) return [];
+  state.seenQuestions.add(id);
+  const request: PermissionRequest = {
+    id,
+    kind: "question",
+    title: questions.length === 1 ? "OpenCode has a question" : "OpenCode has some questions",
+    questions,
+    requiresUserInteraction: true,
+    raw: properties,
+  };
+  return [{ type: "permission.requested", request, raw }];
+}
+
+const OPENCODE_READ_PERMISSIONS = new Set(["read", "glob", "grep", "list", "external_directory"]);
+const OPENCODE_NETWORK_PERMISSIONS = new Set(["webfetch", "websearch", "codesearch"]);
+
 function classifyPermission(permission: string): PermissionKind {
   const key = permission.toLowerCase();
   if (key === "bash") return "shell";
-  if (["edit", "write", "patch", "apply_patch"].includes(key)) return "file_edit";
-  if (["read", "glob", "grep", "list", "external_directory"].includes(key)) return "file_read";
-  if (["webfetch", "websearch", "codesearch"].includes(key)) return "network";
+  if (OPENCODE_EDIT_TOOLS.has(key)) return "file_edit";
+  if (OPENCODE_READ_PERMISSIONS.has(key)) return "file_read";
+  if (OPENCODE_NETWORK_PERMISSIONS.has(key)) return "network";
   if (key.startsWith("mcp")) return "mcp";
   return "other";
 }
@@ -519,13 +894,25 @@ function translateSessionIdle(
   state: OpencodeTranslatorState,
 ): OpencodeTranslation {
   const sessionId = stringValue(properties["sessionID"]);
-  if (sessionId === state.rootSessionId) return { events: [], turn: { kind: "complete", raw } };
+  if (sessionId === state.rootSessionId) {
+    // The idle that follows a failure or a Stop; the turn already ended.
+    if (state.turnSettled) return { events: [{ type: "unknown", nativeType: "session.idle", raw }] };
+    settle(state, true);
+    return { events: [], turn: { kind: "complete", raw } };
+  }
   if (sessionId) {
     const child = state.children.get(sessionId);
     if (child && !state.completedChildren.has(sessionId)) {
       state.completedChildren.add(sessionId);
+      const summary = state.childReplies.get(sessionId);
       return {
-        events: [{ type: "subagent.completed", subagent: child, outcome: "success", raw }],
+        events: [{
+          type: "subagent.completed",
+          subagent: child,
+          outcome: "success",
+          ...(summary !== undefined ? { summary } : {}),
+          raw,
+        }],
       };
     }
   }
@@ -549,10 +936,49 @@ function translateSessionError(
     }
     return { events: [{ type: "unknown", nativeType: "session.error", raw }] };
   }
-  return {
-    events: [{ type: "session.error", error: { message }, raw }],
-    turn: { kind: "fail", message, raw },
-  };
+  const turn = runEnded(properties["error"], raw, state);
+  if (turn !== undefined) return { events: [], turn };
+  // Already settled: the same failure's second report, or a Stop's; anything
+  // else went wrong outside a turn and is still worth showing.
+  const aborted = isRecord(properties["error"]) && properties["error"]["name"] === "MessageAbortedError";
+  if (aborted || message === state.settledError) {
+    return { events: [{ type: "unknown", nativeType: "session.error", raw }] };
+  }
+  // The posted prompt failed before its run began (an unknown model, say).
+  if (state.awaitingRun) {
+    settle(state, true, message);
+    return { events: [], turn: { kind: "fail", message, raw } };
+  }
+  return { events: [{ type: "session.error", error: { message }, raw }] };
+}
+
+/**
+ * The root session's live status. `busy` after the run settled means the next
+ * prompt is running; `retry` is OpenCode backing off from a provider error,
+ * which otherwise looks like a turn that hangs.
+ */
+function translateSessionStatus(
+  properties: Record<string, unknown>,
+  raw: unknown,
+  state: OpencodeTranslatorState,
+): TranslatedOpencodeEvent[] {
+  const status = isRecord(properties["status"]) ? properties["status"] : {};
+  if (properties["sessionID"] !== state.rootSessionId) {
+    return [{ type: "unknown", nativeType: "session.status", raw }];
+  }
+  if (status["type"] === "busy" && state.turnSettled) settle(state, false);
+  if (status["type"] !== "retry") return [{ type: "unknown", nativeType: "session.status", raw }];
+  const attempt = typeof status["attempt"] === "number" ? status["attempt"] : undefined;
+  const next = typeof status["next"] === "number" ? status["next"] : undefined;
+  const wait = next !== undefined ? Math.round((next - Date.now()) / 1_000) : 0;
+  return [{
+    type: "notice",
+    level: "warning",
+    message: `${stringValue(status["message"]) ?? "Provider error"}; retrying`
+      + `${wait > 0 ? ` in ${wait}s` : ""}${attempt !== undefined ? ` (attempt ${attempt})` : ""}`,
+    key: "opencode-retry",
+    raw,
+  }];
 }
 
 function todoEvent(value: unknown, raw: unknown): TranslatedOpencodeEvent {
@@ -668,9 +1094,29 @@ function sameUsage(left: UsageSnapshot, right: UsageSnapshot): boolean {
     && left.costUSD === right.costUSD;
 }
 
-function aggregateUsage(messages: Map<string, UsageSnapshot>): Usage {
-  const usage: Required<Pick<Usage,
-    "inputTokens" | "outputTokens" | "cachedInputTokens" | "reasoningTokens" | "costUSD">> = {
+const runningUsageTotals = new WeakMap<OpencodeTranslatorState, UsageSnapshot>();
+
+function updateAggregateUsage(
+  state: OpencodeTranslatorState,
+  previous: UsageSnapshot | undefined,
+  next: UsageSnapshot,
+): UsageSnapshot {
+  let total = runningUsageTotals.get(state);
+  if (total === undefined) {
+    total = aggregateUsage(state.messageUsage);
+    runningUsageTotals.set(state, total);
+    return { ...total };
+  }
+  total.inputTokens += next.inputTokens - (previous?.inputTokens ?? 0);
+  total.outputTokens += next.outputTokens - (previous?.outputTokens ?? 0);
+  total.cachedInputTokens += next.cachedInputTokens - (previous?.cachedInputTokens ?? 0);
+  total.reasoningTokens += next.reasoningTokens - (previous?.reasoningTokens ?? 0);
+  total.costUSD += next.costUSD - (previous?.costUSD ?? 0);
+  return { ...total };
+}
+
+function aggregateUsage(messages: Map<string, UsageSnapshot>): UsageSnapshot {
+  const usage: UsageSnapshot = {
     inputTokens: 0,
     outputTokens: 0,
     cachedInputTokens: 0,
@@ -712,6 +1158,16 @@ function numberValue(value: unknown): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The subagent session an event belongs to, when it is one we track. */
+function childSession(value: unknown, state: OpencodeTranslatorState): string | undefined {
+  const sessionId = isRecord(value) ? stringValue(value["sessionID"]) : undefined;
+  return sessionId !== undefined && state.children.has(sessionId) ? sessionId : undefined;
+}
+
+function scoped(events: TranslatedOpencodeEvent[], subagentId: string): TranslatedOpencodeEvent[] {
+  return events.map((event) => (event.type === "unknown" ? event : { ...event, subagentId }));
 }
 
 function hasDifferentSession(value: unknown, rootSessionId: string): boolean {

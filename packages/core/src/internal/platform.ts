@@ -82,6 +82,36 @@ export function cursorBinaryFallbacks(context: PlatformContext = currentPlatform
   ];
 }
 
+/** Where Antigravity's installer puts `agy` when that folder isn't on PATH. */
+export function antigravityBinaryFallbacks(context: PlatformContext = currentPlatform): string[] {
+  if (isWindows(context.platform)) return [];
+  return [pathForPlatform(context.platform).join(userHome(context), ".local", "bin", "agy")];
+}
+
+/** Where Claude Code's native installer or Bun puts `claude` when those folders aren't on PATH. */
+export function claudeBinaryFallbacks(context: PlatformContext = currentPlatform): string[] {
+  const path = pathForPlatform(context.platform);
+  const home = userHome(context);
+  const bunInstall = environmentValue(context.env, "BUN_INSTALL", context.platform)
+    || path.join(home, ".bun");
+  return [
+    path.join(home, ".local", "bin", "claude"),
+    path.join(bunInstall, "bin", "claude"),
+  ];
+}
+
+/** Where Codex's installer or Bun puts `codex` when those folders aren't on PATH. */
+export function codexBinaryFallbacks(context: PlatformContext = currentPlatform): string[] {
+  const path = pathForPlatform(context.platform);
+  const home = userHome(context);
+  const bunInstall = environmentValue(context.env, "BUN_INSTALL", context.platform)
+    || path.join(home, ".bun");
+  return [
+    path.join(home, ".local", "bin", "codex"),
+    path.join(bunInstall, "bin", "codex"),
+  ];
+}
+
 /**
  * Layer environment objects, later layers winning. Windows variable names are
  * case-insensitive but a spread of `process.env` is not, so `{ PATH }` over an
@@ -120,4 +150,13 @@ export function pathsEqual(
   return isWindows(platform)
     ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
     : normalizedLeft === normalizedRight;
+}
+
+/**
+ * Where a file packed into an Electron app's app.asar sits on disk. Electron's
+ * fs reads inside the archive, but a separate process (an agent CLI loading
+ * one of our files) can't, so the app unpacks such files next to it.
+ */
+export function asarUnpackedPath(path: string): string {
+  return path.replace(/([\\/])app\.asar([\\/])/, "$1app.asar.unpacked$2");
 }

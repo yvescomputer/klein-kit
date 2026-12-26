@@ -1,0 +1,184 @@
+import type { ProviderId, UsageWindow } from "@klein-kit/core";
+
+/** Limits on accepting *new* background work, evaluated by the target host. */
+export interface MachineBudget {
+  maxTasks?: number;
+  maxCpuPercent?: number;
+  reserveMemoryGB?: number;
+  minBatteryPercent?: number;
+  onlyIdle?: boolean;
+  paused?: boolean;
+  /** Start hour inclusive, end exclusive, in the host's clock. Can span midnight. */
+  hours?: [number, number];
+  /** Pause when a locally configured application is running. Never report process names. */
+  pauseApps?: string[];
+}
+
+export interface MachineGpu {
+  name: string;
+  totalMB?: number;
+  freeMB?: number;
+  utilization?: number;
+}
+
+export type MachinePressure = "available" | "busy" | "overloaded";
+export type ThermalState = "nominal" | "fair" | "serious" | "critical" | "unknown";
+
+export interface MachineHealth {
+  sampledAt: number;
+  platform: string;
+  arch: string;
+  cpus: number;
+  cpuPercent?: number;
+  load1?: number;
+  memoryTotal: number;
+  memoryAvailable: number;
+  swapUsed?: number;
+  swapTotal?: number;
+  memoryStallPercent?: number;
+  batteryPercent?: number;
+  onBattery?: boolean;
+  lowPower?: boolean;
+  thermal?: ThermalState;
+  idleSeconds?: number;
+  gpus?: MachineGpu[];
+  pressure: MachinePressure;
+  reasons: string[];
+  agents: number;
+  commands: number;
+  /** Zero when a host policy currently blocks background work. */
+  slots: number;
+  blocked?: string;
+  /** Capabilities actually permitted by the operator and current mode policy. */
+  compute: boolean;
+  specialties: string[];
+  tools: string[];
+}
+
+/** Minimal usage data. Account names, credentials, logs and billing stay on the host. */
+export interface MachineLimit {
+  provider: ProviderId;
+  windows: UsageWindow[];
+  state: string;
+  fetchedAt: number;
+}
+
+export interface CommandRequest {
+  /** Opaque client-generated id, reused on reconnect. */
+  id: string;
+  cwd: string;
+  command: string;
+  timeoutMs?: number;
+  /** Only these relative file names can be downloaded as results. */
+  artifacts?: string[];
+}
+
+export interface CommandSummary {
+  id: string;
+  cwd: string;
+  executable: string;
+  status: "running" | "completed" | "failed" | "timed-out" | "canceled" | "interrupted";
+  startedAt: number;
+  endedAt?: number;
+  exitCode?: number;
+  artifacts: string[];
+}
+export interface CommandResult extends CommandSummary {
+  /** Bounded combined stdout/stderr tail. */
+  output: string;
+  truncated: boolean;
+}
+
+export interface CommandArtifact {
+  name: string;
+  data: string;
+}
+
+export interface TerminalSize {
+  cols: number;
+  rows: number;
+}
+
+/** A shell belongs to the authenticated socket that opened it. Reads wait for
+ * output, giving the renderer control over how fast it consumes the stream. */
+export interface TerminalOps {
+  "terminal.open": { params: TerminalSize & { cwd?: string }; result: { id: string; shell: string; cwd: string } };
+  "terminal.read": { params: { id: string }; result: { data: string; exitCode?: number } };
+  "terminal.write": { params: { id: string; data: string }; result: {} };
+  "terminal.resize": { params: TerminalSize & { id: string }; result: {} };
+  "terminal.close": { params: { id: string }; result: {} };
+}
+
+export interface MachineOps extends WorkspaceOps, TerminalOps {
+  "machine.status": { params: Record<string, never>; result: MachineHealth };
+  "machine.limits": { params: Record<string, never>; result: MachineLimit[] };
+  "command.run": { params: CommandRequest; result: CommandResult };
+  "command.get": { params: { id: string; waitMs?: number }; result: CommandResult };
+  "command.list": { params: Record<string, never>; result: CommandSummary[] };
+  "command.cancel": { params: { id: string }; result: CommandResult };
+  "command.artifact": { params: { id: string; name: string }; result: CommandArtifact };
+}
+
+/** What is in a project now, separate from its identity or connection. */
+export interface WorkingCopyInfo {
+  head?: string;
+  branch?: string;
+  tree?: string;
+  dirty: number;
+}
+
+export interface WorkspaceSnapshot {
+  tree: string;
+  /** Optional basis at the receiver. The pack omits objects already there. */
+  basis?: string;
+  head?: string;
+  branch?: string;
+  omitted: number;
+  bytes: number;
+  /** Present when the pack must be read in chunks. */
+  transfer?: string;
+  /** Individually approved ignored files, outside the Git object database. */
+  extras?: Array<{ path: string; data: string }>;
+}
+
+export interface IsolatedWorkspace {
+  id: string;
+  cwd: string;
+  branch: string;
+  base: string;
+  tree: string;
+  createdAt: number;
+  project?: string;
+}
+
+export interface WorkspaceReview {
+  from: string;
+  to: string;
+  files: string[];
+  conflicts: string[];
+  patch: string;
+  truncated: boolean;
+  commits?: string[];
+}
+
+export interface WorkspaceOps {
+  "workspace.files": { params: { cwd: string; path: string }; result: { entries: { name: string; folder: boolean }[]; truncated: boolean } };
+  "workspace.file": { params: { cwd: string; path: string; offset: number }; result: { data: string; size: number; modified: number } };
+  "workspace.info": { params: { cwd: string }; result: WorkingCopyInfo };
+  "workspace.capture": {
+    params: { cwd: string; basis?: string; extras?: string[] };
+    result: WorkspaceSnapshot;
+  };
+  "workspace.read": { params: { transfer: string; offset: number }; result: { data: string } };
+  "workspace.drop": { params: { transfer: string }; result: Record<string, never> };
+  "workspace.write": { params: { transfer: string; offset: number; data: string }; result: { offset: number } };
+  "workspace.checkout": {
+    params: { project?: string; snapshot: WorkspaceSnapshot; cached?: string };
+    result: IsolatedWorkspace;
+  };
+  "workspace.list": { params: Record<string, never>; result: IsolatedWorkspace[] };
+  "workspace.review": { params: { id: string }; result: WorkspaceReview };
+  "workspace.discard": { params: { id: string }; result: Record<string, never> };
+  "workspace.import": { params: { cwd: string; snapshot: WorkspaceSnapshot; from: string }; result: WorkspaceReview };
+  "workspace.apply": { params: { cwd: string; from: string; to: string }; result: WorkspaceReview };
+}

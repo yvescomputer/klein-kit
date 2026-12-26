@@ -36,6 +36,8 @@ Fidelity over lowest common denominator: instead of hiding provider differences,
 type Support = "native" | "emulated" | "none";
 
 interface ProviderCapabilities {
+  fileInput: Support;       imageInput: Support;
+  fork?: Support;           steering?: Support;
   modelDiscovery: Support;  checklist: Support;
   permissionCallback: Support;  permissionModes: Support;
   resume: Support;          subagents: Support;

@@ -33,6 +33,7 @@ export class WorkflowBuilder {
   #name: string;
   #goal: string;
   #steps: StepDefinition[] = [];
+  #stepIds = new Set<string>();
   #session: Partial<SessionOptions> | undefined;
 
   constructor(name: string, goal: string) {
@@ -45,8 +46,12 @@ export class WorkflowBuilder {
     return this;
   }
 
-  step(id: string, role: StepRole, input: StepInput & { target?: string; command?: string }): this {
-    if (this.#steps.some((s) => s.id === id)) {
+  step(
+    id: string,
+    role: StepRole,
+    input: StepInput & { target?: string; command?: string; timeoutMs?: number },
+  ): this {
+    if (this.#stepIds.has(id)) {
       throw new Error(`duplicate step id "${id}"`);
     }
     const step: StepDefinition = {
@@ -57,8 +62,10 @@ export class WorkflowBuilder {
       ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
       ...(input.target !== undefined ? { target: input.target } : {}),
       ...(input.command !== undefined ? { command: input.command } : {}),
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
       ...(input.retries !== undefined ? { retries: input.retries } : {}),
     };
+    this.#stepIds.add(id);
     this.#steps.push(step);
     return this;
   }
@@ -66,8 +73,8 @@ export class WorkflowBuilder {
   plan(id: string, input: StepInput = {}): this {
     return this.step(id, "plan", {
       prompt:
-        "Produce a concrete implementation plan for the task below. " +
-        "List the steps, the files you expect to touch, and open questions.\n\n{{taskState}}",
+        "Produce a concrete plan (steps, expected files, open questions). " +
+        "Read-only: modify nothing; put the full plan in your reply.\n\n{{dependencies}}\n\n{{taskState}}",
       ...input,
     });
   }
@@ -75,8 +82,7 @@ export class WorkflowBuilder {
   implement(id: string, input: StepInput = {}): this {
     return this.step(id, "implement", {
       prompt:
-        "Implement the task described below. Follow the existing plan and " +
-        "conventions; keep the diff scoped.\n\n{{taskState}}\n\n{{feedback}}",
+        "Implement the task below following the plan and repo conventions; keep the diff scoped.\n\n{{dependencies}}\n\n{{taskState}}\n\n{{feedback}}",
       ...input,
     });
   }
@@ -86,9 +92,8 @@ export class WorkflowBuilder {
     return this.step(id, "review", {
       target,
       prompt:
-        "Review the work described below against the task requirements. " +
-        "Examine the changed files in the working tree. Reply with VERDICT: APPROVE " +
-        "or VERDICT: REVISE followed by concrete, actionable notes.\n\n{{taskState}}",
+        "Review the changed files against requirements (read-only: modify nothing). " +
+        "Output a standalone line `VERDICT: APPROVE` or `VERDICT: REVISE`, followed by actionable notes.\n\n{{dependencies}}\n\n{{taskState}}",
       ...input,
       // The target is always a dependency — a reviewer must never run
       // concurrently with the work it reviews.
@@ -96,10 +101,15 @@ export class WorkflowBuilder {
     });
   }
 
-  verify(id: string, command: string, input: Omit<StepInput, "prompt" | "agent"> & { repairAgent?: AgentSpec } = {}): this {
+  verify(
+    id: string,
+    command: string,
+    input: Omit<StepInput, "prompt" | "agent"> & { repairAgent?: AgentSpec; timeoutMs?: number } = {},
+  ): this {
     return this.step(id, "verify", {
       command,
       agent: input.repairAgent ?? "auto",
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
       ...(input.dependsOn !== undefined ? { dependsOn: input.dependsOn } : {}),
       ...(input.retries !== undefined ? { retries: input.retries } : {}),
     });
@@ -123,16 +133,37 @@ export function workflow(name: string, goal: string): WorkflowBuilder {
 
 /** Structural checks shared by build() and loadWorkflow(). */
 export function validateDefinition(steps: StepDefinition[]): void {
-  const ids = new Set<string>();
-  for (const step of steps) {
-    if (ids.has(step.id)) throw new Error(`duplicate step id "${step.id}"`);
-    ids.add(step.id);
+  const n = steps.length;
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < n; i++) {
+    const id = steps[i]!.id;
+    if (indexById.has(id)) throw new Error(`duplicate step id "${id}"`);
+    indexById.set(id, i);
   }
-  for (const step of steps) {
-    for (const dep of step.dependsOn) {
-      if (!ids.has(dep)) throw new Error(`step "${step.id}" depends on unknown step "${dep}"`);
+
+  // O(V + E) structural checks + Kahn's topological cycle detection.
+  const inDegree = new Int32Array(n);
+  const dependents: number[][] = Array.from({ length: n }, () => []);
+  for (let i = 0; i < n; i++) {
+    const step = steps[i]!;
+    const deps = step.dependsOn;
+    let uniqueDeps = 0;
+    const seenDeps = deps.length > 1 ? new Set<number>() : undefined;
+    for (let j = 0; j < deps.length; j++) {
+      const dep = deps[j]!;
+      const depIdx = indexById.get(dep);
+      if (depIdx === undefined) {
+        throw new Error(`step "${step.id}" depends on unknown step "${dep}"`);
+      }
+      if (seenDeps !== undefined) {
+        if (seenDeps.has(depIdx)) continue;
+        seenDeps.add(depIdx);
+      }
+      dependents[depIdx]!.push(i);
+      uniqueDeps++;
     }
-    if (step.role === "review" && (!step.target || !ids.has(step.target))) {
+    inDegree[i] = uniqueDeps;
+    if (step.role === "review" && (!step.target || !indexById.has(step.target))) {
       throw new Error(`review step "${step.id}" needs a valid target`);
     }
     if (step.role === "verify" && !step.command) {
@@ -142,21 +173,26 @@ export function validateDefinition(steps: StepDefinition[]): void {
       throw new Error(`step "${step.id}" needs a prompt`);
     }
   }
-  // Cycle check: repeatedly peel steps whose deps are all peeled.
-  const peeled = new Set<string>();
-  let progressed = true;
-  while (progressed) {
-    progressed = false;
-    for (const step of steps) {
-      if (peeled.has(step.id)) continue;
-      if (step.dependsOn.every((d) => peeled.has(d))) {
-        peeled.add(step.id);
-        progressed = true;
-      }
+
+  const queue = new Int32Array(n);
+  let head = 0;
+  let tail = 0;
+  for (let i = 0; i < n; i++) {
+    if (inDegree[i] === 0) queue[tail++] = i;
+  }
+  while (head < tail) {
+    const idx = queue[head++]!;
+    const next = dependents[idx]!;
+    for (let j = 0; j < next.length; j++) {
+      const depIdx = next[j]!;
+      if (--inDegree[depIdx]! === 0) queue[tail++] = depIdx;
     }
   }
-  if (peeled.size !== steps.length) {
-    const stuck = steps.filter((s) => !peeled.has(s.id)).map((s) => s.id);
+  if (tail !== n) {
+    const stuck: string[] = [];
+    for (let i = 0; i < n; i++) {
+      if (inDegree[i]! > 0) stuck.push(steps[i]!.id);
+    }
     throw new Error(`dependency cycle involving: ${stuck.join(", ")}`);
   }
 }

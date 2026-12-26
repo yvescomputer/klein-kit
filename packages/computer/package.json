@@ -1,0 +1,68 @@
+{
+  "name": "@klein-kit/computer",
+  "version": "0.3.0",
+  "description": "Klein Computer: background computer use for coding agents, with private agent desktops on Linux/Hyprland and the user's own apps on macOS, without ever touching the user's cursor, focus, workspace or clipboard.",
+  "license": "MIT",
+  "author": "Yves Computer Company",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./settings": {
+      "types": "./dist/settings.d.ts",
+      "default": "./dist/settings.js"
+    },
+    "./mcp-server": {
+      "types": "./dist/mcp-server.d.ts",
+      "default": "./dist/mcp-server.js"
+    },
+    "./browser-host": {
+      "types": "./dist/browser-host.d.ts",
+      "default": "./dist/browser-host.js"
+    }
+  },
+  "files": [
+    "dist",
+    "assets",
+    "!assets/**/__pycache__/**"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "test": "vitest run",
+    "test:gui": "KLEIN_GUI_TESTS=1 vitest run -c vitest.gui.config.ts --silent=false"
+  },
+  "dependencies": {
+    "@klein-kit/protocol": "workspace:^"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.0.3"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yvescomputer/klein-kit.git",
+    "directory": "packages/computer"
+  },
+  "homepage": "https://github.com/yvescomputer/klein-kit#readme",
+  "bugs": "https://github.com/yvescomputer/klein-kit/issues",
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "computer-use",
+    "hyprland",
+    "wayland"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "sideEffects": false
+}

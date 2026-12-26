@@ -1,5 +1,5 @@
-import type { ProviderId } from "./provider.js";
-import type { PermissionRequest } from "./permissions.js";
+import type { ProviderCapabilities, ProviderId } from "./provider.js";
+import type { PermissionMode, PermissionRequest } from "./permissions.js";
 import type { TurnResult, Usage } from "./session.js";
 
 /** Fields shared by every normalized event. */
@@ -81,6 +81,13 @@ export interface SubagentInfo {
   task?: string;
   /** True when the provider ran the subagent natively, false when klein-kit emulated it. */
   native: boolean;
+  /** Runs in the background: it can outlive the turn that started it, and reports back later. */
+  background?: boolean;
+  /**
+   * What runs, when it isn't an agent: a background shell command, or a
+   * workflow script. Unset for an agent.
+   */
+  kind?: "shell" | "workflow";
 }
 
 export interface ErrorInfo {
@@ -105,13 +112,24 @@ export interface RateLimit {
  * onto a variant below is surfaced as `{ type: "unknown" }`.
  */
 export type AgentEvent =
-  | (EventBase & { type: "session.started"; nativeSessionId?: string; model?: string; mode?: string })
+  | (EventBase & {
+      type: "session.started";
+      nativeSessionId?: string;
+      model?: string;
+      mode?: PermissionMode;
+    })
   | (EventBase & { type: "session.ended"; reason: "closed" | "exit" | "error" })
   | (EventBase & { type: "session.error"; error: ErrorInfo })
   | (EventBase & { type: "turn.started" })
   | (EventBase & { type: "turn.queued"; position: number })
   | (EventBase & { type: "turn.completed"; result: TurnResult })
   | (EventBase & { type: "turn.failed"; error: ErrorInfo })
+  /**
+   * A queued prompt went into the running turn rather than waiting for it to
+   * end (see AgentSession.steer). `turnId` is the steered prompt's own id;
+   * `intoTurnId` is the turn that took it, which goes on to answer it.
+   */
+  | (EventBase & { type: "turn.steered"; intoTurnId: string })
   | (EventBase & { type: "message.delta"; text: string })
   | (EventBase & { type: "message.completed"; text: string })
   | (EventBase & { type: "reasoning.started" })
@@ -141,8 +159,17 @@ export type AgentEvent =
   | (EventBase & {
       type: "permission.resolved";
       requestId: string;
-      behavior: "allow" | "deny";
+      /**
+       * "canceled": nobody answered; the agent withdrew the request, or its
+       * turn or session ended first.
+       */
+      behavior: "allow" | "deny" | "canceled";
+      /** How long an allow applies, as the response asked. */
+      scope?: "once" | "session";
+      /** What the user answered, for a "question" request. */
+      answers?: Record<string, string[]>;
     })
+  /** Fold into what is known: an update may carry only the fields that changed. */
   | (EventBase & { type: "usage.updated"; usage: Usage })
   | (EventBase & { type: "subagent.started"; subagent: SubagentInfo })
   | (EventBase & {
@@ -152,9 +179,28 @@ export type AgentEvent =
       /** The subagent's final report, when the protocol delivers one. */
       summary?: string;
     })
-  | (EventBase & { type: "mode.changed"; mode: string })
+  | (EventBase & { type: "mode.changed"; mode: PermissionMode })
+  /** The provider's own reasoning level changed (e.g. Pi's thinking level), in its words. */
+  | (EventBase & { type: "effort.changed"; effort: string })
   | (EventBase & { type: "model.changed"; model: string })
-  | (EventBase & { type: "notice"; level: "info" | "warning" | "error"; message: string })
+  | (EventBase & {
+      type: "notice";
+      level: "info" | "warning" | "error";
+      message: string;
+      /** A hosted thread switched agents in place. Attached clients keep their cursor. */
+      handoff?: {
+        from: ProviderId;
+        to: ProviderId;
+        capabilities: ProviderCapabilities;
+        permissionMode?: PermissionMode;
+        model?: string;
+      };
+      /**
+       * Notices with the same key are one status that changes (e.g. retry
+       * progress): a newer one replaces the last instead of adding a row.
+       */
+      key?: string;
+    })
   | (EventBase & { type: "unknown"; nativeType?: string });
 
 export type AgentEventType = AgentEvent["type"];

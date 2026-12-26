@@ -2,18 +2,20 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import type { ProviderAdapter } from "../adapter.js";
 import { CapabilityUnsupportedError, ProviderNotInstalledError, ProtocolError } from "../errors.js";
 import { BaseSession } from "../internal/base-session.js";
+import { LineSplitter, TailBuffer } from "../internal/line-splitter.js";
+import { additionalDirectories } from "../internal/directories.js";
 import { cursorBinaryFallbacks, mergeEnvironment } from "../internal/platform.js";
 import { spawnAgentProcess, terminateProcessTree } from "../internal/process.js";
-import { probe, resolveExecutable } from "../internal/which.js";
+import { probe, resolveExecutable, whichFirst } from "../internal/which.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "../types/permissions.js";
 import type { ModelInfo, ProviderCapabilities, ProviderStatus } from "../types/provider.js";
 import type { SessionOptions, TurnOptions, UserInput, UserInputPart } from "../types/session.js";
-import { isRecord, translateCursorEvent, type CursorRecord } from "./cursor/protocol.js";
+import { createCursorTurnText, isRecord, translateCursorEvent, type CursorRecord } from "./cursor/protocol.js";
 
 /**
  * Cursor print mode is a one-way, one-process-per-turn protocol: it cannot
- * stop for an approval callback, and it reports neither token usage nor
- * reasoning. Everything klein-kit layers on top of that — interrupting a turn,
+ * stop for an approval callback. It streams thinking and reports token usage
+ * on the terminal `result`, but offers no reasoning-effort control. Everything klein-kit layers on top of that — interrupting a turn,
  * changing model or permission mode between turns — is reconstructed from the
  * process lifecycle, hence "emulated". The non-full-auto permission presets
  * are behavioral approximations built from Cursor's non-force/ask behavior;
@@ -29,14 +31,16 @@ export const cursorCapabilities: ProviderCapabilities = {
   resume: "native",
   subagents: "none",
   reasoningControls: "none",
-  usage: "none",
-  reasoningStream: "none",
+  usage: "native",
+  reasoningStream: "native",
   interrupt: "emulated",
   mcp: "none",
   midSessionModelChange: "emulated",
+  // Stops the running turn and sends the steered prompt next.
+  steering: "emulated",
 };
 
-/** Cap on retained stderr; it is only ever used to annotate a failure message. */
+/** Cap on retained stderr: a failure quotes it, a finished run shows it once. */
 const STDERR_LIMIT = 8_192;
 
 export interface CursorRuntime {
@@ -50,8 +54,8 @@ export interface CursorRuntime {
 export interface CursorProviderOptions {
   /**
    * Pass `--stream-partial-output` to get character-level `message.delta`
-   * events. Off by default: the partial stream has four undocumented assistant
-   * shapes and the terminal `result` is authoritative either way.
+   * events. Enabled by default for low TTFT; pass `false` to opt out and wait
+   * for whole-message flushes.
    */
   streamPartialOutput?: boolean;
 }
@@ -73,7 +77,9 @@ class CursorRun implements CursorProcessHandle {
   expectedExit = false;
   /** Set once the terminal `result` arrived, so a clean exit is not a failure. */
   terminalReceived = false;
-  stderr = "";
+  #stderr = new TailBuffer(STDERR_LIMIT);
+  /** What the turn's assistant records have said, so `result` doesn't say it twice. */
+  readonly text = createCursorTurnText();
 
   constructor(
     readonly child: ChildProcess,
@@ -88,8 +94,17 @@ class CursorRun implements CursorProcessHandle {
     this.markExited = markExited;
   }
 
+  get stderr(): string {
+    return this.#stderr.toString();
+  }
+
+  set stderr(value: string) {
+    this.#stderr.clear();
+    if (value) this.#stderr.append(value);
+  }
+
   appendStderr(text: string): void {
-    this.stderr = (this.stderr + text).slice(-STDERR_LIMIT);
+    this.#stderr.append(text);
   }
 }
 
@@ -113,17 +128,19 @@ export function createCursorAdapter(runtime: CursorRuntime = defaultRuntime): Pr
       if (!path) return { provider: "cursor", installed: false };
 
       const status: ProviderStatus = { provider: "cursor", installed: true, path };
-      const version = await runtime.probe(path, ["--version"]);
+      // Run version and auth probes concurrently — they are independent CLIs.
+      const [version, authOutput] = await Promise.all([
+        runtime.probe(path, ["--version"]),
+        // `status --format json` is documented as auth-only and side-effect free.
+        // Its fields are not documented, so only recognized shapes are folded; an
+        // unfamiliar response leaves `authenticated` undefined instead of guessing.
+        runtime.probe(path, ["status", "--format", "json"]),
+      ]);
       if (version) {
         status.version =
           version.match(/\d+(?:\.\d+)+/)?.[0] ??
           version.replace(/^(?:cursor-)?agent\s*/i, "").trim();
       }
-
-      // `status --format json` is documented as auth-only and side-effect free.
-      // Its fields are not documented, so only recognized shapes are folded; an
-      // unfamiliar response leaves `authenticated` undefined instead of guessing.
-      const authOutput = await runtime.probe(path, ["status", "--format", "json"]);
       if (authOutput) applyAuthenticationStatus(status, authOutput);
       return status;
     },
@@ -151,7 +168,6 @@ export class CursorSession extends BaseSession {
   #model: string | undefined;
   #run: CursorRun | undefined;
   #noticedSession = false;
-  #noticedMode: PermissionMode | undefined;
 
   constructor(
     binary: string,
@@ -212,7 +228,7 @@ export class CursorSession extends BaseSession {
       permissionMode: this.permissionMode,
       ...(model ? { model } : {}),
       ...(this.nativeSessionId ? { resume: this.nativeSessionId } : {}),
-      ...(this.#providerOptions.streamPartialOutput ? { streamPartialOutput: true } : {}),
+      ...(this.#providerOptions.streamPartialOutput === false ? { streamPartialOutput: false } : {}),
     });
     const child = this.#runtime.spawn(this.#binary, args, {
       cwd: this.#cwd,
@@ -249,35 +265,31 @@ export class CursorSession extends BaseSession {
 
   #attach(run: CursorRun): void {
     const { child } = run;
-    let buffer = "";
+    const splitter = new LineSplitter();
+    const onLine = (line: string): void => {
+      this.#consumeLine(stripCarriageReturn(line), run);
+    };
 
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string | Buffer) => {
-      buffer += chunk.toString();
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) this.#consumeLine(stripCarriageReturn(line), run);
+      splitter.push(typeof chunk === "string" ? chunk : chunk.toString(), onLine);
     });
 
+    // Kept, not shown as it comes: a failed run quotes it in its error, and
+    // one that finishes shows it once, as a single warning, when it closes.
     child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string | Buffer) => {
-      const text = chunk.toString();
-      run.appendStderr(text);
-      const message = text.trim();
-      if (message) {
-        this.emit({ type: "notice", level: "warning", message, raw: text, turnId: run.turnId });
-      }
-    });
+    child.stderr?.on("data", (chunk: string | Buffer) => run.appendStderr(typeof chunk === "string" ? chunk : chunk.toString()));
 
     child.once("error", (error) => {
       this.#handleExit(run, `Cursor failed to start: ${error.message}`);
     });
 
     child.once("close", (code, signal) => {
-      this.#consumeLine(stripCarriageReturn(buffer), run);
-      buffer = "";
+      splitter.flush(onLine);
       run.markExited();
       this.#forget(run);
+      // Only now: stderr is a separate pipe, so some can land after the result.
+      if (run.terminalReceived || run.expectedExit) this.#showStderr(run);
       const exit = signal ? `signal ${signal}` : `code ${String(code)}`;
       this.#handleExit(run, `Cursor exited with ${exit} before a terminal result`);
     });
@@ -290,10 +302,24 @@ export class CursorSession extends BaseSession {
   #handleExit(run: CursorRun, reason: string): void {
     if (run.expectedExit || run.terminalReceived || this.closed) return;
     run.expectedExit = true;
+    const message = this.#withStderr(run, reason);
+    // Only the turn reports the failure; with no turn to fail, the session does.
+    if (this.turnActive) this.failTurn(message);
+    else this.emit({ type: "session.error", error: { message }, turnId: run.turnId });
+  }
+
+  /** Quote what stderr has so far in a failure; it is shown only this once. */
+  #withStderr(run: CursorRun, message: string): string {
     const detail = run.stderr.trim();
-    const message = detail ? `${reason}: ${detail}` : reason;
-    this.emit({ type: "session.error", error: { message }, turnId: run.turnId });
-    this.failTurn(message);
+    run.stderr = "";
+    return detail ? `${message}: ${detail}` : message;
+  }
+
+  #showStderr(run: CursorRun): void {
+    const message = run.stderr.trim();
+    if (!message || this.closed) return;
+    this.emit({ type: "notice", level: "warning", message, raw: run.stderr, turnId: run.turnId });
+    run.stderr = "";
   }
 
   #forget(run: CursorRun): void {
@@ -336,28 +362,35 @@ export class CursorSession extends BaseSession {
       },
       {
         cwd: this.#cwd,
+        text: run.text,
         onResult: (result: CursorRecord) => {
           run.terminalReceived = true;
-          this.completeTurn({
-            stopReason: result["is_error"] === true ? "error" : "completed",
-            raw: result,
-          });
+          // An error result is a failed turn, like any other provider's: it
+          // carries Retry, and the error shows once, as the turn's, with
+          // whatever stderr said quoted in it.
+          if (result["is_error"] === true) {
+            const text = typeof result["result"] === "string" ? result["result"].trim() : "";
+            this.failTurn(
+              this.#withStderr(run, text || "Cursor returned an error result"),
+              typeof result["subtype"] === "string" ? result["subtype"] : undefined,
+            );
+            return;
+          }
+          this.completeTurn({ stopReason: "completed", raw: result });
         },
       },
     );
   }
 
-  /** Say once per session — and again whenever the mode changes — what Cursor cannot honor. */
+  /**
+   * Say once per session what Cursor cannot honor. What each permission mode
+   * really does in print mode is no news on every new chat: Klein says it in
+   * its mode picker, and `buildCursorArgs` documents it.
+   */
   #emitNotices(turnId: string, turnOptions: TurnOptions): void {
     const notices: string[] = [];
     if (turnOptions.reasoningEffort) notices.push(NO_REASONING_CONTROL);
     notices.push(...unsupportedProviderOptions(turnOptions.providerOptions, "TurnOptions"));
-
-    if (this.#noticedMode !== this.permissionMode) {
-      this.#noticedMode = this.permissionMode;
-      const modeNotice = PERMISSION_MODE_NOTICES[this.permissionMode];
-      if (modeNotice) notices.push(modeNotice);
-    }
 
     if (!this.#noticedSession) {
       this.#noticedSession = true;
@@ -366,6 +399,9 @@ export class CursorSession extends BaseSession {
       }
       if (this.options.systemPrompt) {
         notices.push("Cursor CLI has no documented system-prompt flag; ignoring systemPrompt");
+      }
+      if (additionalDirectories(this.options).length > 0) {
+        notices.push("Cursor CLI works in one workspace folder; ignoring additionalDirectories");
       }
       if (this.options.mcpServers?.length) {
         notices.push("Cursor print mode cannot attach per-session MCP servers; ignoring mcpServers");
@@ -421,16 +457,15 @@ export function parseCursorModels(output: string): ModelInfo[] {
 }
 
 const NO_REASONING_CONTROL =
-  "Cursor print mode has no reasoning-effort flag and suppresses thinking; ignoring reasoningEffort";
+  "Cursor print mode has no reasoning-effort flag; ignoring reasoningEffort";
 
-const PERMISSION_MODE_NOTICES: Partial<Record<PermissionMode, string>> = {
-  "read-only":
-    "Cursor print mode has no enforceable read-only flag; --mode ask is a behavioral approximation, not a security boundary",
-  ask: "Cursor print mode cannot request interactive approvals; running without --force so changes remain suggestions",
-  "accept-edits":
-    "Cursor cannot auto-accept edits while separately gating shell commands; running without --force",
-};
-
+/**
+ * Print mode cannot stop to ask, so each preset is the nearest behavior:
+ * read-only is `--mode ask`, which asks Cursor not to change anything but is
+ * no security boundary; ask is plan mode, which proposes changes without
+ * applying them; accept-edits applies edits and refuses the commands Cursor
+ * would ask about (no `--force`); full-auto forces everything through.
+ */
 export function buildCursorArgs(options: {
   cwd: string;
   prompt: string;
@@ -442,13 +477,16 @@ export function buildCursorArgs(options: {
   // `-p` is passed explicitly: print mode is also inferred from a non-TTY
   // stdout, and relying on that heuristic risks silently landing in the TUI.
   const args = ["-p", "--output-format", "stream-json"];
-  if (options.streamPartialOutput) args.push("--stream-partial-output");
+  if (options.streamPartialOutput !== false) args.push("--stream-partial-output");
   // `--trust` keeps a first-run workspace-trust prompt from hanging the spawn.
   args.push("--workspace", options.cwd, "--trust");
   if (options.permissionMode === "full-auto") {
     args.push("--force", "--approve-mcps");
   } else if (options.permissionMode === "read-only") {
     args.push("--mode", "ask");
+  } else if (options.permissionMode === "ask") {
+    // Print mode writes files with no way to ask first; plan mode only proposes.
+    args.push("--mode", "plan");
   }
   if (options.model) args.push("--model", options.model);
   // `--resume [chatId]` takes an *optional* value; the `=` form (which Cursor
@@ -460,10 +498,12 @@ export function buildCursorArgs(options: {
 }
 
 function parseProviderOptions(value: unknown): CursorProviderOptions {
-  if (!isRecord(value)) return {};
-  return typeof value["streamPartialOutput"] === "boolean"
-    ? { streamPartialOutput: value["streamPartialOutput"] }
-    : {};
+  if (!isRecord(value)) return { streamPartialOutput: true };
+  return {
+    streamPartialOutput: typeof value["streamPartialOutput"] === "boolean"
+      ? value["streamPartialOutput"]
+      : true,
+  };
 }
 
 function unsupportedProviderOptions(value: unknown, source: string): string[] {
@@ -502,11 +542,7 @@ async function resolveCursorBinary(override?: string): Promise<string | undefine
     ...cursorBinaryFallbacks(),
   ].filter((candidate): candidate is string => Boolean(candidate));
 
-  for (const candidate of new Set(candidates)) {
-    const resolved = await resolveExecutable(candidate);
-    if (resolved) return resolved;
-  }
-  return undefined;
+  return whichFirst(candidates);
 }
 
 function stripCarriageReturn(line: string): string {
@@ -523,6 +559,7 @@ function applyAuthenticationStatus(status: ProviderStatus, output: string): void
   if (!isRecord(parsed)) return;
 
   const authenticated =
+    booleanField(parsed, "isAuthenticated") ??
     booleanField(parsed, "authenticated") ??
     booleanField(parsed, "loggedIn") ??
     booleanField(parsed, "logged_in") ??

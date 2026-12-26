@@ -3,6 +3,8 @@ import { constants } from "node:fs";
 import type { SpawnOptions } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import {
+  claudeBinaryFallbacks,
+  codexBinaryFallbacks,
   cursorBinaryFallbacks,
   mergeEnvironment,
   opencodeAuthPath,
@@ -12,6 +14,8 @@ import {
 } from "./platform.js";
 import {
   prepareSpawn,
+  spawnAgentProcess,
+  spawnPipedAgentProcess,
   terminateProcessTree,
   type ProcessRuntime,
   type TerminableProcess,
@@ -150,6 +154,26 @@ describe("Windows executable discovery", () => {
     await expect(resolveExecutable(agentFallback!, runtime))
       .resolves.toBe("C:\\Users\\Ada\\AppData\\Local\\cursor-agent\\agent.EXE");
   });
+
+  it("checks ~/.local/bin and BUN_INSTALL/bin as Claude and Codex binary fallbacks", () => {
+    const posixContext: PlatformContext = {
+      platform: "darwin",
+      env: { HOME: "/Users/ada", BUN_INSTALL: "/opt/bun" },
+      home: () => "/Users/fallback",
+    };
+    expect(claudeBinaryFallbacks(posixContext)).toEqual([
+      "/Users/ada/.local/bin/claude",
+      "/opt/bun/bin/claude",
+    ]);
+    expect(codexBinaryFallbacks(posixContext)).toEqual([
+      "/Users/ada/.local/bin/codex",
+      "/opt/bun/bin/codex",
+    ]);
+    expect(codexBinaryFallbacks(windowsContext)).toEqual([
+      "C:\\Users\\Ada\\.local\\bin\\codex",
+      "C:\\Users\\Ada\\.bun\\bin\\codex",
+    ]);
+  });
 });
 
 describe("Windows CLI spawning", () => {
@@ -286,7 +310,7 @@ describe("process-tree termination", () => {
 
   it("spawns taskkill with an argv array and no interpolating shell", async () => {
     const calls: Array<{ command: string; args: string[] }> = [];
-    await terminateProcessTree(fakeChild(4242), { graceMs: 0 }, windowsRuntime(calls));
+    await terminateProcessTree(fakeChild(4242), { graceMs: 0, killGraceMs: 0 }, windowsRuntime(calls));
     expect(calls).toEqual([{ command: "taskkill", args: ["/pid", "4242", "/T", "/F"] }]);
   });
 
@@ -299,7 +323,7 @@ describe("process-tree termination", () => {
   });
 
   it("escalates a POSIX process group from SIGTERM to SIGKILL", async () => {
-    const signals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const signals: Array<{ pid: number; signal: NodeJS.Signals | 0 }> = [];
     const child = fakeChild(777);
     await terminateProcessTree(child, { graceMs: 0, killGraceMs: 0 }, {
       platform: "linux",
@@ -338,6 +362,119 @@ describe("process-tree termination", () => {
     });
     expect(signalled).toEqual(["SIGTERM", "SIGKILL"]);
   });
+
+  function posixRuntime(
+    signals: Array<{ pid: number; signal: NodeJS.Signals | 0 }>,
+    groupAlive: () => boolean,
+  ): ProcessRuntime {
+    return {
+      platform: "linux",
+      env: {},
+      spawn() {
+        throw new Error("POSIX termination must not spawn a helper");
+      },
+      kill(pid, signal) {
+        if (signal === 0) {
+          if (!groupAlive()) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+          return;
+        }
+        signals.push({ pid, signal });
+      },
+    };
+  }
+
+  it("kills descendants that outlive a leader which honored SIGTERM", async () => {
+    const signals: Array<{ pid: number; signal: NodeJS.Signals | 0 }> = [];
+    const child = fakeChild(779);
+    child.kill = () => true;
+    const runtime = posixRuntime(signals, () => true);
+    const original = runtime.kill.bind(runtime);
+    runtime.kill = (pid, signal) => {
+      original(pid, signal);
+      if (signal === "SIGTERM") queueMicrotask(() => child.emit("exit"));
+    };
+    await terminateProcessTree(child, { graceMs: 30, killGraceMs: 0 }, runtime);
+    expect(signals).toEqual([
+      { pid: -779, signal: "SIGTERM" },
+      { pid: -779, signal: "SIGKILL" },
+    ]);
+  });
+
+  it("stops at SIGTERM when the leader and its whole group exit in time", async () => {
+    const signals: Array<{ pid: number; signal: NodeJS.Signals | 0 }> = [];
+    const child = fakeChild(780);
+    let alive = true;
+    const runtime = posixRuntime(signals, () => alive);
+    const original = runtime.kill.bind(runtime);
+    runtime.kill = (pid, signal) => {
+      original(pid, signal);
+      if (signal === "SIGTERM") {
+        queueMicrotask(() => child.emit("exit"));
+        setTimeout(() => { alive = false; }, 10);
+      }
+    };
+    await terminateProcessTree(child, { graceMs: 1_000, killGraceMs: 0 }, runtime);
+    expect(signals).toEqual([{ pid: -780, signal: "SIGTERM" }]);
+  });
+
+  it("sweeps a group left behind by a leader that already exited", async () => {
+    const signals: Array<{ pid: number; signal: NodeJS.Signals | 0 }> = [];
+    const exited = Object.assign(fakeChild(781), { exitCode: 1 });
+    await terminateProcessTree(exited, { graceMs: 0 }, posixRuntime(signals, () => true));
+    expect(signals).toEqual([
+      { pid: -781, signal: "SIGTERM" },
+      { pid: -781, signal: "SIGKILL" },
+    ]);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "kills a real detached process group and resolves only after the leader exited",
+    async () => {
+      // The shell and both sleeps ignore SIGTERM, so only the group SIGKILL ends them.
+      const child = spawnAgentProcess(
+        "sh",
+        ["-c", "trap '' TERM; sleep 30 & sleep 30 & wait"],
+        { stdio: "ignore" },
+      );
+      const pid = child.pid as number;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(() => process.kill(-pid, 0)).not.toThrow();
+      await terminateProcessTree(child, { graceMs: 100, killGraceMs: 2_000 });
+      expect(child.signalCode ?? child.exitCode).not.toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(() => process.kill(-pid, 0)).toThrow();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "does not leave a SIGTERM-immune grandchild behind when the leader exits",
+    async () => {
+      const child = spawnAgentProcess(
+        "sh",
+        ["-c", "(trap '' TERM; sleep 30) & wait"],
+        { stdio: "ignore" },
+      );
+      const pid = child.pid as number;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await terminateProcessTree(child, { graceMs: 200, killGraceMs: 2_000 });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(() => process.kill(-pid, 0)).toThrow();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "survives writing to an agent that has stopped reading",
+    async () => {
+      // Closing its stdin stands in for a CLI dying with a write on the way.
+      const child = spawnPipedAgentProcess("sh", ["-c", "exec 0<&-; sleep 30"], {});
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(child.stdin.writable).toBe(true);
+      child.stdin.write("{\"type\":\"user\"}\n");
+      // Unheard, the EPIPE would surface as an uncaught error and fail the run.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await terminateProcessTree(child, { graceMs: 100, killGraceMs: 2_000 });
+    },
+  );
 
   it("does nothing when the child has already exited", async () => {
     const exited = Object.assign(fakeChild(9), { exitCode: 0 });

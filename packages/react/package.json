@@ -1,6 +1,6 @@
 {
   "name": "@klein-kit/react",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "React hooks for klein-kit: stream local coding-agent sessions, permissions, plans, todos, and cross-agent workflows into your UI.",
   "license": "MIT",
   "author": "Yves Computer Company",

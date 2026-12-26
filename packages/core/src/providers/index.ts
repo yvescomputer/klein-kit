@@ -7,4 +7,5 @@ export function registerBuiltinAdapters(): void {
   registerAdapter("opencode", async () => (await import("./opencode.js")).createOpencodeAdapter());
   registerAdapter("cursor", async () => (await import("./cursor.js")).createCursorAdapter());
   registerAdapter("pi", async () => (await import("./pi.js")).createPiAdapter());
+  registerAdapter("antigravity", async () => (await import("./antigravity.js")).createAntigravityAdapter());
 }

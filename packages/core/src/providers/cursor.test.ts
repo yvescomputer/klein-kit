@@ -291,6 +291,7 @@ describe("Cursor stream-json adapter", () => {
       "-p",
       "--output-format",
       "stream-json",
+      "--stream-partial-output",
       "--workspace",
       "/workspace",
       "--trust",
@@ -346,6 +347,36 @@ describe("Cursor stream-json adapter", () => {
         expect.objectContaining({ type: "message.delta", text: "duplicate flush" }),
       ]),
     );
+    await session.close();
+  });
+
+  it("keeps each message once without partial output, as Klein runs it", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness);
+    const turn = session.prompt("narrate, run, answer");
+    const eventsPromise = collect(turn);
+    const child = harness.child();
+    // CLI 2026.07.23 without --stream-partial-output: the pre-tool message
+    // comes only as a buffered flush, and `result` runs every message together.
+    child.sendJson({
+      type: "assistant",
+      timestamp_ms: 1,
+      model_call_id: "model-1",
+      message: { role: "assistant", content: [{ type: "text", text: "I'll run it." }] },
+    });
+    child.sendJson({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "finished" }] },
+    });
+    child.sendJson({ type: "result", subtype: "success", is_error: false, result: "I'll run it.finished" });
+
+    const result = await turn;
+    const events = await eventsPromise;
+    expect(events.flatMap((event) => (event.type === "message.completed" ? [event.text] : []))).toEqual([
+      "I'll run it.",
+      "finished",
+    ]);
+    expect(result.text).toBe("finished");
     await session.close();
   });
 
@@ -427,6 +458,9 @@ describe("Cursor stream-json adapter", () => {
 
     expect(argsFor("full-auto")).toEqual(expect.arrayContaining(["--force", "--approve-mcps"]));
     expect(argsFor("read-only")).toEqual(expect.arrayContaining(["--mode", "ask"]));
+    // Print mode writes files with no way to ask first, so "ask" only plans.
+    expect(argsFor("ask")).toEqual(expect.arrayContaining(["--mode", "plan"]));
+    expect(argsFor("accept-edits")).not.toContain("--mode");
     for (const mode of ["read-only", "ask", "accept-edits"] as const) {
       expect(argsFor(mode)).not.toContain("--force");
     }
@@ -531,8 +565,8 @@ describe("Cursor stream-json adapter", () => {
       expect.arrayContaining(["--model", "composer-2.5", "--mode", "ask"]),
     );
     expect(harness.calls[1]?.args).not.toContain("--force");
-    // The mode's caveat is re-stated because the mode changed, not repeated blindly.
-    expect(notices(await events)).toEqual([expect.stringContaining("not a security boundary")]);
+    // What the mode really does is the mode picker's to say, not a notice per chat.
+    expect(notices(await events)).toEqual([]);
     await session.close();
   });
 
@@ -553,7 +587,6 @@ describe("Cursor stream-json adapter", () => {
     await first;
 
     expect(notices(await firstEvents)).toEqual([
-      expect.stringContaining("cannot request interactive approvals"),
       expect.stringContaining("onPermissionRequest"),
       expect.stringContaining("systemPrompt"),
       expect.stringContaining("mcpServers"),
@@ -603,11 +636,14 @@ describe("Cursor stream-json adapter", () => {
     await session.close();
   });
 
-  it("reports an error result as a failed-but-complete turn", async () => {
+  it("fails the turn on an error result, and shows the error only as that failure", async () => {
     const harness = createHarness();
     const session = await startSession(harness);
+    const events: AgentEvent[] = [];
+    for (const type of ["turn.failed", "turn.completed", "notice", "message.completed"] as const) {
+      session.on(type, (event) => events.push(event));
+    }
     const turn = session.prompt("break something");
-    const eventsPromise = collect(turn);
     harness.child().sendJson({
       type: "result",
       subtype: "error",
@@ -615,17 +651,11 @@ describe("Cursor stream-json adapter", () => {
       result: "model refused the request",
     });
 
-    const result = await turn;
-    expect(result.stopReason).toBe("error");
-    expect(await eventsPromise).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: "notice",
-          level: "error",
-          message: "model refused the request",
-        }),
-      ]),
-    );
+    await expect(turn).rejects.toThrow("model refused the request");
+    expect(events).toEqual([expect.objectContaining({
+      type: "turn.failed",
+      error: { message: "model refused the request", code: "error" },
+    })]);
     await session.close();
   });
 
@@ -671,21 +701,87 @@ describe("Cursor stream-json adapter", () => {
     await expect(Promise.resolve(turn)).rejects.toThrow(
       "Cursor exited with code 7 before a terminal result",
     );
-    expect(await eventsPromise).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: "session.error",
-          error: expect.objectContaining({ message: expect.stringContaining("native failure") }),
-        }),
-        expect.objectContaining({ type: "turn.failed" }),
-      ]),
-    );
+    // Reported once, by the turn, with the stderr that explains it.
+    const reports = (await eventsPromise).filter((event) =>
+      event.type === "turn.failed" || event.type === "session.error" || event.type === "notice");
+    expect(reports).toEqual([
+      expect.objectContaining({
+        type: "turn.failed",
+        error: expect.objectContaining({ message: expect.stringContaining("native failure") }),
+      }),
+    ]);
 
     // One process per turn: a crashed turn must not take the session with it.
     const retry = session.prompt("try again");
     harness.child(1).sendJson({ type: "result", subtype: "success", is_error: false, result: "recovered" });
     expect((await retry).text).toBe("recovered");
     await session.close();
+  });
+
+  it("shows what a finished run wrote to stderr once, not chunk by chunk", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness);
+    const shown: AgentEvent[] = [];
+    session.on("notice", (event) => shown.push(event));
+    const turn = session.prompt("noisy");
+    const eventsPromise = collect(turn);
+    const child = harness.child();
+    child.stderr.write("warning: slow network\n");
+    child.stderr.write("warning: retrying\n");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    child.sendJson({ type: "result", subtype: "success", is_error: false, result: "done" });
+    expect((await turn).text).toBe("done");
+    expect(notices(await eventsPromise)).toEqual([]);
+    // stderr is its own pipe: what lands after the result still belongs to the run.
+    child.stderr.write("warning: flushing cache\n");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    child.exitUnexpectedly(0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(notices(shown)).toEqual(["warning: slow network\nwarning: retrying\nwarning: flushing cache"]);
+    await session.close();
+  });
+
+  it("quotes stderr in an error result's failure instead of showing it again", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness);
+    const events: AgentEvent[] = [];
+    for (const type of ["turn.failed", "session.error", "notice"] as const) {
+      session.on(type, (event) => events.push(event));
+    }
+    const turn = session.prompt("break something");
+    const child = harness.child();
+    child.stderr.write("rate limited\n");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    child.sendJson({ type: "result", subtype: "error", is_error: true, result: "request failed" });
+    await expect(turn).rejects.toThrow("request failed: rate limited");
+    child.exitUnexpectedly(1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(events).toEqual([expect.objectContaining({
+      type: "turn.failed",
+      error: { message: "request failed: rate limited", code: "error" },
+    })]);
+    await session.close();
+  });
+
+  it("shows a stopped run's stderr once it exits, and a closed session's not at all", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness);
+    const shown: AgentEvent[] = [];
+    session.on("notice", (event) => shown.push(event));
+    const stopped = session.prompt("long task");
+    harness.child().stderr.write("warning: slow network\n");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await stopped.interrupt();
+    expect((await stopped).stopReason).toBe("interrupted");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(notices(shown)).toEqual(["warning: slow network"]);
+
+    session.prompt("another long task");
+    harness.child(1).stderr.write("warning: shutting down\n");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await session.close();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(notices(shown)).toEqual(["warning: slow network"]);
   });
 
   it("detects version and side-effect-free auth status", async () => {
@@ -717,5 +813,71 @@ describe("Cursor stream-json adapter", () => {
     const loggedOutStatus = await createCursorAdapter(loggedOut.runtime).detect();
     expect(loggedOutStatus.authenticated).toBe(false);
     expect(loggedOutStatus.notes).toEqual([expect.stringContaining("agent login")]);
+  });
+
+  it("reads the logged-out status that CLI 2026.09.28 actually prints", async () => {
+    // Recorded verbatim from `cursor-agent status --format json` (2026.09.28-64d2043).
+    const recorded = `{
+  "status": "unauthenticated",
+  "isAuthenticated": false,
+  "hasAccessToken": false,
+  "hasRefreshToken": false,
+  "message": "Not logged in"
+}`;
+    const status = await createCursorAdapter(createHarness({ authOutput: recorded }).runtime).detect();
+    expect(status.authenticated).toBe(false);
+    expect(status.notes).toEqual([expect.stringContaining("agent login")]);
+
+    const loggedIn = createHarness({
+      authOutput: JSON.stringify({ status: "authenticated", isAuthenticated: true }),
+    });
+    expect((await createCursorAdapter(loggedIn.runtime).detect()).authenticated).toBe(true);
+  });
+
+  it("streams thinking, surfaces retries, and folds result usage (CLI 2026.09 shapes)", async () => {
+    // Field layout taken from the 2026.09.28 stream-json emitters.
+    const harness = createHarness();
+    const session = await startSession(harness, { cwd: "/workspace" });
+    const turn = session.prompt("think first");
+    const eventsPromise = collect(turn);
+    const child = harness.child();
+    const sessionId = "cursor-session-2";
+
+    child.sendJson({
+      type: "system", subtype: "init", apiKeySource: "login", cwd: "/workspace",
+      session_id: sessionId, model: "Auto", permissionMode: "default",
+    });
+    child.sendJson({
+      type: "user",
+      message: { role: "user", content: [{ type: "text", text: "think first" }] },
+      session_id: sessionId,
+    });
+    child.sendJson({ type: "retry", subtype: "starting", attempt: 1, is_resume: false, session_id: sessionId, timestamp_ms: 1 });
+    child.sendJson({ type: "thinking", subtype: "delta", text: "Let me ", session_id: sessionId, timestamp_ms: 2 });
+    child.sendJson({ type: "thinking", subtype: "delta", text: "think.", session_id: sessionId, timestamp_ms: 3 });
+    child.sendJson({ type: "thinking", subtype: "completed", session_id: sessionId, timestamp_ms: 4 });
+    child.sendJson({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+      session_id: sessionId,
+    });
+    child.sendJson({
+      type: "result", subtype: "success", duration_ms: 10, duration_api_ms: 10, is_error: false,
+      result: "Done.", session_id: sessionId, request_id: "req-1",
+      usage: { inputTokens: 120, outputTokens: 30, cacheReadTokens: 900, cacheWriteTokens: 0 },
+    });
+
+    const result = await turn;
+    const events = await eventsPromise;
+    expect(events.filter((event) => event.type === "reasoning.delta").map((event) =>
+      event.type === "reasoning.delta" ? event.text : "")).toEqual(["Let me ", "think."]);
+    expect(events.some((event) => event.type === "reasoning.completed")).toBe(true);
+    expect(notices(events)).toContain("Cursor is retrying the request (attempt 1)");
+    // The CLI's echo of the prompt is not an assistant message.
+    expect(events.filter((event) => event.type === "message.completed").map((event) =>
+      event.type === "message.completed" ? event.text : "")).not.toContain("think first");
+    expect(result.text).toBe("Done.");
+    expect(result.usage).toEqual({ inputTokens: 120, outputTokens: 30, cachedInputTokens: 900 });
+    await session.close();
   });
 });

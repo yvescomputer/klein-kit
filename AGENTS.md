@@ -1,6 +1,6 @@
 # klein-kit
 
-TypeScript SDK for driving locally installed coding agents (Codex App Server, Claude Code, OpenCode, Cursor, Pi) through one unified, protocol-native session API.
+TypeScript SDK for driving locally installed coding agents (Codex App Server, Claude Code, OpenCode, Cursor, Pi, Antigravity) through one unified, protocol-native session API.
 
 ## Layout
 

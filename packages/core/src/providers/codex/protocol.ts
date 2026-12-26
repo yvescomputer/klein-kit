@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 import { ProtocolError } from "../../errors.js";
+import { LineSplitter, TailBuffer } from "../../internal/line-splitter.js";
 import { spawnPipedAgentProcess, terminateProcessTree } from "../../internal/process.js";
 
 export type CodexRequestId = string | number;
@@ -20,14 +21,16 @@ export interface CodexRpcMessage {
 }
 
 export interface CodexRpcConnection {
-  request(method: string, params: unknown): Promise<unknown>;
+  /** `timeoutMs` gives up on an answer that never comes, rather than waiting for the process to exit. */
+  request(method: string, params: unknown, timeoutMs?: number): Promise<unknown>;
   notify(method: string, params?: unknown): void;
   respond(id: CodexRequestId, result: unknown): void;
   respondError(id: CodexRequestId, code: number, message: string, data?: unknown): void;
   onMessage(listener: (message: CodexRpcMessage) => void): () => void;
   /** Stdout lines that were not framed messages (a panic, a stray log line). */
   onInvalidMessage(listener: (line: string) => void): () => void;
-  onExit(listener: (error?: string) => void): () => void;
+  /** `details.stderr` is the tail the process left, for a clean exit the error can't quote. */
+  onExit(listener: (error?: string, details?: { stderr?: string }) => void): () => void;
   close(): Promise<void>;
 }
 
@@ -44,9 +47,9 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
   #pending = new Map<CodexRequestId, PendingRequest>();
   #messageListeners = new Set<(message: CodexRpcMessage) => void>();
   #invalidListeners = new Set<(line: string) => void>();
-  #exitListeners = new Set<(error?: string) => void>();
-  #stdoutBuffer = "";
-  #stderr = "";
+  #exitListeners = new Set<(error?: string, details?: { stderr?: string }) => void>();
+  readonly #stdoutSplitter = new LineSplitter();
+  readonly #stderr = new TailBuffer(16_384);
   #finished = false;
 
   constructor(process: ChildProcessWithoutNullStreams) {
@@ -55,13 +58,13 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
     process.stderr.setEncoding("utf8");
     process.stdout.on("data", (chunk: string) => this.#read(chunk));
     process.stderr.on("data", (chunk: string) => {
-      this.#stderr = (this.#stderr + chunk).slice(-16_384);
+      this.#stderr.append(chunk);
     });
     // A write racing the child's death raises EPIPE on stdin; `exit` reports it.
     process.stdin.on("error", () => undefined);
     process.on("error", (error) => this.#finish(error.message));
     process.on("exit", (code, signal) => {
-      const detail = this.#stderr.trim();
+      const detail = this.#stderr.toString().trim();
       const suffix = detail ? `: ${detail}` : "";
       if (code !== null && code !== 0) {
         this.#finish(`codex app-server exited with code ${String(code)}${suffix}`);
@@ -79,14 +82,33 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
     );
   }
 
-  request(method: string, params: unknown): Promise<unknown> {
+  request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
       if (!this.#write({ jsonrpc: "2.0", id, method, params })) {
         reject(new ProtocolError("codex", "codex app-server connection is closed", { method }));
         return;
       }
-      this.#pending.set(id, { resolve, reject });
+      const timer = timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+          this.#pending.delete(id);
+          reject(new ProtocolError(
+            "codex",
+            `codex app-server did not answer ${method} within ${timeoutMs / 1000}s`,
+            { method },
+          ));
+        }, timeoutMs);
+      this.#pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
     });
   }
 
@@ -118,20 +140,18 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
     return () => this.#invalidListeners.delete(listener);
   }
 
-  onExit(listener: (error?: string) => void): () => void {
+  onExit(listener: (error?: string, details?: { stderr?: string }) => void): () => void {
     this.#exitListeners.add(listener);
     return () => this.#exitListeners.delete(listener);
   }
 
   /** Escalates stdin EOF → SIGTERM → SIGKILL so no app-server outlives its session. */
   async close(): Promise<void> {
-    if (this.#exited) {
-      this.#finish();
-      return;
-    }
-    if (this.process.stdin.writable) this.process.stdin.end();
-    if (await this.#waitForExit(500)) return;
-    await terminateProcessTree(this.process, { graceMs: 1_000, killGraceMs: 500 });
+    if (!this.#exited && this.process.stdin.writable) this.process.stdin.end();
+    if (!this.#exited) await this.#waitForExit(500);
+    // Runs even after a clean exit: it sweeps descendants (MCP servers, shells)
+    // left in the app-server's process group, and resolves once it is gone.
+    await terminateProcessTree(this.process, { graceMs: 1_000, killGraceMs: 2_000 });
     this.#finish();
   }
 
@@ -147,34 +167,32 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
   }
 
   #read(chunk: string): void {
-    this.#stdoutBuffer += chunk;
-    for (;;) {
-      const newline = this.#stdoutBuffer.indexOf("\n");
-      if (newline < 0) return;
-      const line = this.#stdoutBuffer.slice(0, newline).trim();
-      this.#stdoutBuffer = this.#stdoutBuffer.slice(newline + 1);
-      if (!line) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        parsed = undefined;
-      }
-      // A stray log line or a panic must not take the connection down with it.
-      if (!isRpcMessage(parsed)) {
-        for (const listener of this.#invalidListeners) listener(line);
-        continue;
-      }
-      for (const listener of this.#messageListeners) listener(parsed);
-      // Server requests carry an id too; only id-without-method is a response.
-      if (parsed.id === undefined || parsed.method !== undefined) continue;
-      const pending = this.#pending.get(parsed.id);
-      if (!pending) continue;
-      this.#pending.delete(parsed.id);
-      if (parsed.error) pending.reject(new ProtocolError("codex", parsed.error.message, parsed));
-      else pending.resolve(parsed.result);
-    }
+    this.#stdoutSplitter.push(chunk, this.#onLine);
   }
+
+  readonly #onLine = (raw: string): void => {
+    const line = raw.trim();
+    if (!line) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      parsed = undefined;
+    }
+    // A stray log line or a panic must not take the connection down with it.
+    if (!isRpcMessage(parsed)) {
+      for (const listener of this.#invalidListeners) listener(line);
+      return;
+    }
+    for (const listener of this.#messageListeners) listener(parsed);
+    // Server requests carry an id too; only id-without-method is a response.
+    if (parsed.id === undefined || parsed.method !== undefined) return;
+    const pending = this.#pending.get(parsed.id);
+    if (!pending) return;
+    this.#pending.delete(parsed.id);
+    if (parsed.error) pending.reject(new ProtocolError("codex", parsed.error.message, parsed));
+    else pending.resolve(parsed.result);
+  };
 
   #finish(error?: string): void {
     if (this.#finished) return;
@@ -182,7 +200,8 @@ export class CodexJsonRpcClient implements CodexRpcConnection {
     const failure = new ProtocolError("codex", error ?? "codex app-server exited");
     for (const pending of this.#pending.values()) pending.reject(failure);
     this.#pending.clear();
-    for (const listener of this.#exitListeners) listener(error);
+    const stderr = this.#stderr.toString();
+    for (const listener of this.#exitListeners) listener(error, { stderr });
   }
 
   #waitForExit(timeoutMs: number): Promise<boolean> {

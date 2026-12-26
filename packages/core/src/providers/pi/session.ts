@@ -8,6 +8,7 @@ import type {
   PermissionResponse,
 } from "../../types/permissions.js";
 import type {
+  McpServerConfig,
   ReasoningEffort,
   SessionOptions,
   StopReason,
@@ -16,10 +17,13 @@ import type {
   UserInputPart,
 } from "../../types/session.js";
 import { BaseSession } from "../../internal/base-session.js";
+import { promptWithDirectories } from "../../internal/directories.js";
+import { TailBuffer } from "../../internal/line-splitter.js";
 import { mergeEnvironment } from "../../internal/platform.js";
 import { spawnPipedAgentProcess, terminateProcessTree } from "../../internal/process.js";
 import { ProtocolError } from "../../errors.js";
-import { GATE_COMMAND } from "./permission-gate.js";
+import { ALLOW, ALLOW_FOR_CHAT, GATE_COMMAND, MCP_COMMAND, MCP_SERVERS_ENV, MODE_COMMAND } from "./permission-gate.js";
+import type { PiMcpServer } from "./permission-gate.js";
 import {
   PiJsonLineDecoder,
   createPiTranslationState,
@@ -46,29 +50,68 @@ interface PiSpawnOptions {
   permissionMode: PermissionMode;
 }
 
-/** Pi's read-only tool set: everything that cannot mutate the workspace. */
-const READ_ONLY_TOOLS = ["read", "grep", "find", "ls"];
-
 const IDLE_POLL_ATTEMPTS = 20;
 const IDLE_POLL_INTERVAL_MS = 25;
+
+function isPiTextOnly(providerOptions: unknown): boolean {
+  return typeof providerOptions === "object" && providerOptions !== null && (providerOptions as Record<string, unknown>)["textOnly"] === true;
+}
+
+function isPiEphemeral(providerOptions: unknown): boolean {
+  return typeof providerOptions === "object" && providerOptions !== null && (providerOptions as Record<string, unknown>)["ephemeral"] === true;
+}
 
 export function buildPiSpawnArgs(
   options: SessionOptions,
   spawnOptions: PiSpawnOptions,
 ): string[] {
+  const textOnly = isPiTextOnly(options.providerOptions);
   const args = ["--mode", "rpc"];
   if (spawnOptions.resume) args.push("--session", spawnOptions.resume);
+  else if (textOnly || isPiEphemeral(options.providerOptions)) args.push("--no-session");
   if (options.model) args.push("--model", options.model);
   if (options.reasoningEffort) args.push("--thinking", thinkingLevel(options.reasoningEffort));
-  if (options.systemPrompt) args.push("--append-system-prompt", options.systemPrompt);
-  // Read-only withholds the mutating tools outright; the gate extension is the
-  // backstop for the remaining modes. `-ne` keeps the user's own extensions out
-  // so nothing else writes to the RPC stream.
-  if (spawnOptions.permissionMode === "read-only") {
-    args.push("--tools", READ_ONLY_TOOLS.join(","));
+  else if (textOnly) args.push("--thinking", "off");
+  if (textOnly) {
+    // Strip Pi's coding prompt, all tools, MCP, skills, prompt templates, and CLAUDE.md/AGENTS.md.
+    args.push(
+      "--system-prompt", options.systemPrompt ?? "You are a concise assistant.",
+      "--no-tools", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files", "-ne",
+    );
+    return args;
   }
+  const systemPrompt = promptWithDirectories(options);
+  if (systemPrompt) args.push("--append-system-prompt", systemPrompt);
+  // The gate extension enforces every mode, and in read-only also hides the
+  // mutating tools; `--tools` would drop them for good, so a chat could never
+  // leave read-only. `-ne` keeps the user's own extensions out so nothing else
+  // writes to the RPC stream.
   args.push("-ne", "-e", spawnOptions.permissionExtensionPath);
+  // MCP servers attach through Pi's built-in MCP support (Pi 1.1+) with deferred
+  // tool loading via `builtin:tool-search`, avoiding upfront schema bloat & startup wait.
+  if (options.mcpServers && options.mcpServers.length > 0) {
+    args.push("-e", "builtin:mcp", "-e", "builtin:tool-search");
+  }
   return args;
+}
+
+/** The session's MCP servers in Pi's config shape, for the gate to register (see MCP_SERVERS_ENV). */
+export function piMcpServers(servers: readonly McpServerConfig[]): PiMcpServer[] {
+  return servers.flatMap((server): PiMcpServer[] => {
+    // Defer MCP tool schemas behind Pi's built-in `tool_search` so unused servers cost ~0 tokens
+    // upfront and never delay the first prompt waiting for server handshakes.
+    const shared = {
+      exposure: "deferred",
+      ...(server.toolTimeoutSec !== undefined ? { timeout: server.toolTimeoutSec } : {}),
+    };
+    const config =
+      server.url !== undefined
+        ? { url: server.url, ...shared }
+        : server.command !== undefined
+          ? { command: server.command, ...(server.args ? { args: server.args } : {}), ...(server.env ? { env: server.env } : {}), ...shared }
+          : undefined;
+    return config === undefined ? [] : [{ name: server.name, config, ...(server.autoApprove ? { autoApprove: true } : {}) }];
+  });
 }
 
 export class PiSession extends BaseSession {
@@ -77,8 +120,17 @@ export class PiSession extends BaseSession {
   readonly #translations: PiTranslationState = createPiTranslationState();
   readonly #pending = new Map<string, PendingCommand>();
   #nextId = 1;
-  #stderr = "";
+  readonly #stderr = new TailBuffer(16_384);
   #expectedExit = false;
+  readonly #resumed: boolean;
+  /** The thinking level Pi started with, put back when an effort set since goes back to Auto. */
+  #startThinking: string | undefined;
+  #currentThinking: string | undefined;
+  #currentModel: string | undefined;
+  #effortApplied = false;
+  #gateVerified = false;
+  #sawSettled = false;
+  #settledWaiter: (() => void) | undefined;
 
   constructor(
     capabilities: ProviderCapabilities,
@@ -87,10 +139,15 @@ export class PiSession extends BaseSession {
     spawnOptions: Omit<PiSpawnOptions, "permissionMode">,
   ) {
     super("pi", capabilities, options);
+    this.#resumed = spawnOptions.resume !== undefined;
+    this.#currentModel = options.model;
+    this.#currentThinking = options.reasoningEffort ? thinkingLevel(options.reasoningEffort) : undefined;
+    this.#effortApplied = options.reasoningEffort !== undefined;
     const args = buildPiSpawnArgs(options, {
       ...spawnOptions,
       permissionMode: this.permissionMode,
     });
+    const textOnly = isPiTextOnly(options.providerOptions);
     this.#child = spawnPipedAgentProcess(binary, args, {
       cwd: options.cwd ?? process.cwd(),
       env: mergeEnvironment([
@@ -99,23 +156,81 @@ export class PiSession extends BaseSession {
         { PI_OFFLINE: "1" },
         process.env,
         options.env,
-        { KLEIN_KIT_PI_PERMISSION_MODE: this.permissionMode },
+        textOnly
+          ? {}
+          : {
+              KLEIN_KIT_PI_PERMISSION_MODE: this.permissionMode,
+              ...(options.mcpServers && options.mcpServers.length > 0
+                ? { [MCP_SERVERS_ENV]: JSON.stringify(piMcpServers(options.mcpServers)) }
+                : {}),
+            },
       ]),
     });
+    if (this.#child.pid !== undefined) options.onSpawn?.(this.#child.pid);
     this.#bindProcess();
   }
 
   async initialize(): Promise<void> {
-    await this.#sendCommand({ type: "get_state" });
-    await this.#verifyPermissionGate();
-    await this.#sendCommand({ type: "get_session_stats" });
-    if (this.options.mcpServers && this.options.mcpServers.length > 0) {
-      this.emit({
-        type: "notice",
-        level: "warning",
-        message: "Pi has no native MCP support; mcpServers were not attached",
-        raw: { mcpServers: this.options.mcpServers },
-      });
+    const textOnly = isPiTextOnly(this.options.providerOptions);
+    const needGate = !textOnly && this.permissionMode !== "full-auto";
+    const needMcp = !textOnly && Boolean(this.options.mcpServers && this.options.mcpServers.length > 0);
+    // Pipeline get_state and a single get_commands concurrently (deduping gate + MCP checks).
+    const statePromise = this.#sendCommand({ type: "get_state" });
+    const commandsPromise = needGate || needMcp
+      ? this.#sendCommand({ type: "get_commands" }).then(
+          (response) => ({ ok: true as const, response }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      : undefined;
+
+    const [state, commandsOutcome] = await Promise.all([statePromise, commandsPromise]);
+    const stateData = recordValue(state["data"]);
+    const thinking = stateData?.["thinkingLevel"];
+    if (typeof thinking === "string") {
+      this.#startThinking = thinking;
+      this.#currentThinking = thinking;
+    }
+    const model = recordValue(stateData?.["model"]);
+    const modelId = typeof model?.["id"] === "string" ? model["id"] : undefined;
+    const modelProvider = typeof model?.["provider"] === "string" ? model["provider"] : undefined;
+    if (modelId) {
+      this.#currentModel = modelProvider ? `${modelProvider}/${modelId}` : modelId;
+    }
+
+    if (commandsOutcome !== undefined) {
+      if (needGate) {
+        if (!commandsOutcome.ok) {
+          throw new ProtocolError(
+            "pi",
+            `Could not confirm the klein-kit permission gate loaded into Pi, so "${this.permissionMode}" cannot be enforced`,
+          );
+        }
+        const names = commandNames(commandsOutcome.response);
+        if (!names.includes(GATE_COMMAND) || !names.includes(MODE_COMMAND)) {
+          throw new ProtocolError(
+            "pi",
+            `Pi did not load the klein-kit permission gate, so "${this.permissionMode}" could not be enforced`,
+          );
+        }
+        this.#gateVerified = true;
+      }
+      if (needMcp) {
+        const names = commandsOutcome.ok ? commandNames(commandsOutcome.response) : [];
+        if (!names.includes(MCP_COMMAND)) {
+          this.emit({
+            type: "notice",
+            level: "warning",
+            message: "This Pi can't attach MCP servers (that needs Pi 1.1 or later); mcpServers were not attached",
+            raw: { mcpServers: this.options.mcpServers },
+          });
+        }
+      }
+    }
+
+    // Fresh sessions have 0 usage; on resumed sessions fetch prior stats asynchronously
+    // so initialize() and the first prompt never block on an extra round-trip.
+    if (this.#resumed) {
+      void this.#sendCommand({ type: "get_session_stats" }).catch(() => undefined);
     }
   }
 
@@ -126,15 +241,47 @@ export class PiSession extends BaseSession {
   /** `model.changed` is emitted from the response, which carries the resolved model. */
   override async setModel(model: string): Promise<void> {
     const selection = splitModel(model, this.#translations.currentProvider);
-    await this.#sendCommand({
+    const response = await this.#sendCommand({
       type: "set_model",
       provider: selection.provider,
       modelId: selection.modelId,
     });
+    const data = recordValue(response["data"]);
+    const resolvedId = typeof data?.["id"] === "string" ? data["id"] : selection.modelId;
+    const resolvedProvider = typeof data?.["provider"] === "string" ? data["provider"] : selection.provider;
+    this.#currentModel = `${resolvedProvider}/${resolvedId}`;
+  }
+
+  /** Apply a reasoning effort level live (used by warm standby pool claim). */
+  async setEffort(effort: ReasoningEffort | null): Promise<void> {
+    const level = effort
+      ? thinkingLevel(effort)
+      : this.#effortApplied
+        ? this.#startThinking
+        : undefined;
+    if (level === undefined || level === this.#currentThinking) return;
+    await this.#sendCommand({ type: "set_thinking_level", level });
+    this.#currentThinking = level;
+    this.#effortApplied = effort !== null;
   }
 
   override async listModels(): Promise<ModelInfo[]> {
     return parsePiModels(await this.#sendCommand({ type: "get_available_models" }));
+  }
+
+  /**
+   * The gate takes the new mode through its own command, which Pi runs at
+   * once, mid-turn too. Its presence is confirmed first: an unknown command
+   * would go to the model as a prompt.
+   */
+  override async setPermissionMode(mode: PermissionMode): Promise<void> {
+    await this.#verifyPermissionGate(true);
+    const response = await this.#sendCommand({ type: "prompt", message: `/${MODE_COMMAND} ${mode}` });
+    if (recordValue(response["data"])?.["disposition"] !== "handled") {
+      throw new ProtocolError("pi", "Pi's klein-kit permission gate did not take the new mode");
+    }
+    this.permissionMode = mode;
+    this.emit({ type: "mode.changed", mode, raw: response });
   }
 
   protected async sendNative(
@@ -142,20 +289,63 @@ export class PiSession extends BaseSession {
     options: TurnOptions,
     _turnId: string,
   ): Promise<void> {
-    if (options.model) await this.setModel(options.model);
-    if (options.reasoningEffort) {
-      // `set_thinking_level` answers with no payload, so the request is the
-      // only source for the resulting mode.
-      const level = thinkingLevel(options.reasoningEffort);
-      const response = await this.#sendCommand({ type: "set_thinking_level", level });
-      this.emit({ type: "mode.changed", mode: level, raw: response });
+    this.#sawSettled = false;
+    const modelPromise = options.model !== undefined && !this.#isSameModel(options.model)
+      ? this.setModel(options.model)
+      : undefined;
+    const promptPromise = normalizeInput(input);
+    const [, prompt] = await Promise.all([modelPromise, promptPromise]);
+    // Stop came while the model or attachments were being prepared: Pi's abort
+    // found no run, so the prompt must not start one.
+    if (this.consumeEarlyInterrupt()) {
+      this.completeTurn({ stopReason: "interrupted" });
+      return;
     }
-    const prompt = await normalizeInput(input);
-    await this.#sendCommand({
+    // The level is session state: Auto (null) puts back the one Pi started with.
+    const level = options.reasoningEffort
+      ? thinkingLevel(options.reasoningEffort)
+      : options.reasoningEffort === null && this.#effortApplied
+        ? this.#startThinking
+        : undefined;
+    let thinkingCommand: Promise<PiRecord> | undefined;
+    if (level !== undefined && level !== this.#currentThinking) {
+      // Pipeline `set_thinking_level` directly ahead of `prompt` on Pi's FIFO
+      // stdin so prompt dispatch never stalls on an extra round-trip + get_state.
+      thinkingCommand = this.#sendCommand({ type: "set_thinking_level", level });
+      this.#currentThinking = level;
+      this.#effortApplied = options.reasoningEffort !== null;
+    }
+    const promptCommand = this.#sendCommand({
       type: "prompt",
       message: prompt.message,
       ...(prompt.images.length > 0 ? { images: prompt.images } : {}),
     });
+    if (thinkingCommand !== undefined) {
+      await thinkingCommand;
+      // Read back the clamped level asynchronously without blocking prompt dispatch.
+      void this.#sendCommand({ type: "get_state" }).then(
+        (state) => {
+          const applied = recordValue(state["data"])?.["thinkingLevel"];
+          const resolved = typeof applied === "string" ? applied : level!;
+          this.#currentThinking = resolved;
+          this.emit({ type: "effort.changed", effort: resolved, raw: state });
+        },
+        () => undefined,
+      );
+    }
+    const response = await promptCommand;
+    // "handled": an extension command or input handler consumed the prompt and
+    // no run started, so no agent_end will ever arrive to finish this turn.
+    if (recordValue(response["data"])?.["disposition"] === "handled") {
+      this.completeTurn({ raw: response });
+    }
+  }
+
+  #isSameModel(model: string): boolean {
+    if (this.#currentModel === undefined) return false;
+    if (model === this.#currentModel) return true;
+    const provider = this.#translations.currentProvider;
+    return provider !== undefined && `${provider}/${model}` === this.#currentModel;
   }
 
   protected async respondNative(
@@ -165,7 +355,7 @@ export class PiSession extends BaseSession {
     this.#write({
       type: "extension_ui_response",
       id: request.id,
-      value: response.behavior === "allow" ? "Allow" : "Deny",
+      value: response.behavior !== "allow" ? "Deny" : response.scope === "session" ? ALLOW_FOR_CHAT : ALLOW,
     });
   }
 
@@ -179,8 +369,13 @@ export class PiSession extends BaseSession {
       pending.reject(new Error("Pi session closed"));
     }
     this.#pending.clear();
-    if (this.#child.exitCode !== null || this.#child.signalCode !== null) return;
-    this.#child.stdin.end();
+    const running = this.#child.exitCode === null && this.#child.signalCode === null;
+    if (running && this.#child.stdin.writable) {
+      // Closing stdin is Pi's documented orderly shutdown; the process-tree
+      // termination below is the backstop and also reaps stray descendants.
+      this.#child.stdin.end();
+      await waitForChildExit(this.#child, 500);
+    }
     await terminateProcessTree(this.#child);
   }
 
@@ -189,7 +384,7 @@ export class PiSession extends BaseSession {
     return {
       process: this.#child,
       get stderr() {
-        return session.#stderr;
+        return session.#stderr.toString();
       },
       send(command) {
         return session.#sendCommand(command);
@@ -208,7 +403,7 @@ export class PiSession extends BaseSession {
       for (const line of this.#decoder.end()) this.#consumeLine(line);
     });
     this.#child.stderr.on("data", (chunk: Buffer) => {
-      this.#stderr = `${this.#stderr}${chunk.toString("utf8")}`.slice(-16_384);
+      this.#stderr.append(chunk.toString("utf8"));
     });
     this.#child.on("error", (error) => {
       this.#rejectPending(error);
@@ -216,11 +411,12 @@ export class PiSession extends BaseSession {
     });
     this.#child.on("exit", (code, signal) => {
       if (this.#expectedExit) return;
+      const stderr = this.#stderr.toString();
       const detail = code === 0
         ? undefined
-        : `Pi exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? "unknown"}`})${this.#stderr.trim() ? `: ${this.#stderr.trim()}` : ""}`;
+        : `Pi exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? "unknown"}`})${stderr.trim() ? `: ${stderr.trim()}` : ""}`;
       this.#rejectPending(new Error(detail ?? "Pi exited"));
-      this.handleBackendExit(detail);
+      this.handleBackendExit(detail, { stderr });
     });
   }
 
@@ -238,6 +434,14 @@ export class PiSession extends BaseSession {
       this.emit({ type: "unknown", nativeType: "non_object", raw });
       return;
     }
+    if (record["type"] === "agent_start") {
+      this.#sawSettled = false;
+    } else if (record["type"] === "agent_settled") {
+      this.#sawSettled = true;
+      const wake = this.#settledWaiter;
+      this.#settledWaiter = undefined;
+      wake?.();
+    }
     this.#translate(record);
     if (record["type"] === "response") this.#settleResponse(record);
   }
@@ -248,28 +452,22 @@ export class PiSession extends BaseSession {
         this.emit(translation.event);
       } else if (translation.kind === "complete") {
         void this.#completeWhenIdle(translation.stopReason, translation.raw);
-      } else {
-        this.emit({
-          type: "session.error",
-          error: { message: translation.message },
-          raw: translation.raw,
-        });
+      } else if (this.turnActive) {
+        // Only the turn reports the failure; with no turn to fail, the session does.
+        this.withdrawPermissions();
         this.failTurn(translation.message);
+      } else {
+        this.emit({ type: "session.error", error: { message: translation.message }, raw: translation.raw });
       }
     }
   }
 
-  /**
-   * Every mode but full-auto depends on the injected gate extension, and Pi
-   * keeps extension load failures off the RPC stream entirely — so confirm the
-   * gate is live rather than silently running each tool unapproved.
-   */
-  async #verifyPermissionGate(): Promise<void> {
-    if (this.permissionMode === "full-auto") return;
-    let commands: unknown;
+  async #verifyPermissionGate(always = false): Promise<void> {
+    if (this.#gateVerified || (this.permissionMode === "full-auto" && !always)) return;
+    let names: (string | undefined)[];
     try {
       const response = await this.#sendCommand({ type: "get_commands" });
-      commands = recordValue(response["data"])?.["commands"];
+      names = commandNames(response);
     } catch {
       // Fail closed: an unverifiable gate means tools could run unapproved.
       throw new ProtocolError(
@@ -277,24 +475,23 @@ export class PiSession extends BaseSession {
         `Could not confirm the klein-kit permission gate loaded into Pi, so "${this.permissionMode}" cannot be enforced`,
       );
     }
-    const loaded = Array.isArray(commands)
-      && commands.some((command) => recordValue(command)?.["name"] === GATE_COMMAND);
-    if (!loaded) {
+    if (!names.includes(GATE_COMMAND) || !names.includes(MODE_COMMAND)) {
       throw new ProtocolError(
         "pi",
         `Pi did not load the klein-kit permission gate, so "${this.permissionMode}" could not be enforced`,
       );
     }
+    this.#gateVerified = true;
   }
 
   /**
    * Pi's own comment on `agent_end`: "the run is considered idle later, after all
    * awaited listeners finish". Sending the next prompt before then is rejected
-   * with "Agent is already processing", so settle against `get_state` first.
-   * (0.80.4+ has an `agent_settled` event; the installed version may not.)
+   * with "Agent is already processing", so settle against `agent_settled`
+   * (Pi 0.80.4+) or `get_state` polling on older releases.
    */
   async #completeWhenIdle(stopReason: StopReason | undefined, raw: unknown): Promise<void> {
-    for (let attempt = 0; attempt < IDLE_POLL_ATTEMPTS; attempt += 1) {
+    for (let attempt = 0; attempt < IDLE_POLL_ATTEMPTS && !this.#sawSettled; attempt += 1) {
       let streaming: boolean;
       try {
         const response = await this.#sendCommand({ type: "get_state" });
@@ -302,22 +499,45 @@ export class PiSession extends BaseSession {
       } catch {
         break; // The process went away; completing beats hanging the turn.
       }
-      if (!streaming) break;
-      await new Promise((resolve) => setTimeout(resolve, IDLE_POLL_INTERVAL_MS));
+      if (!streaming || this.#sawSettled) break;
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          clearTimeout(timer);
+          if (this.#settledWaiter === done) this.#settledWaiter = undefined;
+          resolve();
+        };
+        this.#settledWaiter = done;
+        const timer = setTimeout(done, IDLE_POLL_INTERVAL_MS);
+      });
     }
-    this.completeTurn({ ...(stopReason ? { stopReason } : {}), raw });
+    this.#sawSettled = false;
+    // Nothing outlives the run that asked, and Pi never says a dialog is moot.
+    if (this.turnActive) this.withdrawPermissions();
+    this.completeTurn({
+      ...(stopReason ? { stopReason } : {}),
+      // Pi's only limit stop is the model's output cap ("length"); the next reply can pick up from there.
+      ...(stopReason === "limit"
+        ? { stopDetail: "The reply hit the model's output limit and was cut short.", stopContinuable: true }
+        : {}),
+      raw,
+    });
   }
 
   #settleResponse(response: PiRecord): void {
     const id = typeof response["id"] === "string" ? response["id"] : undefined;
-    if (!id) return;
-    const pending = this.#pending.get(id);
-    if (!pending) return;
-    this.#pending.delete(id);
-    if (response["success"] === false) {
-      pending.reject(new Error(
-        typeof response["error"] === "string" ? response["error"] : "Pi rejected an RPC command",
-      ));
+    const pending = id !== undefined ? this.#pending.get(id) : undefined;
+    const error = response["success"] === false
+      ? typeof response["error"] === "string" ? response["error"] : "Pi rejected an RPC command"
+      : undefined;
+    if (!pending) {
+      // Nobody waits to hear of this rejection, so the session reports it,
+      // unless it is closing: close rejected every caller already.
+      if (error !== undefined && !this.closed) this.emit({ type: "session.error", error: { message: error }, raw: response });
+      return;
+    }
+    this.#pending.delete(id as string);
+    if (error !== undefined) {
+      pending.reject(new Error(error));
       return;
     }
     pending.resolve(response);
@@ -345,6 +565,19 @@ export class PiSession extends BaseSession {
     for (const pending of this.#pending.values()) pending.reject(error);
     this.#pending.clear();
   }
+}
+
+function waitForChildExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      child.off("exit", done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    child.once("exit", done);
+  });
 }
 
 export function parsePiModels(value: unknown): ModelInfo[] {
@@ -393,10 +626,11 @@ function thinkingLevel(effort: ReasoningEffort): string {
     case "low": return "low";
     case "medium": return "medium";
     case "high": return "high";
-    case "xhigh":
+    case "xhigh": return "xhigh";
+    // Pi 0.80.4+ has "max" above xhigh (only on models that support it).
     case "max":
     case "ultra":
-      return "xhigh";
+      return "max";
   }
 }
 
@@ -406,33 +640,40 @@ interface PiImage {
   mimeType: string;
 }
 
-async function normalizeInput(input: UserInput): Promise<{ message: string; images: PiImage[] }> {
-  if (typeof input === "string") return { message: input, images: [] };
-  const text: string[] = [];
-  const images: PiImage[] = [];
-  for (const part of input) await appendInputPart(part, text, images);
-  return { message: text.join("\n"), images };
+function commandNames(response: PiRecord): (string | undefined)[] {
+  const commands = recordValue(response["data"])?.["commands"];
+  return Array.isArray(commands)
+    ? commands.map((command) => {
+        const name = recordValue(command)?.["name"];
+        return typeof name === "string" ? name : undefined;
+      })
+    : [];
 }
 
-async function appendInputPart(
-  part: UserInputPart,
-  text: string[],
-  images: PiImage[],
-): Promise<void> {
-  if (part.type === "text") {
-    text.push(part.text);
-    return;
+async function normalizeInput(input: UserInput): Promise<{ message: string; images: PiImage[] }> {
+  if (typeof input === "string") return { message: input, images: [] };
+  const resolved = await Promise.all(
+    input.map(async (part): Promise<{ kind: "text"; text: string } | { kind: "image"; image: PiImage }> => {
+      if (part.type === "text") return { kind: "text", text: part.text };
+      if (part.type === "file") return { kind: "text", text: `Use the file at ${part.path}` };
+      const data = await readFile(part.path);
+      return {
+        kind: "image",
+        image: {
+          type: "image",
+          data: data.toString("base64"),
+          mimeType: imageMimeType(part.path),
+        },
+      };
+    }),
+  );
+  const text: string[] = [];
+  const images: PiImage[] = [];
+  for (const item of resolved) {
+    if (item.kind === "text") text.push(item.text);
+    else images.push(item.image);
   }
-  if (part.type === "file") {
-    text.push(`Use the file at ${part.path}`);
-    return;
-  }
-  const data = await readFile(part.path);
-  images.push({
-    type: "image",
-    data: data.toString("base64"),
-    mimeType: imageMimeType(part.path),
-  });
+  return { message: text.join("\n"), images };
 }
 
 function imageMimeType(path: string): string {

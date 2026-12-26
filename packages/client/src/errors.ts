@@ -26,6 +26,62 @@ export function connectionLost(detail: string): RemoteError {
 }
 
 /**
+ * Turn what a socket reported when it failed to connect (`ws` error codes and
+ * messages, or a TLS error on a pinned connection) into a sentence that says
+ * what to check. A certificate the client can't trust comes back as
+ * BAD_REQUEST, since retrying can't fix it; everything else is CONNECTION_LOST
+ * and worth retrying.
+ */
+export function describeSocketFailure(
+  failure: { code?: string; message: string },
+  wsUrl: string,
+  pinned: boolean,
+): RemoteError {
+  const { code = "", message } = failure;
+  let where = wsUrl;
+  let host = wsUrl;
+  let secure = false;
+  try {
+    const parsed = new URL(wsUrl);
+    host = parsed.hostname;
+    where = parsed.host;
+    secure = parsed.protocol === "wss:";
+  } catch {
+    // Keep the raw URL in the message.
+  }
+  const status = /Unexpected server response: (\d+)/.exec(message)?.[1];
+  if (code === "ECONNREFUSED") {
+    return connectionLost(`nothing is listening at ${where}; is klein serve running on that port?`);
+  }
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
+    return connectionLost(`can't find ${host}; check the address`);
+  }
+  if (code === "ETIMEDOUT" || code === "EHOSTUNREACH" || code === "ENETUNREACH" || code === "EHOSTDOWN") {
+    return connectionLost(`can't reach ${where}; check the network or VPN`);
+  }
+  if (!pinned && secure && /CERT|SELF_SIGNED|UNABLE_TO_VERIFY|ERR_TLS/.test(code)) {
+    const reason = message.split(";")[0]?.trim() || "untrusted certificate";
+    return new RemoteError(
+      "BAD_REQUEST",
+      `${where} has a certificate this computer doesn't trust (${reason}); add the fingerprint klein serve printed`,
+    );
+  }
+  if (secure && (code === "EPROTO" || /wrong version number/i.test(message))) {
+    return connectionLost(`${where} doesn't speak TLS; try ws:// instead of wss://`);
+  }
+  if (!secure && (code === "ECONNRESET" || /socket hang up/i.test(message))) {
+    return connectionLost(`${where} hung up during the handshake; if it serves TLS, use wss://`);
+  }
+  if (status === "404") {
+    return connectionLost(`${where} answered, but not as a klein server (HTTP 404); check the address`);
+  }
+  if (status !== undefined) {
+    return connectionLost(`${where} turned the connection down (HTTP ${status})`);
+  }
+  return connectionLost(message);
+}
+
+/**
  * Rebuild the closest core error class from a wire error, so `instanceof`
  * checks written against @klein-kit/core keep working across the wire.
  */

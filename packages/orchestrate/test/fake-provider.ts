@@ -6,6 +6,7 @@ import type {
   ProviderCapabilities,
   ProviderId,
   SessionOptions,
+  StopReason,
   TurnOptions,
   UserInput,
 } from "@klein-kit/core";
@@ -32,6 +33,11 @@ export interface ScriptedReply {
   text: string | ((prompt: string) => string);
   /** Paths this "turn" pretends to have edited. */
   touches?: string[];
+  /** Top-level messages sent before `text`, within the same turn. */
+  before?: string[];
+  stopReason?: StopReason;
+  /** Never finish on its own; an interrupt ends it as "interrupted". */
+  hang?: boolean;
 }
 
 /**
@@ -39,10 +45,18 @@ export interface ScriptedReply {
  * prompt consumes the next reply in the script; the script is shared across
  * sessions so multi-step workflows can be driven deterministically.
  */
-export function installFakeProvider(id: ProviderId, script: ScriptedReply[]): {
+export function installFakeProvider(
+  id: ProviderId,
+  script: ScriptedReply[],
+  options: { createDelayMs?: number } = {},
+): {
   prompts: string[];
+  /** Options each session was created with, in order. */
+  sessions: SessionOptions[];
 } {
   const prompts: string[] = [];
+  const sessions: SessionOptions[] = [];
+  const createDelayMs = options.createDelayMs ?? 0;
 
   class FakeSession extends BaseSession {
     constructor(options: SessionOptions) {
@@ -56,6 +70,8 @@ export function installFakeProvider(id: ProviderId, script: ScriptedReply[]): {
       const reply = script.shift();
       if (!reply) throw new Error("fake script exhausted");
       const text = typeof reply.text === "function" ? reply.text(prompt) : reply.text;
+      for (const message of reply.before ?? []) this.emit({ type: "message.completed", text: message, turnId });
+      if (reply.hang) return;
       this.emit({ type: "message.delta", text, turnId });
       this.emit({ type: "message.completed", text, turnId });
       if (reply.touches) {
@@ -65,11 +81,13 @@ export function installFakeProvider(id: ProviderId, script: ScriptedReply[]): {
           turnId,
         });
       }
-      this.completeTurn();
+      this.completeTurn(reply.stopReason !== undefined ? { stopReason: reply.stopReason } : undefined);
     }
 
     protected async respondNative(_req: PermissionRequest, _res: PermissionResponse): Promise<void> {}
-    protected async interruptNative(): Promise<void> {}
+    protected async interruptNative(): Promise<void> {
+      this.completeTurn({ stopReason: "interrupted" });
+    }
     protected async closeNative(): Promise<void> {}
     raw<T>(): T {
       return undefined as T;
@@ -83,9 +101,11 @@ export function installFakeProvider(id: ProviderId, script: ScriptedReply[]): {
       return { provider: id, installed: true, version: "fake", authenticated: true };
     },
     async createSession(options) {
+      sessions.push(options);
+      if (createDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, createDelayMs));
       return new FakeSession(options);
     },
   };
   registerAdapter(id, async () => adapter);
-  return { prompts };
+  return { prompts, sessions };
 }

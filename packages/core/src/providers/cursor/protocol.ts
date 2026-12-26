@@ -19,6 +19,8 @@ export type CursorEvent =
   | (Unstamped<"session.started"> & { raw: unknown })
   | (Unstamped<"message.delta"> & { raw: unknown })
   | (Unstamped<"message.completed"> & { raw: unknown })
+  | (Unstamped<"reasoning.delta"> & { raw: unknown })
+  | (Unstamped<"reasoning.completed"> & { raw: unknown })
   | (Unstamped<"tool.started"> & { raw: unknown })
   | (Unstamped<"tool.output"> & { raw: unknown })
   | (Unstamped<"tool.completed"> & { raw: unknown })
@@ -29,9 +31,29 @@ export type CursorEvent =
 
 export type CursorEmit = (event: CursorEvent) => void;
 
+/**
+ * What one turn's assistant records have said so far. Without
+ * `--stream-partial-output` there are no deltas and each assistant record is
+ * a whole message: the one before a tool call is the only carrier of that
+ * text. And `result` repeats the turn's messages run together, so only what
+ * follows them there is news: text no assistant record carried.
+ */
+export interface CursorTurnText {
+  /** Deltas arrived since the last whole message, so a flush repeats them. */
+  streamed: boolean;
+  /** The whole messages emitted this turn, run together as `result` runs them. */
+  said: string;
+}
+
+export function createCursorTurnText(): CursorTurnText {
+  return { streamed: false, said: "" };
+}
+
 export interface CursorTranslateContext {
   /** Workspace klein-kit asked for; `system/init` echoing a different one is a notice. */
   cwd: string;
+  /** The turn's text so far; one per turn, shared by all its records. */
+  text: CursorTurnText;
   /** Receives the terminal `result` record so the session can end the turn. */
   onResult(result: CursorRecord): void;
 }
@@ -58,7 +80,7 @@ export function translateCursorEvent(
       translateInit(raw, emit, context);
       return;
     case "assistant":
-      translateAssistant(raw, emit);
+      translateAssistant(raw, emit, context.text);
       return;
     case "tool_call":
       translateToolCall(raw, emit);
@@ -71,9 +93,51 @@ export function translateCursorEvent(
     case "result":
       translateResult(raw, emit, context);
       return;
+    case "thinking":
+      translateThinking(raw, emit);
+      return;
+    case "retry":
+      translateRetry(raw, emit);
+      return;
     default:
       emit(unknownEvent(raw));
   }
+}
+
+/**
+ * `thinking` records (CLI 2026.09+): `delta` carries text, `completed` carries
+ * none — the block's text is only the concatenated deltas.
+ */
+function translateThinking(raw: CursorRecord, emit: CursorEmit): void {
+  const subtype = stringField(raw, "subtype");
+  const text = stringField(raw, "text");
+  if (subtype === "delta" && text !== undefined) {
+    emit({ type: "reasoning.delta", text, raw });
+    return;
+  }
+  if (subtype === "completed") {
+    emit({ type: "reasoning.completed", raw });
+    return;
+  }
+  emit(unknownEvent(raw));
+}
+
+/** `retry` records: `starting` (with `attempt`) and `resuming` from a checkpoint. */
+function translateRetry(raw: CursorRecord, emit: CursorEmit): void {
+  const subtype = stringField(raw, "subtype");
+  const attempt = typeof raw["attempt"] === "number" ? ` (attempt ${String(raw["attempt"])})` : "";
+  if (subtype === "starting" || subtype === "resuming") {
+    emit({
+      type: "notice",
+      level: "warning",
+      message: subtype === "starting"
+        ? `Cursor is retrying the request${attempt}`
+        : "Cursor is resuming the turn from a checkpoint after a failure",
+      raw,
+    });
+    return;
+  }
+  emit(unknownEvent(raw));
 }
 
 function translateInit(raw: CursorRecord, emit: CursorEmit, context: CursorTranslateContext): void {
@@ -83,12 +147,12 @@ function translateInit(raw: CursorRecord, emit: CursorEmit, context: CursorTrans
   }
   const nativeSessionId = stringField(raw, "session_id");
   const model = stringField(raw, "model");
-  const mode = stringField(raw, "permissionMode");
+  // init's permissionMode is Cursor's own ("default" in print mode), not a
+  // Klein mode; it stays in raw.
   emit({
     type: "session.started",
     ...(nativeSessionId ? { nativeSessionId } : {}),
     ...(model ? { model } : {}),
-    ...(mode ? { mode } : {}),
     raw,
   });
 
@@ -114,21 +178,25 @@ function translateInit(raw: CursorRecord, emit: CursorEmit, context: CursorTrans
   }
 }
 
-function translateAssistant(raw: CursorRecord, emit: CursorEmit): void {
+function translateAssistant(raw: CursorRecord, emit: CursorEmit, state: CursorTurnText): void {
   const text = assistantText(raw);
   if (text === undefined) {
     emit(unknownEvent(raw));
     return;
   }
   if (isCursorAssistantDelta(raw)) {
+    state.streamed = true;
     emit({ type: "message.delta", text, raw });
     return;
   }
-  if ("timestamp_ms" in raw) {
+  if ("timestamp_ms" in raw && state.streamed) {
     // Buffered pre-tool flush: the deltas around it already carried this text.
     emit({ type: "unknown", nativeType: "assistant.buffered_flush", raw });
     return;
   }
+  // The end-of-turn flush, or without partial output a pre-tool message.
+  state.streamed = false;
+  state.said += text;
   emit({ type: "message.completed", text, raw });
 }
 
@@ -138,17 +206,14 @@ function translateResult(
   context: CursorTranslateContext,
 ): void {
   const text = stringField(raw, "result");
-  if (text !== undefined) emit({ type: "message.completed", text, raw });
+  // An error result's text is the turn's failure, not a reply.
+  if (text !== undefined && raw["is_error"] !== true) {
+    const said = context.text.said;
+    const rest = said && text.startsWith(said) ? text.slice(said.length) : text;
+    if (rest.trim()) emit({ type: "message.completed", text: rest, raw });
+  }
   const usage = extractUsage(recordField(raw, "usage"));
   if (hasUsage(usage)) emit({ type: "usage.updated", usage, raw });
-  if (raw["is_error"] === true) {
-    emit({
-      type: "notice",
-      level: "error",
-      message: text ?? "Cursor returned an error result",
-      raw,
-    });
-  }
   context.onResult(raw);
 }
 
@@ -322,13 +387,14 @@ function assistantText(raw: CursorRecord): string | undefined {
 }
 
 /**
- * The CLI stream carries no usage today; the SDK does. Parse both spellings so
- * the adapter folds usage in for free if Cursor ever backports it.
+ * The terminal `result` carries `usage` (CLI 2026.09+: `inputTokens`,
+ * `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, with input already net
+ * of cache). The SDK's spellings are accepted as well.
  */
 const USAGE_FIELDS: ReadonlyArray<readonly [keyof Usage, readonly string[]]> = [
   ["inputTokens", ["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]],
   ["outputTokens", ["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]],
-  ["cachedInputTokens", ["cachedInputTokens", "cached_input_tokens"]],
+  ["cachedInputTokens", ["cachedInputTokens", "cached_input_tokens", "cacheReadTokens"]],
   ["reasoningTokens", ["reasoningTokens", "reasoning_tokens"]],
   ["contextUsed", ["contextUsed", "context_used"]],
   ["contextWindow", ["contextWindow", "context_window"]],

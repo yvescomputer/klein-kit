@@ -1,3 +1,6 @@
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { SessionOptions } from "../types/session.js";
 import {
@@ -7,9 +10,11 @@ import {
   translatePiRecord,
 } from "./pi/protocol.js";
 import type { PiRecord, PiTranslation, PiTranslationState } from "./pi/protocol.js";
-import { buildPiSpawnArgs, parsePiModels } from "./pi/session.js";
-import permissionGate, { GATE_COMMAND } from "./pi/permission-gate.js";
-import type { PiToolCallHandler } from "./pi/permission-gate.js";
+import { PiSession, buildPiSpawnArgs, parsePiModels, piMcpServers } from "./pi/session.js";
+import { PI_CAPABILITIES } from "./pi.js";
+import { asarUnpackedPath } from "../internal/platform.js";
+import permissionGate, { ALLOW_FOR_CHAT, GATE_COMMAND, MCP_COMMAND, MCP_SERVERS_ENV, MODE_COMMAND, READ_ONLY_TOOLS } from "./pi/permission-gate.js";
+import type { PiExtensionApi, PiToolCallHandler } from "./pi/permission-gate.js";
 
 describe("Pi JSON/RPC framing", () => {
   it("normalizes get_available_models responses", () => {
@@ -59,21 +64,41 @@ describe("Pi spawn construction", () => {
       "--mode", "rpc",
       "--session", "019fb807-8b1c-73ab-99b9-7deffce49b7d",
       "--model", "openai-codex/gpt-5.5",
-      "--thinking", "xhigh",
+      "--thinking", "max",
       "--append-system-prompt", "Keep changes focused.",
       "-ne", "-e", "/adapter/permission-gate.js",
     ]);
   });
 
-  it("withholds the mutating tools in read-only mode", () => {
+  it("leaves read-only to the gate, so the chat can leave it again", () => {
     expect(buildPiSpawnArgs({}, {
       permissionExtensionPath: "/adapter/permission-gate.js",
       permissionMode: "read-only",
     })).toEqual([
       "--mode", "rpc",
-      "--tools", "read,grep,find,ls",
       "-ne", "-e", "/adapter/permission-gate.js",
     ]);
+  });
+});
+
+describe("Pi permission gate path", () => {
+  it("points Pi at the unpacked copy when the app is packed into app.asar", () => {
+    expect(asarUnpackedPath(
+      "/opt/Klein/resources/app.asar/node_modules/@klein-kit/core/dist/providers/pi/permission-gate.js",
+    )).toBe(
+      "/opt/Klein/resources/app.asar.unpacked/node_modules/@klein-kit/core/dist/providers/pi/permission-gate.js",
+    );
+    expect(asarUnpackedPath(
+      "C:\\Program Files\\Klein\\resources\\app.asar\\node_modules\\@klein-kit\\core\\dist\\providers\\pi\\permission-gate.js",
+    )).toBe(
+      "C:\\Program Files\\Klein\\resources\\app.asar.unpacked\\node_modules\\@klein-kit\\core\\dist\\providers\\pi\\permission-gate.js",
+    );
+  });
+
+  it("leaves a path outside any archive alone", () => {
+    expect(asarUnpackedPath("/work/klein/packages/core/dist/providers/pi/permission-gate.js"))
+      .toBe("/work/klein/packages/core/dist/providers/pi/permission-gate.js");
+    expect(asarUnpackedPath("/work/app.asar.unpacked/gate.js")).toBe("/work/app.asar.unpacked/gate.js");
   });
 });
 
@@ -96,8 +121,9 @@ describe("Pi native event translation", () => {
       type: "session.started",
       nativeSessionId: "019fb807-8b1c-73ab-99b9-7deffce49b7d",
       model: "openai-codex/gpt-5.5",
-      mode: "high",
     });
+    // A thinking level is not a permission mode.
+    expect(started).not.toHaveProperty("mode");
     expect(started?.raw).toBe(stateFixture);
 
     events({ type: "message_start", message: { role: "assistant", content: [] } }, state);
@@ -350,7 +376,7 @@ describe("Pi native event translation", () => {
     expect(state.currentProvider).toBe("anthropic");
   });
 
-  it("surfaces a rejected command without ending the session", () => {
+  it("leaves a rejected command to whoever sent it", () => {
     expect(events({
       id: "klein-2",
       type: "response",
@@ -358,10 +384,23 @@ describe("Pi native event translation", () => {
       success: false,
       error: "Model not found: invalid/model",
     }, createPiTranslationState())).toEqual([
-      expect.objectContaining({
-        type: "session.error",
-        error: { message: "Model not found: invalid/model" },
-      }),
+      expect.objectContaining({ type: "unknown", nativeType: "response.rejected" }),
+    ]);
+  });
+
+  it("reports a failed generation once, through the turn it fails", () => {
+    const state = createPiTranslationState();
+    expect(events({
+      type: "message_update",
+      message: { role: "assistant", errorMessage: "No API key found for anthropic" },
+      assistantMessageEvent: {
+        type: "error",
+        reason: "error",
+        error: { role: "assistant", stopReason: "error", errorMessage: "No API key found for anthropic" },
+      },
+    }, state)).toEqual([expect.objectContaining({ type: "unknown" })]);
+    expect(translatePiRecord({ type: "agent_end", messages: [] }, state)).toEqual([
+      expect.objectContaining({ kind: "fail", message: "No API key found for anthropic" }),
     ]);
   });
 
@@ -418,6 +457,29 @@ describe("Pi native event translation", () => {
     }
   });
 
+  it("keeps the turn open across an agent_end that announces a retry", () => {
+    const state = createPiTranslationState();
+    const failed = {
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      errorMessage: "529 overloaded",
+    };
+    expect(translatePiRecord({ type: "agent_end", messages: [failed], willRetry: true }, state))
+      .toEqual([expect.objectContaining({ kind: "event", event: expect.objectContaining({ type: "unknown" }) })]);
+    // The retried run succeeds; only its agent_end finishes the turn.
+    expect(translatePiRecord({
+      type: "agent_end",
+      messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+      willRetry: false,
+    }, state)).toEqual([expect.objectContaining({ kind: "complete", stopReason: "completed" })]);
+  });
+
+  it("reports thinking level changes as effort changes, not mode changes", () => {
+    expect(events({ type: "thinking_level_changed", level: "max" }, createPiTranslationState())[0])
+      .toMatchObject({ type: "effort.changed", effort: "max" });
+  });
+
   it("surfaces documented but unmapped native events as unknown", () => {
     const state = createPiTranslationState();
     for (const fixture of [
@@ -433,6 +495,217 @@ describe("Pi native event translation", () => {
       expect(events(fixture, state)[0]).toMatchObject({ type: "unknown" });
     }
   });
+});
+
+/** Raw RPC stdout recorded from pi 0.99.2 writing a file (system prompt text trimmed). */
+describe("Pi recorded 0.99.2 stream", () => {
+  const records = readFileSync(
+    new URL("../../test/fixtures/pi-0.99.2-write-file.jsonl", import.meta.url),
+    "utf8",
+  ).split("\n").filter(Boolean).map((line) => JSON.parse(line) as PiRecord);
+
+  it("normalizes a real tool-using run into one completed turn", () => {
+    const state = createPiTranslationState();
+    const translations = records.flatMap((record) => translatePiRecord(record, state));
+    const normalized = translations.flatMap((translation) =>
+      translation.kind === "event" ? [translation.event] : []);
+    const ends = translations.filter((translation) => translation.kind !== "event");
+
+    expect(ends).toEqual([expect.objectContaining({ kind: "complete", stopReason: "completed" })]);
+    expect(normalized.find((event) => event.type === "session.started")).toMatchObject({
+      model: "fake/fake-model",
+    });
+    expect(normalized.filter((event) => event.type === "reasoning.completed"))
+      .toEqual([expect.objectContaining({ text: "Need to write the file." })]);
+    expect(normalized.find((event) => event.type === "tool.started")).toMatchObject({
+      tool: { id: "call_1", name: "write", kind: "file_edit" },
+    });
+    expect(normalized.filter((event) => event.type === "file.changed"))
+      .toEqual([expect.objectContaining({ changes: [{ path: "ok.txt", kind: "create" }] })]);
+    const completed = normalized.filter((event) => event.type === "message.completed");
+    expect(completed.at(-1)).toMatchObject({ text: "ok" });
+    // The transcript's system and user messages are not assistant replies.
+    expect(completed).toHaveLength(1);
+    expect(normalized.filter((event) => event.type === "usage.updated").at(-1))
+      .toMatchObject({ usage: { inputTokens: 200, outputTokens: 10 } });
+  });
+});
+
+describe("Pi RPC session against a scripted pi", () => {
+  /**
+   * A pi that answers every command at once, but set_model only after
+   * `slowModelMs`; it logs each command. With `rejectOnClose`, a set_model
+   * still in flight when stdin closes is rejected on the way out.
+   */
+  function scriptedPi(slowModelMs = 0, promptError?: string, askThenStop = false, rejectOnClose = false) {
+    const directory = mkdtempSync(join(tmpdir(), "klein-fake-pi-"));
+    const binary = join(directory, "pi");
+    const log = join(directory, "commands.log");
+    writeFileSync(log, "");
+    writeFileSync(binary, `#!/usr/bin/env node
+const { appendFileSync } = require("node:fs");
+let buffer = "";
+let modelInFlight;
+const reply = (id, command, data) =>
+  process.stdout.write(JSON.stringify({ id, type: "response", command, success: true, ...(data ? { data } : {}) }) + "\\n");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  let newline;
+  while ((newline = buffer.indexOf("\\n")) >= 0) {
+    const command = JSON.parse(buffer.slice(0, newline));
+    buffer = buffer.slice(newline + 1);
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify(command) + "\\n");
+    if (command.type === "get_state") reply(command.id, "get_state", { sessionId: "fake-session", thinkingLevel: "off", isStreaming: false });
+    else if (command.type === "get_commands") reply(command.id, "get_commands", { commands: [{ name: "${GATE_COMMAND}" }, { name: "${MODE_COMMAND}" }] });
+    else if (command.type === "get_session_stats") reply(command.id, "get_session_stats", { tokens: {}, cost: 0 });
+    else if (command.type === "prompt" && ${JSON.stringify(promptError ?? null)} !== null && !command.message.startsWith("/")) {
+      process.stdout.write(JSON.stringify({ id: command.id, type: "response", command: "prompt", success: false, error: ${JSON.stringify(promptError ?? "")} }) + "\\n");
+      process.stdout.write(JSON.stringify({ id: "stray", type: "response", command: "steer", success: false, error: "nobody asked" }) + "\\n");
+    }
+    else if (command.type === "prompt" && ${askThenStop} && !command.message.startsWith("/")) {
+      // The gate asks; the run is stopped before anyone answers.
+      reply(command.id, "prompt");
+      const title = ${JSON.stringify(PERMISSION_PREFIX)} + JSON.stringify({ toolName: "bash", input: { command: "make" } });
+      process.stdout.write(JSON.stringify({ type: "extension_ui_request", id: "ask-1", method: "select", title, options: ["Allow", "Deny"] }) + "\\n");
+      setTimeout(() => process.stdout.write(JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason: "aborted" }] }) + "\\n"), 20);
+    }
+    else if (command.type === "prompt") reply(command.id, "prompt", { disposition: "handled" });
+    else if (command.type === "set_model") {
+      modelInFlight = command.id;
+      setTimeout(() => reply(command.id, "set_model", { provider: "fake", id: command.modelId }), ${slowModelMs});
+    }
+    else reply(command.id, command.type);
+  }
+});
+process.stdin.on("end", () => {
+  if (${rejectOnClose} && modelInFlight) {
+    process.stdout.write(JSON.stringify({ id: modelInFlight, type: "response", command: "set_model", success: false, error: "Model not found" }) + "\\n");
+  }
+  process.exit(0);
+});
+`);
+    chmodSync(binary, 0o755);
+    const commands = () => readFileSync(log, "utf8").split("\n").filter(Boolean)
+      .map((line) => JSON.parse(line) as { type: string; message?: string });
+    return { directory, binary, commands };
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "finishes a turn whose prompt an extension handled without starting a run",
+    async () => {
+      const { directory, binary } = scriptedPi();
+      const session = new PiSession(PI_CAPABILITIES, { cwd: directory }, binary, {
+        permissionExtensionPath: join(directory, "gate.js"),
+      });
+      await session.initialize();
+      const result = await session.prompt("/my-extension-command");
+      expect(result.stopReason).toBe("completed");
+      await session.close();
+      const child = session.raw<{ process: { exitCode: number | null; signalCode: string | null } }>().process;
+      expect(child.exitCode ?? child.signalCode).not.toBeNull();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "changes the gate's mode in a running chat, even one that started in full-auto",
+    async () => {
+      const { directory, binary, commands } = scriptedPi();
+      const session = new PiSession(PI_CAPABILITIES, { cwd: directory, permissionMode: "full-auto" }, binary, {
+        permissionExtensionPath: join(directory, "gate.js"),
+      });
+      await session.initialize();
+      const changed: string[] = [];
+      session.on("mode.changed", (event) => changed.push(event.mode));
+      await session.setPermissionMode("ask");
+      await session.setPermissionMode("read-only");
+      expect(changed).toEqual(["ask", "read-only"]);
+      // A full-auto chat never checked for the gate at startup; it does before relying on it.
+      expect(commands().map((command) => command.type)).toContain("get_commands");
+      expect(commands().filter((command) => command.type === "prompt").map((command) => command.message)).toEqual([
+        `/${MODE_COMMAND} ask`,
+        `/${MODE_COMMAND} read-only`,
+      ]);
+      await session.close();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "reports a rejected prompt once, as its turn's failure",
+    async () => {
+      const { directory, binary } = scriptedPi(0, "No API key found for anthropic");
+      const session = new PiSession(PI_CAPABILITIES, { cwd: directory }, binary, {
+        permissionExtensionPath: join(directory, "gate.js"),
+      });
+      await session.initialize();
+      const errors: string[] = [];
+      session.on("turn.failed", (event) => errors.push(`turn: ${event.error.message}`));
+      session.on("session.error", (event) => errors.push(`session: ${event.error.message}`));
+      session.on("notice", (event) => errors.push(`notice: ${event.message}`));
+      await expect(session.prompt("hello")).rejects.toThrow("No API key found for anthropic");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // A rejection nobody is waiting for still shows, from the session.
+      expect([...errors].sort()).toEqual(["session: nobody asked", "turn: No API key found for anthropic"]);
+      await session.close();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "does not report a rejection that arrives while the session closes",
+    async () => {
+      const { directory, binary } = scriptedPi(60_000, undefined, false, true);
+      const session = new PiSession(PI_CAPABILITIES, { cwd: directory }, binary, {
+        permissionExtensionPath: join(directory, "gate.js"),
+      });
+      await session.initialize();
+      const errors: string[] = [];
+      session.on("session.error", (event) => errors.push(event.error.message));
+      const turn = session.prompt("hello", { model: "fake/missing" });
+      const settled = Promise.resolve(turn).catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await session.close();
+      await settled;
+      // Close already rejected the set_model; its late answer is nobody's news.
+      expect(errors).toEqual([]);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "settles a gate dialog its run left open when the run ends",
+    async () => {
+      const { directory, binary } = scriptedPi(0, undefined, true);
+      const session = new PiSession(PI_CAPABILITIES, { cwd: directory }, binary, {
+        permissionExtensionPath: join(directory, "gate.js"),
+      });
+      await session.initialize();
+      const seen: string[] = [];
+      session.on("permission.requested", (event) => seen.push(`asked ${event.request.id}`));
+      session.on("permission.resolved", (event) => seen.push(`${event.behavior} ${event.requestId}`));
+      session.on("turn.completed", (event) => seen.push(`completed ${event.result.stopReason}`));
+      await session.prompt("build it");
+      expect(seen).toEqual(["asked ask-1", "canceled ask-1", "completed interrupted"]);
+      await session.close();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "never sends a prompt that was stopped while the model was still being set",
+    async () => {
+      const { directory, binary, commands } = scriptedPi(150);
+      const session = new PiSession(PI_CAPABILITIES, { cwd: directory }, binary, {
+        permissionExtensionPath: join(directory, "gate.js"),
+      });
+      await session.initialize();
+      const turn = session.prompt("long job", { model: "fake/other" });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await session.interrupt();
+      expect(await turn).toEqual(expect.objectContaining({ stopReason: "interrupted" }));
+      expect(commands().map((command) => command.type)).toEqual(
+        expect.arrayContaining(["set_model", "abort"]),
+      );
+      expect(commands().some((command) => command.type === "prompt")).toBe(false);
+      await session.close();
+    },
+  );
 });
 
 describe("Pi permission gate extension", () => {
@@ -470,6 +743,50 @@ describe("Pi permission gate extension", () => {
     });
   });
 
+  it("stops asking about a tool the user allowed for this chat", async () => {
+    const asked: string[] = [];
+    const handler = gateHandler("ask", (title) => {
+      asked.push(title);
+      return asked.length === 1 ? ALLOW_FOR_CHAT : "Deny";
+    });
+    expect(await handler("bash", { command: "npm test" })).toBeUndefined();
+    expect(await handler("bash", { command: "npm run build" })).toBeUndefined();
+    expect(asked).toHaveLength(1);
+    // Only that tool: another one still asks, and is denied here.
+    expect(await handler("write", { path: "a.ts", content: "" })).toMatchObject({ block: true });
+    expect(asked).toHaveLength(2);
+  });
+
+  it("changes mode at runtime, hiding the mutating tools only while read-only", async () => {
+    const { pi, toolCall, sessionStart, commands } = loadGate("read-only");
+    await sessionStart?.();
+    expect(pi.active).toEqual(READ_ONLY_TOOLS);
+    const changeMode = commands.get(MODE_COMMAND);
+    const ask = async (toolName: string) => {
+      let asked = false;
+      const result = await toolCall({ toolName, input: {} }, {
+        hasUI: true,
+        ui: { select: async () => { asked = true; return "Allow"; } },
+      });
+      return { asked, blocked: result !== undefined };
+    };
+    expect(await ask("bash")).toEqual({ asked: false, blocked: true });
+
+    await changeMode?.("ask");
+    expect(pi.active).toEqual(["read", "bash", "edit", "write"]);
+    expect(await ask("bash")).toEqual({ asked: true, blocked: false });
+
+    await changeMode?.("full-auto");
+    expect(await ask("bash")).toEqual({ asked: false, blocked: false });
+    // Nonsense leaves the mode alone.
+    await changeMode?.("sideways");
+    expect(await ask("bash")).toEqual({ asked: false, blocked: false });
+
+    await changeMode?.("read-only");
+    expect(pi.active).toEqual(READ_ONLY_TOOLS);
+    expect(await ask("edit")).toEqual({ asked: false, blocked: true });
+  });
+
   it("denies the tool call when the client answers anything but Allow", async () => {
     expect(await gate("ask", "bash", { command: "npm test" }, { choice: "Deny" })).toMatchObject({
       blocked: true,
@@ -480,11 +797,135 @@ describe("Pi permission gate extension", () => {
   });
 });
 
+describe("Pi MCP servers", () => {
+  it("loads Pi's built-in MCP and tool-search extensions only when there are servers", () => {
+    const gatePath = "/gate.js";
+    const base = { permissionExtensionPath: gatePath, permissionMode: "ask" as const };
+    expect(buildPiSpawnArgs({}, base)).not.toContain("builtin:mcp");
+    expect(buildPiSpawnArgs({}, base)).not.toContain("builtin:tool-search");
+    const args = buildPiSpawnArgs({ mcpServers: [{ name: "klein", url: "http://127.0.0.1:1/mcp/t" }] }, base);
+    expect(args.slice(-6)).toEqual(["-e", gatePath, "-e", "builtin:mcp", "-e", "builtin:tool-search"]);
+  });
+
+  it("hands servers over in Pi's config shape with deferred exposure", () => {
+    expect(
+      piMcpServers([
+        { name: "klein", url: "http://127.0.0.1:1/mcp/t", autoApprove: true, toolTimeoutSec: 1800 },
+        { name: "files", command: "node", args: ["s.mjs"] },
+        { name: "nothing" },
+      ]),
+    ).toEqual([
+      { name: "klein", config: { url: "http://127.0.0.1:1/mcp/t", exposure: "deferred", timeout: 1800 }, autoApprove: true },
+      { name: "files", config: { command: "node", args: ["s.mjs"], exposure: "deferred" } },
+    ]);
+  });
+
+  it("strips tools, MCP, skills, templates, context files, and session persistence for textOnly sessions", () => {
+    const args = buildPiSpawnArgs(
+      {
+        model: "haiku",
+        systemPrompt: "Title this chat.",
+        mcpServers: [{ name: "klein", url: "http://127.0.0.1:1/mcp/t" }],
+        providerOptions: { ephemeral: true, textOnly: true },
+      },
+      { permissionExtensionPath: "/gate.js", permissionMode: "read-only" },
+    );
+    expect(args).toEqual([
+      "--mode", "rpc",
+      "--no-session",
+      "--model", "haiku",
+      "--thinking", "off",
+      "--system-prompt", "Title this chat.",
+      "--no-tools", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files", "-ne",
+    ]);
+  });
+
+  it("registers them with Pi and lets an auto-approved server's tools through without asking", async () => {
+    const previous = process.env[MCP_SERVERS_ENV];
+    process.env[MCP_SERVERS_ENV] = JSON.stringify([
+      { name: "klein-tasks", config: { url: "http://x" }, autoApprove: true },
+      { name: "other", config: { url: "http://y" } },
+    ]);
+    const registered: string[] = [];
+    try {
+      const { toolCall, commands } = loadGate("ask", undefined, (name) => registered.push(name));
+      expect(registered).toEqual(["klein-tasks", "other"]);
+      expect(commands.has(MCP_COMMAND)).toBe(true);
+      let asked = 0;
+      const context = { hasUI: true, ui: { select: async () => { asked += 1; return "Allow"; } } };
+      expect(await toolCall({ toolName: "mcp__klein_tasks__start_task", input: {} }, context)).toBeUndefined();
+      expect(asked).toBe(0);
+      await toolCall({ toolName: "mcp__other__delete", input: {} }, context);
+      expect(asked).toBe(1);
+    } finally {
+      if (previous === undefined) delete process.env[MCP_SERVERS_ENV];
+      else process.env[MCP_SERVERS_ENV] = previous;
+    }
+  });
+
+  it("says nothing was attached on a Pi without MCP support", () => {
+    const previous = process.env[MCP_SERVERS_ENV];
+    process.env[MCP_SERVERS_ENV] = JSON.stringify([{ name: "klein", config: { url: "http://x" } }]);
+    try {
+      const { commands } = loadGate("ask");
+      expect(commands.has(MCP_COMMAND)).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env[MCP_SERVERS_ENV];
+      else process.env[MCP_SERVERS_ENV] = previous;
+    }
+  });
+});
+
 interface GateOutcome {
   asked: boolean;
   blocked?: true;
   reason?: string;
   title?: string;
+}
+
+/** Load the gate into a stand-in for Pi, the way Pi does: hooks, commands and the active tool set. */
+function loadGate(
+  mode: string,
+  defaultTools = ["read", "bash", "edit", "write"],
+  registerMcpServer?: (name: string, config: Record<string, unknown>) => void,
+) {
+  const previous = process.env["KLEIN_KIT_PI_PERMISSION_MODE"];
+  process.env["KLEIN_KIT_PI_PERMISSION_MODE"] = mode;
+  let toolCall: PiToolCallHandler | undefined;
+  let sessionStart: (() => Promise<void>) | undefined;
+  const commands = new Map<string, (args: string) => Promise<void>>();
+  const pi = {
+    active: [...defaultTools],
+    on(event: string, handler: unknown) {
+      if (event === "tool_call") toolCall = handler as PiToolCallHandler;
+      if (event === "session_start") sessionStart = handler as () => Promise<void>;
+    },
+    registerCommand(name: string, options: { handler: (args: string) => Promise<void> }) {
+      commands.set(name, options.handler);
+    },
+    getActiveTools() {
+      return [...pi.active];
+    },
+    setActiveTools(names: string[]) {
+      pi.active = [...names];
+    },
+    ...(registerMcpServer !== undefined ? { registerMcpServer } : {}),
+  };
+  try {
+    permissionGate(pi as PiExtensionApi);
+  } finally {
+    if (previous === undefined) delete process.env["KLEIN_KIT_PI_PERMISSION_MODE"];
+    else process.env["KLEIN_KIT_PI_PERMISSION_MODE"] = previous;
+  }
+  if (!toolCall) throw new Error("the gate registered no tool_call handler");
+  return { pi, toolCall, sessionStart, commands };
+}
+
+/** One gate instance (one Pi process), answering each dialog with `answer`. */
+function gateHandler(mode: string, answer: (title: string) => string | undefined) {
+  const { toolCall } = loadGate(mode);
+  return (toolName: string, input: unknown) =>
+    toolCall({ toolName, input }, { hasUI: true, ui: { select: async (title) => answer(title) } });
 }
 
 /** Drives the extension the way Pi does: register the hook, then fire one tool call. */
@@ -494,22 +935,9 @@ async function gate(
   input: unknown,
   options: { hasUI?: boolean; choice?: string | undefined } = {},
 ): Promise<GateOutcome> {
-  const previous = process.env["KLEIN_KIT_PI_PERMISSION_MODE"];
-  process.env["KLEIN_KIT_PI_PERMISSION_MODE"] = mode;
-  let handler: PiToolCallHandler | undefined;
-  const registered: string[] = [];
-  try {
-    permissionGate({
-      on: (_event, toolCallHandler) => { handler = toolCallHandler; },
-      registerCommand: (name) => { registered.push(name); },
-    });
-  } finally {
-    if (previous === undefined) delete process.env["KLEIN_KIT_PI_PERMISSION_MODE"];
-    else process.env["KLEIN_KIT_PI_PERMISSION_MODE"] = previous;
-  }
-  if (!handler) throw new Error("the gate registered no tool_call handler");
-  // The adapter refuses to start a gated session unless it finds this command.
-  expect(registered).toContain(GATE_COMMAND);
+  const { toolCall: handler, commands } = loadGate(mode);
+  // The adapter refuses to start a gated session unless it finds these commands.
+  expect([...commands.keys()]).toEqual(expect.arrayContaining([GATE_COMMAND, MODE_COMMAND]));
 
   let title: string | undefined;
   const result = await handler({ toolName, input }, {

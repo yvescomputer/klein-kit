@@ -1,0 +1,172 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AccountSession, isAccountLimit } from "../src/account-session.js";
+import { accountEnvironment, addProviderAccount, prepareCodexHistory, listProviderAccounts, removeProviderAccount, updateProviderAccount, type StoredProviderAccount } from "../src/accounts.js";
+import { BaseSession } from "../src/internal/base-session.js";
+import { CLAUDE_CAPABILITIES } from "../src/providers/claude.js";
+import type { ProviderAdapter } from "../src/adapter.js";
+import type { SessionOptions, TurnOptions, UserInput } from "../src/types/session.js";
+import type { PermissionRequest, PermissionResponse } from "../src/types/permissions.js";
+import type { AgentEvent } from "../src/types/events.js";
+
+const sessions: AccountSession[] = [];
+const folders: string[] = [];
+const previous = process.env["KLEIN_ACCOUNTS_DIR"];
+afterEach(async () => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  await Promise.all(sessions.splice(0).map((session) => session.close()));
+  await Promise.all(folders.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+  if (previous === undefined) delete process.env["KLEIN_ACCOUNTS_DIR"]; else process.env["KLEIN_ACCOUNTS_DIR"] = previous;
+});
+class FakeSession extends BaseSession {
+  inputs: UserInput[] = [];
+  constructor(options: SessionOptions, private run: (session: FakeSession) => void) {
+    super("claude", CLAUDE_CAPABILITIES, options);
+    this.nativeSessionId = "native-history";
+  }
+  protected async sendNative(input: UserInput) { this.inputs.push(input); this.run(this); }
+  fail(message = "usage limit reached", code = "usageLimitExceeded") { this.failTurn(message, code); }
+  succeed() { this.emit({ type: "message.completed", text: "done" }); this.completeTurn(); }
+  progress() { this.emit({ type: "tool.started", tool: { id: "write", name: "Write", kind: "file_edit", input: {} } }); }
+  contextLimit() { this.completeTurn({ stopReason: "limit", stopDetail: "context window full" }); }
+  protected async respondNative(_request: PermissionRequest, _response: PermissionResponse) {}
+  protected async interruptNative() { this.completeTurn({ stopReason: "interrupted" }); }
+  protected async closeNative() {}
+  raw<T>(): T { return this as T; }
+}
+async function harness(runs: Array<(session: FakeSession) => void>) {
+  const children: FakeSession[] = [];
+  const options: Array<SessionOptions & { resume?: string; fork?: boolean }> = [];
+  const accounts: StoredProviderAccount[] = runs.map((_, index) => ({ id: crypto.randomUUID(), provider: "claude", name: `Account ${index + 1}`, enabled: true, env: { ACCOUNT: String(index) } }));
+  const adapter: ProviderAdapter = {
+    id: "claude", capabilities: CLAUDE_CAPABILITIES,
+    async detect() { return { provider: "claude", installed: true }; },
+    async createSession(next) {
+      options.push(next);
+      const child = new FakeSession(next, runs[Number(next.env?.["ACCOUNT"])]!);
+      children.push(child);
+      return child;
+    },
+  };
+  const session = new AccountSession(adapter, {}, accounts, 0);
+  sessions.push(session);
+  await session.initialize();
+  return { session, children, options };
+}
+describe("provider accounts", () => {
+  it("copies Codex native history and its fork ancestor without touching credentials", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "klein-history-")); folders.push(directory);
+    const original = join(directory, "original");
+    const target = join(directory, "target");
+    const id = crypto.randomUUID();
+    const ancestor = crypto.randomUUID();
+    await mkdir(join(original, "sessions", "2026"), { recursive: true });
+    const relative = join("sessions", "2026", `rollout-${id}.jsonl`);
+    const parent = join("sessions", "2026", `rollout-${ancestor}.jsonl`);
+    await writeFile(join(original, relative), JSON.stringify({ type: "session_meta", payload: { id, forked_from_id: ancestor } }));
+    await writeFile(join(original, parent), JSON.stringify({ type: "session_meta", payload: { id: ancestor } }));
+    await writeFile(join(original, "auth.json"), "private-source-credentials");
+    const source: StoredProviderAccount = { id: "source", name: "Source", provider: "codex", enabled: true, env: { CODEX_HOME: original } };
+    const destination: StoredProviderAccount = { ...source, id: "destination", env: { CODEX_HOME: target } };
+    await prepareCodexHistory(id, destination, [source, destination], {}, source);
+    expect(await readFile(join(target, relative), "utf8")).toContain(id);
+    expect(await readFile(join(target, parent), "utf8")).toContain(ancestor);
+    await expect(stat(join(target, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+  it("reads each Claude account's own plan without returning credentials", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "klein-account-usage-")); folders.push(directory);
+    process.env["KLEIN_ACCOUNTS_DIR"] = join(directory, "accounts");
+    const original = join(directory, "default");
+    const work = join(directory, "work");
+    for (const [path, token] of [[original, "default-token"], [work, "work-token"]]) {
+      await mkdir(path!, { recursive: true });
+      await writeFile(join(path!, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: token } }));
+    }
+    await addProviderAccount({ provider: "claude", name: "Work", env: { CLAUDE_CONFIG_DIR: work } });
+    const { registerAdapter } = await import("../src/adapter.js");
+    registerAdapter("claude", async () => ({ id: "claude", capabilities: CLAUDE_CAPABILITIES, async detect() { return { provider: "claude", installed: true }; }, async createSession() { throw new Error("not used"); } }));
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => new Response(JSON.stringify({ five_hour: { utilization: init.headers.authorization === "Bearer default-token" ? 95 : 12 } }), { status: 200 })));
+    const { fetchUsage } = await import("../src/usage/index.js");
+    const [usage] = await fetchUsage({ providers: ["claude"], env: { HOME: directory, CLAUDE_CONFIG_DIR: original } });
+    expect(usage?.accounts?.map((entry) => [entry.account.name, entry.plan.windows[0]?.usedPercent])).toEqual([["Default account", 95], ["Work", 12]]);
+    expect(JSON.stringify(usage)).not.toContain("token");
+    expect(JSON.stringify(usage)).not.toContain("CLAUDE_CONFIG_DIR");
+  });
+  it("resumes native history on quota exhaustion, keeps one turn, and advances the queue", async () => {
+    const { session, children, options } = await harness([(child) => child.fail(), (child) => child.succeed()]);
+    const events: AgentEvent[] = [];
+    session.on("turn.failed", (event) => events.push(event));
+    session.on("notice", (event) => events.push(event));
+    const first = session.prompt("task");
+    const second = session.prompt("next");
+    expect(await first).toMatchObject({ turnId: first.turnId, text: "done" });
+    expect(await second).toMatchObject({ turnId: second.turnId, text: "done" });
+    expect(options[1]?.resume).toBe("native-history");
+    expect(children[1]?.inputs).toEqual(["task", "next"]);
+    expect(events.filter((event) => event.type === "turn.failed")).toHaveLength(0);
+    expect(events.filter((event) => event.type === "notice")).toHaveLength(1);
+    expect(options.every((option) => option.onPermissionRequest === undefined)).toBe(true);
+  });
+  it("continues after partial tool execution instead of replaying the original action", async () => {
+    const { session, children } = await harness([(child) => { child.progress(); child.fail(); }, (child) => child.succeed()]);
+    await session.prompt("make a payment");
+    expect(children[1]?.inputs[0]).toContain("do not repeat completed actions");
+  });
+  it("attempts every account at most once and reports the final failure", async () => {
+    const { session, children } = await harness([(child) => child.fail(), (child) => child.fail()]);
+    await expect(session.prompt("task")).rejects.toThrow("usage limit reached");
+    expect(children).toHaveLength(2);
+  });
+  it("skips an unauthenticated default account without treating permission errors as auth failures", async () => {
+    const { session, children } = await harness([(child) => child.fail("Please sign in", "authentication_failed"), (child) => child.succeed()]);
+    expect(await session.prompt("task")).toMatchObject({ text: "done" });
+    expect(children).toHaveLength(2);
+  });
+  it("does not switch for context limits or ordinary errors", async () => {
+    const context = await harness([(child) => child.contextLimit(), (child) => child.succeed()]);
+    expect(await context.session.prompt("task")).toMatchObject({ stopReason: "limit" });
+    expect(context.children).toHaveLength(1);
+    const error = await harness([(child) => child.fail("permission denied", "forbidden"), (child) => child.succeed()]);
+    await expect(error.session.prompt("task")).rejects.toThrow("permission denied");
+    expect(error.children).toHaveLength(1);
+  });
+  it("honors Stop without advancing to another account", async () => {
+    const { session, children } = await harness([() => {}, (child) => child.succeed()]);
+    const turn = session.prompt("task");
+    await session.interrupt();
+    expect(await turn).toMatchObject({ stopReason: "interrupted" });
+    expect(children).toHaveLength(1);
+  });
+  it("does not mistake context and output error codes for account exhaustion", () => {
+    expect(isAccountLimit("context_length_exceeded", "token limit reached")).toBe(false);
+    expect(isAccountLimit("usageLimitExceeded", "limit")).toBe(true);
+    expect(isAccountLimit(undefined, "429 Too Many Requests")).toBe(true);
+    expect(isAccountLimit(undefined, "max output tokens reached")).toBe(false);
+  });
+  it("serializes account updates, protects stored secrets, and removes metadata without deleting profiles", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "klein-accounts-")); folders.push(directory);
+    process.env["KLEIN_ACCOUNTS_DIR"] = directory;
+    const [one, two] = await Promise.all([
+      addProviderAccount({ provider: "cursor", name: "Work", env: { CURSOR_API_KEY: "secret-one" } }),
+      addProviderAccount({ provider: "cursor", name: "Personal", env: { CURSOR_API_KEY: "secret-two" } }),
+    ]);
+    expect(JSON.stringify(await listProviderAccounts())).not.toContain("secret");
+    expect(await listProviderAccounts()).toHaveLength(2);
+    // Windows reports synthesized mode bits rather than NTFS permissions.
+    if (process.platform !== "win32") expect((await stat(join(directory, "accounts.json"))).mode & 0o777).toBe(0o600);
+    expect(await readFile(join(directory, "accounts.json"), "utf8")).toContain("secret-one");
+    await updateProviderAccount(one.id, false);
+    expect((await listProviderAccounts())[0]?.enabled).toBe(false);
+    await removeProviderAccount(two.id);
+    expect(await listProviderAccounts()).toHaveLength(1);
+  });
+  it("clears inherited credentials when selecting a profile", () => {
+    const env = accountEnvironment({ id: "work", name: "Work", provider: "claude", enabled: true, env: { CLAUDE_CONFIG_DIR: "/profiles/work" } }, { ANTHROPIC_API_KEY: "other-account", CLAUDE_CODE_OAUTH_TOKEN: "other-token" });
+    expect(env["ANTHROPIC_API_KEY"]).toBe("");
+    expect(env["CLAUDE_CODE_OAUTH_TOKEN"]).toBe("");
+    expect(env["CLAUDE_CONFIG_DIR"]).toBe("/profiles/work");
+  });
+});

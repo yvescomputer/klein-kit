@@ -10,7 +10,7 @@ export const metadata: Metadata = {
     template: '%s | Klein Kit',
   },
   description:
-    'One TypeScript SDK for every local coding agent. Drive Codex, Claude Code, OpenCode, Cursor, and Pi through a single, protocol-native session API. By Yves Computer Company.',
+    'One TypeScript SDK for every local coding agent. Drive Codex, Claude Code, OpenCode, Cursor, Pi, and Antigravity through a single, protocol-native session API. By Yves Computer Company.',
 };
 
 const inter = Inter({

@@ -12,7 +12,8 @@ export interface ProcessRuntime {
   platform: NodeJS.Platform;
   env: NodeJS.ProcessEnv;
   spawn(command: string, args: string[], options: SpawnOptions): ChildProcess;
-  kill(pid: number, signal: NodeJS.Signals): void;
+  /** Signal `0` only probes whether the target (a process or, negated, a group) exists. */
+  kill(pid: number, signal: NodeJS.Signals | 0): void;
   /** Reading a Windows shim is optional: without it, shims route through cmd.exe. */
   readText?(path: string): string | undefined;
   isFile?(path: string): boolean;
@@ -71,6 +72,20 @@ const defaultRuntime: ProcessRuntime = {
 
 /** Generous ceiling for a shim file; real ones are around a kilobyte. */
 const MAX_SHIM_BYTES = 64 * 1024;
+const MAX_SHIM_CACHE = 64;
+
+interface CachedCmdShim {
+  mtimeMs: number;
+  size: number;
+  target: CmdShimTarget | undefined;
+}
+
+const cmdShimCache = new Map<string, CachedCmdShim>();
+
+/** Clear cached Windows `.cmd` shim resolutions (primarily for tests). */
+export function clearCmdShimCache(): void {
+  cmdShimCache.clear();
+}
 
 const CMD_META = /([()\][%!^"`<>&|;, *?])/g;
 /** cmd.exe has no escape for these: a caret before a newline deletes it. */
@@ -158,10 +173,54 @@ function comspec(runtime: SpawnContext): string {
 function readCmdShim(binary: string, runtime: SpawnContext): CmdShimTarget | undefined {
   const { readText, isFile } = runtime;
   if (!readText || !isFile) return undefined;
+  if (runtime === defaultRuntime) {
+    let info;
+    try {
+      info = statSync(binary);
+    } catch {
+      cmdShimCache.delete(binary);
+      return undefined;
+    }
+    const cached = cmdShimCache.get(binary);
+    if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      return cached.target;
+    }
+    const target = info.size > MAX_SHIM_BYTES
+      ? undefined
+      : resolveCmdShim(binary, {
+          readText: (path) => {
+            if (path === binary) {
+              try { return readFileSync(path, "utf8"); } catch { return undefined; }
+            }
+            return readText(path);
+          },
+          isFile: (path) => isFile(path),
+        });
+    if (cmdShimCache.size >= MAX_SHIM_CACHE) {
+      const oldest = cmdShimCache.keys().next().value;
+      if (oldest !== undefined) cmdShimCache.delete(oldest);
+    }
+    cmdShimCache.set(binary, { mtimeMs: info.mtimeMs, size: info.size, target });
+    return target;
+  }
   return resolveCmdShim(binary, {
     readText: (path) => readText(path),
     isFile: (path) => isFile(path),
   });
+}
+
+const groupListeners = new Set<(pgid: number) => void>();
+
+/**
+ * Hear of every process group a CLI is spawned to lead (POSIX only). The
+ * sessions sweep their groups when they close; a host that can die without
+ * closing them (a crash, SIGKILL) uses this to reap the groups from outside.
+ */
+export function onProcessGroup(listener: (pgid: number) => void): () => void {
+  groupListeners.add(listener);
+  return () => {
+    groupListeners.delete(listener);
+  };
 }
 
 /** Spawn one long-lived CLI in its own POSIX process group. */
@@ -175,7 +234,11 @@ export function spawnAgentProcess(
     ...options,
     detached: !isWindows(runtime.platform),
   }, runtime);
-  return runtime.spawn(plan.command, plan.args, plan.options);
+  const child = runtime.spawn(plan.command, plan.args, plan.options);
+  if (!isWindows(runtime.platform) && child.pid !== undefined) {
+    for (const listener of groupListeners) listener(child.pid);
+  }
+  return child;
 }
 
 /** Spawn one long-lived CLI with all three stdio streams piped, hence non-null. */
@@ -185,10 +248,14 @@ export function spawnPipedAgentProcess(
   options: Omit<SpawnOptions, "stdio">,
   runtime: ProcessRuntime = defaultRuntime,
 ): ChildProcessWithoutNullStreams {
-  return spawnAgentProcess(binary, args, {
+  const child = spawnAgentProcess(binary, args, {
     ...options,
     stdio: ["pipe", "pipe", "pipe"],
   }, runtime) as ChildProcessWithoutNullStreams;
+  // A write racing the child's death raises EPIPE on stdin, and an unheard
+  // stream error throws in the host process. The child's `exit` reports it.
+  child.stdin.on("error", () => undefined);
+  return child;
 }
 
 export interface CommandResult {
@@ -244,35 +311,79 @@ export function runCommand(
 }
 
 export interface TerminationOptions {
+  /** How long the CLI and its group get to exit after SIGTERM. */
   graceMs?: number;
+  /** How long to wait for the exit after SIGKILL before giving up. */
   killGraceMs?: number;
 }
 
-/** Terminate a CLI and every descendant without invoking an interpolating shell. */
+const GROUP_POLL_MS = 25;
+
+/**
+ * Terminate a CLI and every descendant without invoking an interpolating shell,
+ * resolving once the process has exited (or the kill grace ran out).
+ *
+ * On POSIX the CLI was spawned detached, so it leads its own process group and
+ * the whole group is signalled through the negative pid: SIGTERM first, then
+ * SIGKILL once the grace period has passed. The group is also checked after the
+ * leader exits — a descendant that ignored SIGTERM (an MCP server, a shell the
+ * agent started) must not outlive the session just because its parent did.
+ */
 export async function terminateProcessTree(
   child: TerminableProcess,
   options: TerminationOptions = {},
   runtime: ProcessRuntime = defaultRuntime,
 ): Promise<void> {
-  if (hasExited(child)) return;
+  const graceMs = options.graceMs ?? 1_000;
+  const killGraceMs = options.killGraceMs ?? 2_000;
 
   if (isWindows(runtime.platform)) {
+    if (hasExited(child)) return;
     if (child.pid === undefined) {
       safeChildKill(child, "SIGKILL");
+      await waitForExit(child, killGraceMs);
       return;
     }
     // Windows has no SIGTERM: `taskkill /F` is the only reliable way to reach
     // descendants, and it is unconditional. Callers close stdin first, so spend
     // the same grace POSIX gets letting the CLI shut itself down and flush.
-    if (await waitForExit(child, options.graceMs ?? 1_000)) return;
+    if (await waitForExit(child, graceMs)) return;
     if (!(await runTaskkill(child.pid, runtime))) safeChildKill(child, "SIGKILL");
+    await waitForExit(child, killGraceMs);
     return;
   }
 
+  const pid = child.pid;
+  const groupAlive = (): boolean => pid !== undefined && processGroupAlive(pid, runtime);
+  // An exited leader may still have left descendants behind in its group.
+  if (hasExited(child) && !groupAlive()) return;
+
+  const deadline = Date.now() + graceMs;
   signalPosixTree(child, "SIGTERM", runtime);
-  if (await waitForExit(child, options.graceMs ?? 1_000)) return;
+  if (await waitForExit(child, graceMs)) {
+    // The leader is gone; give its group what is left of the grace period.
+    while (groupAlive() && Date.now() < deadline) await sleep(GROUP_POLL_MS);
+    if (groupAlive()) signalPosixTree(child, "SIGKILL", runtime);
+    return;
+  }
   signalPosixTree(child, "SIGKILL", runtime);
-  await waitForExit(child, options.killGraceMs ?? 250);
+  await waitForExit(child, killGraceMs);
+}
+
+/** True while any process is left in the group `pgid` leads. */
+function processGroupAlive(pgid: number, runtime: ProcessRuntime): boolean {
+  try {
+    runtime.kill(-pgid, 0);
+    return true;
+  } catch {
+    // ESRCH: the group is empty. EPERM: it is not ours to signal either way.
+    return false;
+  }
+}
+
+/** Deliberately not unref'd: a caller awaiting close() must see the sweep finish. */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function escapeCmdCommand(command: string): string {
