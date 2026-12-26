@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, realpath, stat, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -200,8 +200,9 @@ it.skipIf(process.platform === "win32")("runs a real interactive terminal, handl
   };
   await send("test -t 0 && test -t 1 && printf 'real%s\\n' tty; stty size\r");
   expect(await until(/24 80/)).toContain("realtty");
-  await send("mkdir child && cd child && sleep 30\r");
-  await vi.waitFor(async () => expect((await stat(join(project, "child"))).isDirectory()).toBe(true));
+  // Wait for the foreground child. The directory can exist before the shell runs cd.
+  await send("mkdir child && cd child && sh -c 'echo ready-now; exec sleep 30'\r");
+  await until(/(?:^|[\r\n])ready-now[\r\n]/);
   await send("\x03");
   await client.request("terminal.resize", { id, rows: 38, cols: 107 });
   await send("pwd; stty size; echo \"$KLEIN_TEST_CREDENTIAL\"; printf 'done%s\\n' now\r");
