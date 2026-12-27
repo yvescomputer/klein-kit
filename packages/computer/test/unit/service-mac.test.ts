@@ -80,7 +80,7 @@ async function setup(options: Setup = {}) {
   cleanups.push(async () => {
     await service.dispose();
     for (const helper of helpers) helper.close("test over", true);
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   const chat = { chatId: "chat-1" };
   const call = (tool: string, args: Record<string, unknown> = {}, signal?: AbortSignal, who = chat) => service.call(who, tool, args, signal);
@@ -635,7 +635,7 @@ describe("ComputerService on macOS", () => {
         .find((entry) => entry.id === cancelled);
     }
     expect(answer).toMatchObject({ ok: false, error: { code: "APP_SUSPENDED" } });
-    await rm(dirname(answers), { recursive: true, force: true });
+    await rm(dirname(answers), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it("hides what an app the user said no to in this chat shows, in list_windows and wait", async () => {
