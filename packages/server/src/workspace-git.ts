@@ -115,14 +115,25 @@ export function privateFile(name: string) {
 }
 
 export async function workingCopy(cwd: string): Promise<WorkingCopyInfo> {
-  const [prefix, branch, head, changes] = await Promise.all([
-    line(cwd, ["rev-parse", "--show-prefix"]),
-    line(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => undefined),
-    line(cwd, ["rev-parse", "--verify", "HEAD"]).catch(() => undefined),
-    git(cwd, ["status", "--porcelain", "--no-renames", "-z", "--", "."]),
-  ]);
-  const tree = head ? await line(cwd, ["rev-parse", "--verify", head + ":" + prefix.replace(/\/$/, "")]).catch(() => undefined) : undefined;
-  return { ...(head && { head }), ...(tree && { tree }), ...(branch && { branch }), dirty: names(changes).length };
+  // One status snapshot supplies both HEAD and the path-scoped change count.
+  // Skip upstream divergence walks, especially when inspecting many projects.
+  const records = names(await git(cwd, ["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "-z", "--", "."]));
+  let head: string | undefined;
+  let branch: string | undefined;
+  let dirty = 0;
+  for (const record of records) {
+    if (!record.startsWith("# ")) dirty++;
+    else if (record.startsWith("# branch.oid ")) {
+      const value = record.slice("# branch.oid ".length);
+      if (value !== "(initial)") head = value;
+    } else if (record.startsWith("# branch.head ")) {
+      const value = record.slice("# branch.head ".length);
+      if (value !== "(detached)") branch = value;
+    }
+  }
+  // Resolve against the exact sampled commit, relative to the project folder.
+  const tree = head ? await line(cwd, ["rev-parse", "--verify", head + ":./"]).catch(() => undefined) : undefined;
+  return { ...(head && { head }), ...(tree && { tree }), ...(branch && { branch }), dirty };
 }
 
 /** Scope the tree to the selected directory even if it is nested in a monorepo. */

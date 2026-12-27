@@ -63,6 +63,22 @@ afterEach(async () => {
 // repositories. Hosted Windows workers can take over 15s for one round trip.
 const transferTimeout = process.platform === "win32" ? 30_000 : 20_000;
 
+it("reports the project tree and counts only changes in that folder across HEAD states", async () => {
+  const info = (cwd: string) => local.workspaces.request("workspace.info", { cwd });
+  const head = git(repo, "rev-parse", "HEAD");
+  const branch = git(repo, "symbolic-ref", "--short", "HEAD");
+  await writeFile(join(repo, "sibling"), "changed elsewhere");
+  expect(await info(source)).toEqual({ head, branch, tree: git(repo, "rev-parse", "HEAD:nested"), dirty: 4 });
+  expect(await info(repo)).toEqual({ head, branch, tree: git(repo, "rev-parse", "HEAD^{tree}"), dirty: 5 });
+  git(repo, "checkout", "--detach", "-q");
+  expect(await info(source)).toEqual({ head, tree: git(repo, "rev-parse", "HEAD:nested"), dirty: 4 });
+
+  const fresh = join(base, "fresh");
+  git(base, "init", "-q", "-b", "first", fresh);
+  await writeFile(join(fresh, "# branch.oid file"), "new");
+  expect(await info(fresh)).toEqual({ branch: "first", dirty: 1 });
+}, transferTimeout);
+
 it("sends a scoped dirty tree, includes approved extras separately and round trips a binary patch and undo without disturbing staging", async () => {
   const before = git(source, "diff", "--cached");
   const { workspace, omitted } = await copyWorkspace(local.workspaces, remote, source, target, [".env.local"]);
