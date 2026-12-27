@@ -176,7 +176,7 @@ export interface WorkspaceOps {
     params: { project?: string; snapshot: WorkspaceSnapshot; cached?: string };
     result: IsolatedWorkspace;
   };
-  "workspace.list": { params: Record<string, never>; result: IsolatedWorkspace[] };
+  "workspace.list": { params: { id?: string }; result: IsolatedWorkspace[] };
   "workspace.review": { params: { id: string }; result: WorkspaceReview };
   "workspace.discard": { params: { id: string }; result: Record<string, never> };
   "workspace.import": { params: { cwd: string; snapshot: WorkspaceSnapshot; from: string }; result: WorkspaceReview };

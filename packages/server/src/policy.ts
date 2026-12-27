@@ -87,6 +87,7 @@ export function pickTurnOptions(raw: unknown): TurnOptions | undefined {
     // Back to the session's default effort.
     picked.reasoningEffort = null;
   }
+  if (source["keepQueueHeld"] === true) picked.keepQueueHeld = true;
   return picked;
 }
 

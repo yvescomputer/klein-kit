@@ -3,8 +3,9 @@
  * `@klein-kit/client`. See docs/design/remote-protocol.md for the contract.
  *
  * Everything here is types plus a handful of constants; there is no runtime
- * behavior. `AgentEvent` and friends travel over the wire exactly as core
- * defines them — the protocol only adds envelopes and sequence numbers.
+ * behavior. `AgentEvent` and friends travel over the wire as core defines
+ * them — the protocol only adds envelopes and sequence numbers, and leaves
+ * out what {@link EventFrame.event} says.
  */
 
 import type { PairedComputerOps } from "./computer.js";
@@ -33,6 +34,7 @@ import type {
   QueuedTurn,
   ReasoningEffort,
   SessionOptions,
+  SteerOptions,
   TaskState,
   TurnOptions,
   TurnResult,
@@ -152,7 +154,9 @@ export type WireCapability =
   | "linked-files"
   | "push-sync"
   | "create-with-prompt"
-  | "warm-session";
+  | "warm-session"
+  /** `steer` takes `join`. */
+  | "steer-join";
 
 /** First frame the server sends on every accepted socket. */
 export interface HelloFrame {
@@ -211,6 +215,12 @@ export interface EventFrame {
   sessionId: string;
   /** Per-session, monotonically increasing from 1, no gaps within a replay mode. */
   seq: number;
+  /**
+   * As the session emitted it, but without `raw`, and with the pictures and
+   * files in a `tool.completed`'s `result` left out: a string of 4,096 or more
+   * characters that is all base64 (or a base64 `data:` URL) arrives as `""`.
+   * The rest of `result` is whole, and `changes` in it is never touched.
+   */
   event: AgentEvent;
   /**
    * On `turn.started` and `turn.steered`: the turn's input, when it was issued
@@ -779,13 +789,24 @@ export interface Ops extends PairedComputerOps, MachineOps, RemoteOps {
     params: { sessionId: string; turnId: string };
     result: { canceled: boolean };
   };
+  /** Keep a queued prompt from starting, until released or the client detaches; see AgentSession.holdQueued. */
+  holdQueued: {
+    params: { sessionId: string; turnId: string; held: boolean };
+    result: { queued: boolean };
+  };
+  /** Give a queued prompt other input at its place; see AgentSession.replaceQueued. */
+  replaceQueued: {
+    params: { sessionId: string; turnId: string; input: UserInput };
+    result: { replaced: boolean };
+  };
   /** Send a queued prompt into the running turn now; see AgentSession.steer. */
   steer: {
-    params: { sessionId: string; turnId: string };
+    params: { sessionId: string; turnId: string } & SteerOptions;
     result: { steered: boolean };
   };
   interrupt: {
-    params: { sessionId: string };
+    /** `holdQueue` leaves queued turns waiting; servers from before it start the next one. */
+    params: { sessionId: string; holdQueue?: boolean };
     result: Record<string, never>;
   };
   respond: {

@@ -10,8 +10,9 @@ import type {
   TurnOptions,
   UserInput,
 } from "@klein-kit/core";
+import { mayWakeLater, resultOnly } from "@klein-kit/core";
 import type { EventFrame, SettledTurn, SessionInfo, Snapshot, SteeredTurn } from "@klein-kit/protocol";
-import { stripWireRaw } from "./batcher.js";
+import { stripResultData, stripWireRaw } from "./batcher.js";
 import { linksTo } from "./linked-files.js";
 import { OpError } from "./op-error.js";
 
@@ -20,8 +21,8 @@ export interface HostLimits {
   maxSettledTurns: number;
   retainClosedMs: number;
   /**
-   * Close a live session once it has had no attached subscribers and no
-   * running or queued turn for this long, ms. 0 or undefined disables.
+   * Close a live session once it has had no attached subscribers and nothing
+   * to do for this long, ms. 0 or undefined disables.
    */
   idleSessionTimeoutMs?: number;
 }
@@ -135,9 +136,13 @@ export class SessionHost {
   #subscribers = new Set<EventSubscriber>();
   #pendingPermissions = new Map<string, PermissionRequest>();
   #background = new Set<string>();
+  /** The agent set itself something to wake up for, which closing it would lose. */
+  #wakes = false;
   #settledTurns: SettledTurn[] = [];
   /** Inputs of accepted turns, kept until the turn settles. */
   #turnInputs = new Map<string, UserInput>();
+  /** Queued turns each subscriber keeps from starting. */
+  #holds = new Map<EventSubscriber, Set<string>>();
   #acceptedTurnIds = new Set<string>();
   #activeTurnId: string | undefined;
   #activeTurnStartedAt: number | undefined;
@@ -233,6 +238,7 @@ export class SessionHost {
       this.#accept(prompt.turnId, turn, prompt.displayInput);
     }
     this.#clearIdle();
+    this.#wakes = false;
     this.#session = session;
     this.model = options.model;
     this.permissionMode = options.permissionMode ?? this.permissionMode;
@@ -301,9 +307,9 @@ export class SessionHost {
     void this.session.close().catch(() => undefined);
   }
 
-  /** True while a turn runs or waits in the queue. */
+  /** True while a turn runs or is up next. Turns a Stop left waiting are neither. */
   get busy(): boolean {
-    return this.#activeTurnId !== undefined || this.session.queuedTurns.length > 0;
+    return this.#activeTurnId !== undefined || this.session.queuedTurns.some((turn) => !turn.held);
   }
 
   get hasBackgroundWork(): boolean {
@@ -312,17 +318,22 @@ export class SessionHost {
 
   /** Includes the gap between accepting a prompt and pumping its turn.started. */
   get handoffReady(): boolean {
-    return this.live && !this.busy && !this.hasBackgroundWork && this.#pendingPermissions.size === 0 && this.#turnInputs.size === 0;
+    return this.live && !this.busy && this.session.queuedTurns.length === 0 && !this.hasBackgroundWork && this.#pendingPermissions.size === 0 && this.#turnInputs.size === 0;
   }
 
   get subscriberCount(): number {
     return this.#subscribers.size;
   }
 
+  /** Nobody watches it, and closing it would stop nothing: no turn, question, background work or wake-up to come. */
+  get #idle(): boolean {
+    return this.handoffReady && this.#subscribers.size === 0 && !this.#wakes;
+  }
+
   /** (Re)arm or cancel the idle reaper to match the current state. */
   #refreshIdle(): void {
     const timeout = this.#limits.idleSessionTimeoutMs ?? 0;
-    const idle = timeout > 0 && this.live && this.#subscribers.size === 0 && !this.busy;
+    const idle = timeout > 0 && this.#idle;
     if (!idle) {
       this.#clearIdle();
       return;
@@ -330,7 +341,7 @@ export class SessionHost {
     if (this.#idleTimer) return;
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = undefined;
-      if (!this.live || this.#subscribers.size > 0 || this.busy) return;
+      if (!this.#idle) return;
       this.#log(`session ${this.id} idle for ${timeout} ms; closing`);
       void this.session.close().catch(() => undefined);
     }, timeout);
@@ -374,7 +385,7 @@ export class SessionHost {
   #onEvent(event: AgentEvent): void {
     const seq = ++this.#seq;
     this.#updatedAt = Date.now();
-    const stripped = stripWireRaw(event);
+    const stripped = stripResultData(stripWireRaw(event));
     // A resumed or replaced agent has its own local id. Every frame, including
     // its inner event, belongs to the original public thread.
     const wireEvent = stripped.sessionId === this.id ? stripped : { ...stripped, sessionId: this.id };
@@ -407,13 +418,19 @@ export class SessionHost {
         break;
       case "permission.resolved":
         this.#pendingPermissions.delete(event.requestId);
+        this.#refreshIdle();
         listChanged = "urgent";
         break;
       case "subagent.started":
         if (event.subagentId === undefined && event.subagent.background) this.#background.add(event.subagent.id);
+        this.#refreshIdle();
         break;
       case "subagent.completed":
         if (event.subagentId === undefined) this.#background.delete(event.subagent.id);
+        this.#refreshIdle();
+        break;
+      case "tool.started":
+        if (mayWakeLater(event)) this.#wakes = true;
         break;
       case "turn.started":
         if (event.turnId !== undefined) {
@@ -467,6 +484,7 @@ export class SessionHost {
         this.live = false;
         this.#pendingPermissions.clear();
         this.#background.clear();
+        this.#wakes = false;
         this.#clearIdle();
         this.#scheduleRetire();
         listChanged = "urgent";
@@ -613,6 +631,7 @@ export class SessionHost {
         : {}),
       queuedTurns: this.session.queuedTurns.map((turn) => ({
         turnId: turn.turnId, input: this.#turnInputs.get(turn.turnId) ?? turn.input,
+        ...(turn.held ? { held: turn.held } : {}),
       })),
       pendingPermissions: [...this.#pendingPermissions.values()],
       settledTurns,
@@ -715,8 +734,26 @@ export class SessionHost {
     return { snapshot, replay: "cursor", frames, ...(trimmed ? { snapshotTrimmed: true } : {}) };
   }
 
+  /** Hold a queued prompt for `subscriber`: one that leaves can't let go of it any more, so detaching does. */
+  holdQueued(subscriber: EventSubscriber, turnId: string, held: boolean): Promise<boolean> {
+    const holds = this.#holds.get(subscriber) ?? new Set();
+    if (held) this.#holds.set(subscriber, holds.add(turnId));
+    else holds.delete(turnId);
+    return this.session.holdQueued(turnId, held);
+  }
+
+  /** `displayInput` as for `prompt`. */
+  replaceQueued(turnId: string, input: UserInput, displayInput: UserInput = input): Promise<boolean> {
+    if (this.#turnInputs.has(turnId) && this.session.queuedTurns.some((turn) => turn.turnId === turnId)) {
+      this.#turnInputs.set(turnId, displayInput);
+    }
+    return this.session.replaceQueued(turnId, input);
+  }
+
   detach(subscriber: EventSubscriber): void {
     this.#subscribers.delete(subscriber);
+    for (const turnId of this.#holds.get(subscriber) ?? []) void this.session.holdQueued(turnId, false);
+    this.#holds.delete(subscriber);
     this.#refreshIdle();
   }
 
@@ -750,10 +787,7 @@ export class SessionHost {
     this.#updatedAt = Date.now();
     // The outcome travels as turn.completed / turn.failed events; the local
     // promise must not surface as an unhandled rejection.
-    void Promise.resolve(turn).then(
-      () => undefined,
-      () => undefined,
-    );
+    void resultOnly(turn).catch(() => undefined);
   }
 
   async respond(requestId: string, response: PermissionResponse): Promise<void> {

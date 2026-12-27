@@ -6,7 +6,7 @@ import {
   TurnFailedError,
 } from "@klein-kit/core";
 import type { AgentEvent, TurnResult } from "@klein-kit/core";
-import type { OpName, OpParams, OpResult, Snapshot } from "@klein-kit/protocol";
+import type { OpName, OpParams, OpResult, Snapshot, WireCapability } from "@klein-kit/protocol";
 import { RemoteAgentSession, RemoteError, reconstructError } from "../src/index.js";
 import type { SessionRpc } from "../src/index.js";
 
@@ -415,6 +415,24 @@ describe("RemoteAgentSession", () => {
     expect(failed).toMatchObject([{ error: { message: "client closed", code: "DETACHED" } }]);
   });
 
+  it("joins a turn only through a server that promises not to stop it", async () => {
+    const session = (serverCapabilities?: ReadonlySet<WireCapability>) => {
+      const rpc = Object.assign(new StubRpc(), { serverCapabilities });
+      const mirror = new RemoteAgentSession(rpc, makeSnapshot({ activeTurnId: "t-1", queuedTurns: [{ turnId: "t-2", input: "more" }] }));
+      return { rpc, mirror };
+    };
+    const older = session(new Set(["warm-session"]));
+    expect(older.mirror.joinsTurns).toBe(false);
+    expect(await older.mirror.steer("t-2", { join: true })).toBe(false);
+    expect(older.rpc.calls).toEqual([]);
+    await older.mirror.steer("t-2");
+    expect(older.rpc.calls).toEqual([{ op: "steer", params: { sessionId: older.mirror.id, turnId: "t-2" } }]);
+    const current = session(new Set(["steer-join"]));
+    expect(current.mirror.joinsTurns).toBe(true);
+    await current.mirror.steer("t-2", { join: true });
+    expect(current.rpc.calls).toEqual([{ op: "steer", params: { sessionId: current.mirror.id, turnId: "t-2", join: true } }]);
+  });
+
   it("waits for an in-flight prompt RPC before steering it", async () => {
     let releasePrompt!: () => void;
     const promptSent = new Promise<void>((resolve) => {
@@ -443,6 +461,32 @@ describe("RemoteAgentSession", () => {
     releasePrompt();
     expect(await steering).toBe(true);
     expect(order).toEqual(["prompt:start", "prompt:ack", "steer"]);
+  });
+
+  it("edits a queued turn on the server and keeps the new words for retry", async () => {
+    class QueueRpc extends StubRpc {
+      override async request<O extends OpName>(op: O, params: OpParams<O>): Promise<OpResult<O>> {
+        await super.request(op, params);
+        return (op === "holdQueued" ? { queued: true } : { replaced: true }) as OpResult<O>;
+      }
+    }
+    const rpc = new QueueRpc();
+    const session = new RemoteAgentSession(rpc, makeSnapshot({ activeTurnId: "t-1" }));
+    const { turnId } = session.prompt("before");
+    wire(session, 1, { type: "turn.queued", turnId, position: 1 });
+    expect(await session.holdQueued(turnId, true)).toBe(true);
+    expect(await session.replaceQueued(turnId, "after")).toBe(true);
+    expect(rpc.calls.slice(1)).toEqual([
+      { op: "holdQueued", params: { sessionId: "s-1", turnId, held: true } },
+      { op: "replaceQueued", params: { sessionId: "s-1", turnId, input: "after" } },
+    ]);
+    expect(session.queuedTurns).toEqual([{ turnId, input: "after" }]);
+    expect(session.lastInput).toBe("after");
+
+    wire(session, 2, { type: "turn.started", turnId });
+    expect(await session.holdQueued(turnId, true)).toBe(false);
+    expect(await session.replaceQueued(turnId, "late")).toBe(false);
+    expect(rpc.calls).toHaveLength(3);
   });
 
   it("recovers steered pending turns from activeTurnSteers and settledTurns on snapshot reset", async () => {

@@ -2,7 +2,11 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": true,
+    "composite": false,
+    "incremental": true,
+    "tsBuildInfoFile": "tsconfig.test.tsbuildinfo",
     "rootDir": "."
   },
+  "references": [{ "path": "../protocol" }],
   "include": ["src", "test", "*.config.ts"]
 }

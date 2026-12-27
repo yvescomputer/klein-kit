@@ -174,6 +174,9 @@ it("reuses an earlier immutable tree without copying edits or depending on that 
   git(first.workspace.cwd, "commit", "-qm", "other task");
   const repeat = await copyWorkspace(local.workspaces, remote, source, undefined, [], first.workspace);
   expect(repeat.bytes).toBe(0);
+  expect(await remote.request("workspace.list", {})).toHaveLength(2);
+  expect(await remote.request("workspace.list", { id: first.workspace.id })).toEqual([first.workspace]);
+  await expect(remote.request("workspace.list", { id: "../outside" })).rejects.toThrow("Invalid workspace");
   await expect(read(repeat.workspace.cwd, "private-draft")).rejects.toThrow("ENOENT");
   await writeFile(join(source, "changed"), "third task");
   const next = await copyWorkspace(local.workspaces, remote, source, undefined, [], first.workspace);
@@ -183,6 +186,7 @@ it("reuses an earlier immutable tree without copying edits or depending on that 
   expect(await read(next.workspace.cwd, "changed")).toBe("third task");
   expect((await readFile(join(next.workspace.cwd, "data.bin"))).equals(binary)).toBe(true);
   git(next.workspace.cwd, "fsck", "--no-dangling");
+  expect(await remote.request("workspace.list", { id: first.workspace.id })).toEqual([]);
   const fallback = await copyWorkspace(local.workspaces, remote, source, undefined, [], first.workspace);
   expect(fallback.bytes).toBeGreaterThan(900000);
 }, transferTimeout);

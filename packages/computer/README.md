@@ -6,7 +6,7 @@ Either way agents never touch the user's cursor, keyboard focus, workspace or
 clipboard. Powers Klein Computer; see
 [the computer use guide](https://github.com/yvescomputer/klein/blob/081170ddfdcf6841edabb0c5f396d09f275adc2d/docs/computer-use.md) for the design.
 
-The npm package ships JavaScript and runtime assets. Build the platform helpers from the [matching native sources](https://github.com/yvescomputer/klein-kit/tree/v0.3.0/apps/klein/native) in a Klein Kit checkout with `node apps/klein/native/build-native.mjs dist/native`. The script prints the paths it built. Linux requires a C compiler, Wayland development files and wayland-scanner. macOS requires the Xcode command line tools.
+The npm package ships JavaScript and runtime assets. Build the platform helpers from the [matching native sources](https://github.com/yvescomputer/klein-kit/tree/v1.0.0/apps/klein/native) in a Klein Kit checkout with `node apps/klein/native/build-native.mjs dist/native`. The script prints the paths it built. Linux requires a C compiler, Wayland development files and wayland-scanner. macOS requires the Xcode command line tools.
 
 ```ts
 import { AgentDesktop, Hypr, hostInstance } from "@klein-kit/computer";

@@ -11,6 +11,9 @@ import {
 const DEFAULT_IDLE_TTL_MS = 120_000;
 const INIT_TIMEOUT_MS = 60_000;
 const MAX_POOLED_SERVERS = 4;
+const RELEASE_TIMEOUT_MS = 10_000;
+const RESUME_TIMEOUT_MS = 60_000;
+const RESUME_RETRY_MS = 100;
 
 /** Env keys that can change Codex auth, config, or binary/tool behavior. */
 const CODEX_ENV_FINGERPRINT_KEYS = [
@@ -103,7 +106,11 @@ class SharedCodexServer {
   readonly #sessions = new Set<PooledCodexConnection>();
   readonly #byThread = new Map<string, PooledCodexConnection>();
   readonly #unattached = new Set<PooledCodexConnection>();
-  readonly #requestOwners = new Map<string, PooledCodexConnection>();
+  readonly #requestOwners = new Map<string, { id: CodexRequestId; connection: PooledCodexConnection }>();
+  /** Threads with a turn running, whoever owns them. */
+  readonly #active = new Set<string>();
+  /** Threads whose session closed during a turn (a subagent's, say), released once it ends. */
+  readonly #leaving = new Set<string>();
   readonly #unsubscribe: Array<() => void>;
 
   constructor(
@@ -130,6 +137,8 @@ class SharedCodexServer {
         this.#byThread.clear();
         this.#unattached.clear();
         this.#requestOwners.clear();
+        this.#active.clear();
+        this.#leaving.clear();
       }),
     ];
   }
@@ -153,7 +162,7 @@ class SharedCodexServer {
     }
     if (this.#initPromise !== undefined) return this.#initPromise;
     const initParams = params ?? {
-      clientInfo: { name: "klein-kit", title: "Klein Kit", version: "0.3.0" },
+      clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.0.0" },
       capabilities: { experimentalApi: true, requestAttestation: false },
     };
     const promise = this.client.request("initialize", initParams, timeoutMs).then(
@@ -198,17 +207,68 @@ class SharedCodexServer {
 
   bindThread(threadId: string, connection: PooledCodexConnection): void {
     this.#unattached.delete(connection);
+    this.#leaving.delete(threadId);
     this.#byThread.set(threadId, connection);
+  }
+
+  /** Before a turn is asked for: the server's own status only follows once it has begun. */
+  turnStarting(threadId: string): void {
+    this.#active.add(threadId);
+  }
+
+  turnEnded(threadId: string): void {
+    this.#active.delete(threadId);
+    if (this.#leaving.delete(threadId)) this.release(threadId);
+  }
+
+  /**
+   * Let go of a thread no session owns. The server keeps a subscribed thread,
+   * its history and its MCP servers for as long as it runs. During a turn it
+   * stays subscribed, so that what the turn asks for is still turned down
+   * rather than waited on forever.
+   */
+  release(threadId: string): void {
+    if (this.#dead || this.#byThread.has(threadId)) return;
+    if (this.#active.has(threadId)) {
+      this.#leaving.add(threadId);
+      return;
+    }
+    // Closing never waits for the answer. A resume sent after this is safe: the
+    // server takes the requests for one thread in the order they came.
+    void this.client.request("thread/unsubscribe", { threadId }, RELEASE_TIMEOUT_MS).catch(() => undefined);
+  }
+
+  /** Resume a thread. While the server is unloading it, it refuses and asks to be tried again. */
+  async resume(connection: PooledCodexConnection, threadId: string, params: unknown, timeoutMs = RESUME_TIMEOUT_MS): Promise<unknown> {
+    this.bindThread(threadId, connection);
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (connection.closed || this.#dead) {
+        throw new ProtocolError("codex", "codex app-server connection is closed", { method: "thread/resume" });
+      }
+      try {
+        return await this.client.request("thread/resume", params, Math.max(1, deadline - Date.now()));
+      } catch (error) {
+        const unloading = error instanceof Error && /is closing; retry/.test(error.message);
+        if (!unloading || Date.now() + RESUME_RETRY_MS >= deadline) throw error;
+        await new Promise((resolve) => setTimeout(resolve, RESUME_RETRY_MS));
+      }
+    }
   }
 
   detach(connection: PooledCodexConnection): void {
     this.#sessions.delete(connection);
     this.#unattached.delete(connection);
-    for (const [threadId, owner] of this.#byThread) {
-      if (owner === connection) this.#byThread.delete(threadId);
+    for (const [key, owner] of this.#requestOwners) {
+      if (owner.connection !== connection) continue;
+      this.#requestOwners.delete(key);
+      // Left unanswered, it would hold up its turn, and so the thread, for good.
+      if (!this.#dead) this.client.respondError(owner.id, -32601, "the session was closed");
     }
-    for (const [reqId, owner] of this.#requestOwners) {
-      if (owner === connection) this.#requestOwners.delete(reqId);
+    for (const [threadId, owner] of this.#byThread) {
+      if (owner !== connection) continue;
+      this.#byThread.delete(threadId);
+      this.release(threadId);
     }
     if (this.#sessions.size === 0 && !this.#dead) {
       this.#scheduleIdleDispose();
@@ -232,6 +292,8 @@ class SharedCodexServer {
     this.#byThread.clear();
     this.#unattached.clear();
     this.#requestOwners.clear();
+    this.#active.clear();
+    this.#leaving.clear();
     await this.client.close().catch(() => undefined);
   }
 
@@ -272,7 +334,7 @@ class SharedCodexServer {
         const owner = this.#requestOwners.get(String(rpcId));
         if (owner !== undefined) {
           this.#requestOwners.delete(String(rpcId));
-          owner.deliverMessage(message);
+          owner.connection.deliverMessage(message);
           return;
         }
       }
@@ -283,6 +345,11 @@ class SharedCodexServer {
       ?? (isRecord(params?.["thread"]) ? str(params["thread"] as JsonObject, "id") : undefined);
 
     if (threadId !== undefined) {
+      if (method === "thread/status/changed") {
+        const status = isRecord(params?.["status"]) ? str(params["status"] as JsonObject, "type") : undefined;
+        if (status === "active") this.#active.add(threadId);
+        else this.turnEnded(threadId);
+      }
       let owner = this.#byThread.get(threadId);
       if (owner === undefined && method === "thread/started" && this.#unattached.size === 1) {
         const single = this.#unattached.values().next().value;
@@ -293,7 +360,7 @@ class SharedCodexServer {
       }
       if (owner !== undefined) {
         this.#trackSubagentThreads(method, params, owner);
-        if (isServerRequest) this.#requestOwners.set(String(message.id!), owner);
+        if (isServerRequest) this.#requestOwners.set(String(message.id!), { id: message.id!, connection: owner });
         owner.deliverMessage(message);
         return;
       }
@@ -312,7 +379,7 @@ class SharedCodexServer {
     // Unscoped server request: route if exactly one session is attached, else decline.
     if (this.#sessions.size === 1) {
       const only = this.#sessions.values().next().value!;
-      this.#requestOwners.set(String(message.id!), only);
+      this.#requestOwners.set(String(message.id!), { id: message.id!, connection: only });
       only.deliverMessage(message);
     } else {
       this.client.respondError(message.id!, -32601, `unsupported unscoped Codex server request: ${method}`);
@@ -360,6 +427,10 @@ class PooledCodexConnection implements CodexRpcConnection {
     this.#server = server;
   }
 
+  get closed(): boolean {
+    return this.#closed;
+  }
+
   async request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
     if (this.#closed || this.#server.dead) {
       throw new ProtocolError("codex", "codex app-server connection is closed", { method });
@@ -370,16 +441,28 @@ class PooledCodexConnection implements CodexRpcConnection {
     if (method === "model/list") {
       return this.#server.cachedModelList(params, timeoutMs);
     }
-    if (method === "thread/resume" && isRecord(params)) {
-      const resumeId = str(params, "threadId");
-      if (resumeId) this.#server.bindThread(resumeId, this);
+    const target = isRecord(params) ? str(params, "threadId") : undefined;
+    let result: unknown;
+    if (method === "thread/resume" && target) {
+      result = await this.#server.resume(this, target, params, timeoutMs);
+    } else if (method === "turn/start" && target) {
+      this.#server.turnStarting(target);
+      try {
+        result = await this.#server.client.request(method, params, timeoutMs);
+      } catch (error) {
+        this.#server.turnEnded(target);
+        throw error;
+      }
+    } else {
+      result = await this.#server.client.request(method, params, timeoutMs);
     }
-    const result = await this.#server.client.request(method, params, timeoutMs);
     if (method === "thread/start" || method === "thread/resume" || method === "thread/fork") {
       const response = isRecord(result) ? result : undefined;
       const thread = isRecord(response?.["thread"]) ? (response["thread"] as JsonObject) : undefined;
-      const threadId = str(thread, "id") ?? (isRecord(params) ? str(params, "threadId") : undefined);
-      if (threadId) this.#server.bindThread(threadId, this);
+      const threadId = str(thread, "id") ?? target;
+      // Closed while it was starting: nothing will ever own the thread.
+      if (threadId && this.#closed) this.#server.release(threadId);
+      else if (threadId) this.#server.bindThread(threadId, this);
     }
     return result;
   }

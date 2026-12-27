@@ -3,7 +3,7 @@ import { plainReply } from "./directives.js";
 import { additionalDirectories, promptWithDirectories } from "../../internal/directories.js";
 import type { UnstampedEvent } from "../../internal/base-session.js";
 import { ProtocolError } from "../../errors.js";
-import type { ChecklistItem, FileChange, RateLimit, ToolInvocation } from "../../types/events.js";
+import type { ChecklistItem, FileChange, McpServerProblem, RateLimit, ToolInvocation } from "../../types/events.js";
 import type {
   PermissionMode,
   PermissionQuestion,
@@ -83,8 +83,8 @@ export class CodexSession extends BaseSession {
   readonly #permissionIds = new Map<string, string>();
   #turnStart: Promise<unknown> | undefined;
   #sessionStarted = false;
-  /** MCP servers already reported as not starting, so each is reported once. */
-  readonly #reportedMcp = new Set<string>();
+  /** Each MCP server's state as last reported, so a repeat stays quiet. */
+  readonly #reportedMcp = new Map<string, "connected" | McpServerProblem["problem"]>();
   #unsubscribe: Array<() => void>;
   /** The thread's model, and the model and effort it started with. */
   #model: string | undefined;
@@ -115,7 +115,7 @@ export class CodexSession extends BaseSession {
   /** Start a thread, go on in `resume`'s, or (with `fork`) in a copy of it. */
   async initialize(resume?: string, fork = false): Promise<void> {
     await this.#connection.request("initialize", {
-      clientInfo: { name: "klein-kit", title: "Klein Kit", version: "0.3.0" },
+      clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.0.0" },
       capabilities: { experimentalApi: true, requestAttestation: false },
     }, START_TIMEOUT_MS);
     this.#connection.notify("initialized");
@@ -1155,15 +1155,28 @@ export class CodexSession extends BaseSession {
   #mcpStartupStatus(params: JsonObject, raw: CodexRpcMessage): void {
     const name = stringValue(params["name"]);
     const status = stringValue(params["status"]);
-    if (name === undefined || status !== "failed") return;
+    if (name === undefined || (status !== "failed" && status !== "ready")) return;
     if (!this.options.mcpServers?.some((server) => server.name === name)) return;
-    if (this.#reportedMcp.has(name)) return;
-    this.#reportedMcp.add(name);
-    const message = params["failureReason"] === "reauthenticationRequired"
+    const state = status === "ready"
+      ? "connected"
+      : params["failureReason"] === "reauthenticationRequired" ? "sign-in" : "failed";
+    if (this.#reportedMcp.get(name) === state) return;
+    this.#reportedMcp.set(name, state);
+    if (state === "connected") {
+      this.emit({ type: "mcp.connected", server: name, raw });
+      return;
+    }
+    const message = state === "sign-in"
       ? `MCP server "${name}" needs you to sign in again`
       : `MCP server "${name}" failed to start`;
     const error = stringValue(params["error"]);
-    this.emit({ type: "notice", level: "warning", message: error ? `${message}: ${error}` : message, raw });
+    this.emit({
+      type: "notice",
+      level: "warning",
+      message: error ? `${message}: ${error}` : message,
+      mcp: { server: name, problem: state },
+      raw,
+    });
   }
 
   #ownThread(params: JsonObject): boolean {

@@ -1,7 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { NoTurnToRetryError } from "../src/errors.js";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+import { describe, expect, it, vi } from "vitest";
+import { NoTurnToRetryError, TurnFailedError } from "../src/errors.js";
 import { BaseSession } from "../src/internal/base-session.js";
 import { EventHub } from "../src/internal/event-hub.js";
+import { resultOnly } from "../src/result-only.js";
 import {
   applyEventToTaskState,
   createTaskState,
@@ -12,7 +15,7 @@ import type {
   PermissionRequest,
   PermissionResponse,
 } from "../src/types/permissions.js";
-import type { SessionOptions, Turn, TurnOptions, UserInput } from "../src/types/session.js";
+import type { SessionOptions, SteerOptions, Turn, TurnOptions, UserInput } from "../src/types/session.js";
 import type { ProviderCapabilities } from "../src/types/provider.js";
 
 const caps: ProviderCapabilities = {
@@ -94,6 +97,23 @@ describe("EventHub", () => {
     const seen: string[] = [];
     for await (const e of turn) seen.push(e.type);
     expect(seen).toEqual(["message.delta", "turn.completed"]);
+  });
+
+  it("a closed iterator takes nothing more, ends, and wakes whoever waits on it", async () => {
+    const hub = new EventHub();
+    const waiting = hub.iterate();
+    const pending = waiting.next();
+    await waiting.return!();
+    expect(await pending).toEqual({ done: true, value: undefined });
+
+    const other = hub.iterate();
+    hub.publish(event({ type: "message.delta", text: "a" } as never));
+    await other.return!();
+    expect(hub.listenerCount).toBe(0);
+    hub.publish(event({ type: "message.delta", text: "b" } as never));
+    const seen: string[] = [];
+    for await (const e of other) seen.push((e as { text: string }).text);
+    expect(seen).toEqual(["a"]);
   });
 
   it("on() filters by type and unsubscribes", () => {
@@ -237,6 +257,116 @@ describe("BaseSession", () => {
     for (let i = 0; i < 5; i += 1) await session.prompt(`turn ${i}`);
     expect(hub.listenerCount).toBe(baseline);
     await session.close();
+  });
+
+  it("gives every event to whoever iterates a turn after it ended", async () => {
+    const session = new TestSession();
+    const turn = session.prompt("hi");
+    await turn;
+    const types: string[] = [];
+    for await (const e of turn) types.push(e.type);
+    expect(types).toEqual(["turn.started", "message.delta", "message.delta", "message.completed", "usage.updated", "turn.completed"]);
+    await session.close();
+  });
+
+  describe("resultOnly", () => {
+    /** Runs until finish(), printing tool output on request. */
+    class ToolSession extends TestSession {
+      protected override async sendNative(): Promise<void> {}
+
+      /** Emits `count` chunks; the references tell which ones are still in memory. */
+      print(count: number): WeakRef<object>[] {
+        return Array.from({ length: count }, (_, i) => {
+          const raw = { i };
+          this.emit({ type: "tool.output", toolId: "t", chunk: `line ${i}`, raw });
+          return new WeakRef(raw);
+        });
+      }
+
+      finish(): void {
+        this.emit({ type: "message.completed", text: "done" });
+        this.completeTurn();
+      }
+
+      fail(): void {
+        this.failTurn("out of tokens", "LIMIT");
+      }
+
+      protected override async interruptNative(): Promise<void> {
+        this.completeTurn({ stopReason: "interrupted" });
+      }
+    }
+
+    const alive = async (refs: WeakRef<object>[]) => {
+      setFlagsFromString("--expose-gc");
+      const gc = runInNewContext("gc") as () => void;
+      for (let i = 0; i < 3; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        gc();
+      }
+      return refs.filter((ref) => ref.deref() !== undefined).length;
+    };
+
+    it("lets go of a running turn's output, which an unread turn keeps", async () => {
+      const session = new ToolSession();
+      let chunks = 0;
+      const reading = (async () => {
+        for await (const e of session) if (e.type === "tool.output") chunks += 1;
+      })();
+
+      const kept = session.prompt("one");
+      expect(await alive(session.print(50))).toBe(50);
+      session.finish();
+      await kept;
+
+      const turn = session.prompt("two");
+      const result = resultOnly(turn);
+      // The last event can still be on its way through the session's iterator.
+      expect(await alive(session.print(50))).toBeLessThanOrEqual(1);
+      session.finish();
+      expect(await result).toMatchObject({ turnId: turn.turnId, text: "done", stopReason: "completed" });
+      await session.close();
+      await reading;
+      expect(chunks).toBe(100);
+    });
+
+    it("settles like the turn: failed, interrupted, canceled, steered, closed", async () => {
+      const session = new ToolSession();
+      const failing = resultOnly(session.prompt("fail"));
+      session.fail();
+      await expect(failing).rejects.toThrow(TurnFailedError);
+      await expect(failing).rejects.toThrow("out of tokens");
+
+      const stopped = session.prompt("stop");
+      const stoppedResult = resultOnly(stopped);
+      await stopped.interrupt();
+      expect(await stoppedResult).toMatchObject({ stopReason: "interrupted" });
+
+      const running = resultOnly(session.prompt("run"));
+      const queued = session.prompt("wait");
+      const queuedResult = resultOnly(queued);
+      await queued.interrupt();
+      await expect(queuedResult).rejects.toThrow("canceled while queued");
+      session.finish();
+      expect(await running).toMatchObject({ text: "done" });
+
+      const last = resultOnly(session.prompt("last"));
+      await session.close();
+      await expect(last).rejects.toThrow("session closed before turn completed");
+    });
+
+    it("ends for whoever iterates the turn anyway", async () => {
+      const session = new ToolSession();
+      const turn = session.prompt("one");
+      const result = resultOnly(turn);
+      session.print(3);
+      session.finish();
+      await result;
+      const types: string[] = [];
+      for await (const e of turn) types.push(e.type);
+      expect(types).toEqual(["turn.started"]);
+      await session.close();
+    });
   });
 
   it("folds a partial usage update into what the session already knows", async () => {
@@ -525,11 +655,143 @@ describe("BaseSession", () => {
     await session.close();
   });
 
+  describe("editing a queued turn", () => {
+    /** Turns run until finish(). */
+    class QueueSession extends TestSession {
+      protected override async sendNative(input: UserInput): Promise<void> {
+        this.sent.push(input as string);
+      }
+
+      override prompt(input: UserInput, options?: TurnOptions): Turn {
+        const turn = super.prompt(input, options);
+        Promise.resolve(turn).catch(() => undefined);
+        return turn;
+      }
+
+      finish(): void {
+        this.completeTurn();
+      }
+    }
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    it("changes its words at its place in the queue", async () => {
+      const session = new QueueSession();
+      session.prompt("one");
+      const second = session.prompt("two");
+      const third = session.prompt("three");
+      const said: unknown[] = [];
+      session.on("turn.queued", (event) => said.push([event.turnId, event.position]));
+      expect(await session.replaceQueued(second.turnId, "two, edited")).toBe(true);
+      expect(session.queuedTurns).toEqual([
+        { turnId: second.turnId, input: "two, edited" },
+        { turnId: third.turnId, input: "three" },
+      ]);
+      expect(said).toEqual([[second.turnId, 1]]);
+      for (let i = 0; i < 3; i++) {
+        session.finish();
+        await tick();
+      }
+      expect(session.sent).toEqual(["one", "two, edited", "three"]);
+      expect(await session.replaceQueued(second.turnId, "late")).toBe(false);
+      expect(await session.holdQueued(second.turnId, true)).toBe(false);
+      await session.close();
+    });
+
+    it("holds it and what is behind it when its turn comes, then runs all of it in order", async () => {
+      const session = new QueueSession();
+      session.prompt("one");
+      const second = session.prompt("two");
+      session.prompt("three");
+      expect(await session.holdQueued(second.turnId, true)).toBe(true);
+      session.finish();
+      await tick();
+      expect(session.sent).toEqual(["one"]);
+      // Sent with nothing running, but still behind the held one.
+      session.prompt("four");
+      await tick();
+      expect(session.sent).toEqual(["one"]);
+      await session.replaceQueued(second.turnId, "two, edited");
+      for (let i = 0; i < 3; i++) {
+        await tick();
+        session.finish();
+      }
+      expect(session.sent).toEqual(["one", "two, edited", "three", "four"]);
+      await session.close();
+    });
+
+    it("runs it as it was when it is let go, and the next one when it is canceled", async () => {
+      const session = new QueueSession();
+      session.prompt("one");
+      const second = session.prompt("two");
+      const third = session.prompt("three");
+      session.prompt("four");
+      await session.holdQueued(second.turnId, true);
+      await session.holdQueued(third.turnId, true);
+      session.finish();
+      await tick();
+      expect(session.sent).toEqual(["one"]);
+      await session.holdQueued(second.turnId, false);
+      await tick();
+      session.finish();
+      await tick();
+      expect(session.sent).toEqual(["one", "two"]);
+      expect(session.cancelQueued(third.turnId)).toBe(true);
+      await tick();
+      expect(session.sent).toEqual(["one", "two", "four"]);
+      await session.close();
+    });
+
+    it("leaves a message Stop held waiting through its edit, and nothing overtakes it once it may go", async () => {
+      const session = new QueueSession();
+      Promise.resolve(session.prompt("one")).catch(() => undefined);
+      const second = session.prompt("two");
+      session.prompt("three");
+      await tick();
+      await session.interrupt({ holdQueue: true });
+      session.finish();
+      await tick();
+      await session.holdQueued(second.turnId, true);
+      const said: unknown[] = [];
+      session.on("turn.queued", (event) => said.push([event.turnId, event.held]));
+      expect(await session.replaceQueued(second.turnId, "two, edited")).toBe(true);
+      await session.holdQueued(second.turnId, false);
+      await tick();
+      expect(said).toEqual([[second.turnId, true]]);
+      expect(session.sent).toEqual(["one"]);
+      expect(session.queuedTurns).toMatchObject([{ input: "two, edited", held: true }, { input: "three", held: true }]);
+
+      // Edited again as the next message lets the queue go: it still waits for its words.
+      await session.holdQueued(second.turnId, true);
+      session.prompt("next");
+      await tick();
+      session.finish();
+      await tick();
+      expect(session.sent).toEqual(["one", "next"]);
+      await session.replaceQueued(second.turnId, "two, again");
+      await tick();
+      session.finish();
+      await tick();
+      expect(session.sent).toEqual(["one", "next", "two, again", "three"]);
+      await session.close();
+    });
+
+    it("retries the new words", async () => {
+      const session = new QueueSession();
+      session.prompt("one");
+      const second = session.prompt("two");
+      await session.replaceQueued(second.turnId, "two, edited");
+      expect(session.lastInput).toBe("two, edited");
+      await session.close();
+    });
+  });
+
   describe("steer", () => {
     /** Turns run until finish(); steered input waits until take() or drop(). */
     class SteerSession extends BaseSession {
       sent: string[] = [];
       steeredInput: string[] = [];
+      joined: boolean[] = [];
+      withdrawable = false;
       interrupted = false;
       steerError: Error | undefined;
 
@@ -548,9 +810,18 @@ describe("BaseSession", () => {
         this.sent.push(input as string);
       }
 
-      protected override async steerNative(input: UserInput): Promise<void> {
+      protected override async steerNative(input: UserInput, _turnId?: string, options?: SteerOptions): Promise<void> {
         if (this.steerError !== undefined) throw this.steerError;
         this.steeredInput.push(input as string);
+        this.joined.push(options?.join === true);
+      }
+
+      protected override withdrawSteer(): boolean {
+        return this.withdrawable;
+      }
+
+      lose(turnId: string): void {
+        this.steerLost(turnId, "canceled while queued");
       }
 
       protected async respondNative(): Promise<void> {}
@@ -582,6 +853,49 @@ describe("BaseSession", () => {
 
     const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+    it.each([true, false])("asks a joined prompt back to edit it, and has it only when the agent lets go (%s)", async (letsGo) => {
+      const session = new SteerSession();
+      session.withdrawable = true;
+      const queued: string[] = [], failed: string[] = [];
+      session.on("turn.queued", (event) => queued.push(event.turnId!));
+      session.on("turn.failed", (event) => failed.push(event.turnId!));
+      session.prompt("one");
+      const second = session.prompt("two");
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(await session.steer(second.turnId, { join: true })).toBe(true);
+      const held = session.holdQueued(second.turnId, true);
+      if (letsGo) session.lose(second.turnId);
+      else session.take(second.turnId);
+      expect(await held).toBe(letsGo);
+      expect(failed).toEqual([]);
+      if (letsGo) {
+        expect(queued).toEqual([second.turnId, second.turnId]);
+        session.finish();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(session.sent).toEqual(["one"]);
+        expect(await session.replaceQueued(second.turnId, "two, edited")).toBe(true);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(session.sent).toEqual(["one", "two, edited"]);
+      } else {
+        expect(session.queuedTurns).toEqual([]);
+      }
+      await session.close();
+    });
+
+    it("settles a steered resultOnly turn with the turn that took it", async () => {
+      const session = new SteerSession();
+      const first = resultOnly(session.prompt("one"));
+      const second = session.prompt("two");
+      const result = resultOnly(second);
+      await tick();
+      expect(await session.steer(second.turnId)).toBe(true);
+      session.take(second.turnId);
+      session.finish("both");
+      expect(await result).toMatchObject({ text: "both" });
+      expect(await result).toBe(await first);
+      await session.close();
+    });
+
     it("sends a queued prompt into the running turn, which answers both", async () => {
       const session = new SteerSession();
       const steered: Array<{ turnId?: string; intoTurnId: string }> = [];
@@ -603,6 +917,82 @@ describe("BaseSession", () => {
       await expect(first).resolves.toMatchObject({ text: "both", turnId: first.turnId });
       await expect(second).resolves.toMatchObject({ text: "both", turnId: first.turnId });
       expect(session.sent).toEqual(["one"]);
+      await session.close();
+    });
+
+    it("never stops the turn for a prompt that may only join it", async () => {
+      const session = new SteerSession("emulated");
+      const first = session.prompt("one");
+      const second = session.prompt("two");
+      await tick();
+      expect(await session.steer(second.turnId, { join: true })).toBe(false);
+      expect(session.interrupted).toBe(false);
+      expect(session.queuedTurns.map((turn) => turn.turnId)).toEqual([second.turnId]);
+      session.finish();
+      await first;
+      await tick();
+      expect(session.sent).toEqual(["one", "two"]);
+      await session.close();
+    });
+
+    it("says whether a prompt joined, and keeps one that couldn't for after the turn, once", async () => {
+      const session = new SteerSession();
+      const first = session.prompt("one");
+      const second = session.prompt("two");
+      await tick();
+      session.steerError = new Error("not now");
+      expect(await session.steer(second.turnId, { join: true })).toBe(false);
+      session.steerError = undefined;
+      const third = session.prompt("three");
+      expect(await session.steer(third.turnId, { join: true })).toBe(true);
+      expect(session.joined).toEqual([true]);
+      session.take(third.turnId);
+      session.finish();
+      await first;
+      await tick();
+      expect(session.sent).toEqual(["one", "two"]);
+      expect(session.steeredInput).toEqual(["three"]);
+      await session.close();
+    });
+
+    it("waits for a turn whose prompt is still on its way before joining it", async () => {
+      let release!: () => void;
+      class Starting extends SteerSession {
+        ready = false;
+        protected override get steerable() { return this.ready; }
+        protected override async sendNative(input: UserInput) {
+          await new Promise<void>((resolve) => { release = resolve; });
+          this.ready = true;
+          await super.sendNative(input);
+        }
+      }
+      const session = new Starting();
+      session.prompt("one");
+      const second = session.prompt("two");
+      const joined = session.steer(second.turnId, { join: true });
+      await tick();
+      expect(session.steeredInput).toEqual([]);
+      release();
+      expect(await joined).toBe(true);
+      expect(session.interrupted).toBe(false);
+      await session.close();
+    });
+
+    it("asks a prompt back that the agent has but hasn't read", async () => {
+      const session = new SteerSession();
+      const failed: Array<string | undefined> = [];
+      session.on("turn.failed", (e) => failed.push(`${e.turnId} ${e.error.code}`));
+      session.prompt("one");
+      const second = session.prompt("two");
+      await tick();
+      await session.steer(second.turnId, { join: true });
+      expect(session.cancelQueued(second.turnId)).toBe(false);
+      session.withdrawable = true;
+      expect(session.cancelQueued(second.turnId)).toBe(true);
+      expect(failed).toEqual([]);
+      session.lose(second.turnId);
+      expect(failed).toEqual([`${second.turnId} QUEUE_CANCELED`]);
+      expect(session.queuedTurns).toEqual([]);
       await session.close();
     });
 
@@ -708,6 +1098,160 @@ describe("BaseSession", () => {
       expect(session.sent).toEqual(["one", "three"]);
       expect(session.queuedTurns.map((turn) => turn.turnId)).toEqual([second.turnId]);
       await session.close();
+    });
+
+    describe("a Stop that holds the queue", () => {
+      /** "one" stopped with "two" and "three" queued; `log` is what clients hear of the queue. */
+      const stopped = async (steering: "native" | "emulated" = "native") => {
+        const session = new SteerSession(steering);
+        const log: string[] = [];
+        const names = new Map<string | undefined, string>();
+        session.on("turn.queued", (e) => log.push(`${names.get(e.turnId)} ${e.held ? "held" : "queued"} ${e.position}`));
+        session.on("turn.started", (e) => log.push(`${names.get(e.turnId)} started`));
+        const ask = (text: string, options: TurnOptions = {}) => {
+          names.set(text, text);
+          return session.prompt(text, { turnId: text, ...options });
+        };
+        const first = ask("one");
+        ask("two");
+        ask("three");
+        await tick();
+        log.length = 0;
+        await session.interrupt({ holdQueue: true });
+        await expect(first).resolves.toMatchObject({ stopReason: "interrupted" });
+        await tick();
+        return { session, log, ask };
+      };
+      const finish = async (session: SteerSession) => {
+        session.finish();
+        await tick();
+      };
+
+      it("starts nothing by itself, and says which turns wait", async () => {
+        const { session, log } = await stopped();
+        expect(session.sent).toEqual(["one"]);
+        expect(session.queuedTurns).toEqual([
+          { turnId: "two", input: "two", held: true },
+          { turnId: "three", input: "three", held: true },
+        ]);
+        expect(log).toEqual(["two held 1", "three held 2"]);
+        await session.close();
+      });
+
+      it("runs the next message first and the held ones after it, in order", async () => {
+        const { session, log, ask } = await stopped();
+        log.length = 0;
+        ask("four");
+        await tick();
+        expect(session.sent).toEqual(["one", "four"]);
+        expect(session.queuedTurns.some((turn) => turn.held)).toBe(false);
+        expect(log).toEqual(["two queued 1", "three queued 2", "four started"]);
+        await finish(session);
+        await finish(session);
+        expect(session.sent).toEqual(["one", "four", "two", "three"]);
+        await finish(session);
+        await session.close();
+      });
+
+      it("keeps that order for a message sent while the turn is still stopping", async () => {
+        const session = new SteerSession();
+        const turns = ["one", "two"].map((text) => session.prompt(text));
+        await tick();
+        // Not awaited: the agent hasn't answered the Stop yet.
+        const stopping = vi.spyOn(session as unknown as { interruptNative(): Promise<void> }, "interruptNative").mockResolvedValue();
+        await session.interrupt({ holdQueue: true });
+        const next = session.prompt("three");
+        expect(session.queuedTurns.map((turn) => turn.turnId)).toEqual([next.turnId, turns[1]!.turnId]);
+        stopping.mockRestore();
+        await finish(session);
+        expect(session.sent).toEqual(["one", "three"]);
+        await session.close();
+      });
+
+      it.each(["native", "emulated"] as const)("sends a held one now, and the others follow (%s steering)", async (steering) => {
+        const { session } = await stopped(steering);
+        expect(await session.steer("three")).toBe(true);
+        await tick();
+        expect(session.sent).toEqual(["one", "three"]);
+        await finish(session);
+        expect(session.sent).toEqual(["one", "three", "two"]);
+        await session.close();
+      });
+
+      it("lets another agent's message run without starting the held ones", async () => {
+        const { session, ask } = await stopped();
+        ask("report", { keepQueueHeld: true });
+        ask("another", { keepQueueHeld: true });
+        await tick();
+        await finish(session);
+        await finish(session);
+        expect(session.sent).toEqual(["one", "report", "another"]);
+        expect(session.queuedTurns.map((turn) => [turn.turnId, turn.held])).toEqual([["two", true], ["three", true]]);
+        await session.steer("two");
+        await tick();
+        await session.interrupt({ holdQueue: true });
+        expect(session.lastInput).toBe("two");
+        await session.close();
+      });
+
+      it("can still take a held one off the queue", async () => {
+        const { session, ask } = await stopped();
+        expect(session.cancelQueued("two")).toBe(true);
+        ask("four");
+        await finish(session);
+        expect(session.sent).toEqual(["one", "four", "three"]);
+        await session.close();
+      });
+
+      it("retries the turn that was stopped, not one that still waits", async () => {
+        const { session } = await stopped();
+        expect(session.lastInput).toBe("one");
+        session.retry();
+        await finish(session);
+        expect(session.sent).toEqual(["one", "one", "two"]);
+        // Then the one that ran last, though the message ahead of it was sent later.
+        await session.interrupt({ holdQueue: true });
+        await tick();
+        expect(session.lastInput).toBe("two");
+        await session.close();
+      });
+
+      it("holds a steered message the agent hands back unread", async () => {
+        const session = new SteerSession();
+        session.prompt("one");
+        const second = session.prompt("two");
+        await tick();
+        await session.steer(second.turnId);
+        await session.interrupt({ holdQueue: true });
+        session.drop(second.turnId);
+        await tick();
+        expect(session.sent).toEqual(["one"]);
+        expect(session.queuedTurns).toMatchObject([{ turnId: second.turnId, held: true }]);
+        await session.close();
+      });
+
+      it("goes on with the queue when the agent could not be stopped", async () => {
+        const session = new SteerSession();
+        session.prompt("one");
+        session.prompt("two");
+        await tick();
+        vi.spyOn(session as unknown as { interruptNative(): Promise<void> }, "interruptNative").mockRejectedValueOnce(new Error("no answer"));
+        await expect(session.interrupt({ holdQueue: true })).rejects.toThrow("no answer");
+        await finish(session);
+        expect(session.sent).toEqual(["one", "two"]);
+        await session.close();
+      });
+
+      it("leaves the queue alone otherwise: a plain interrupt starts the next turn", async () => {
+        const session = new SteerSession();
+        session.prompt("one");
+        session.prompt("two");
+        await tick();
+        await session.interrupt();
+        await tick();
+        expect(session.sent).toEqual(["one", "two"]);
+        await session.close();
+      });
     });
 
     it("returns false for a turn that isn't queued", async () => {

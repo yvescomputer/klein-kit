@@ -17,6 +17,50 @@ export function stripWireRaw(event: AgentEvent): AgentEvent {
   return rest as AgentEvent;
 }
 
+/** A picture or file in base64 is longer than this; ids, keys and hashes aren't. */
+const MIN_DATA_CHARS = 4096;
+
+function isData(text: string): boolean {
+  if (text.length < MIN_DATA_CHARS) return false;
+  const url = text.startsWith("data:") ? text.indexOf(";base64,") : -1;
+  return !/[^A-Za-z0-9+/=_-]/.test(url < 0 ? text : text.slice(url + ";base64,".length));
+}
+
+/** `value` with "" for each picture or file in it: `value` itself when there is none, else a copy of what changed. */
+function withoutData(value: unknown): unknown {
+  if (typeof value === "string") return isData(value) ? "" : value;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    let copy: unknown[] | undefined;
+    for (let i = 0; i < value.length; i++) {
+      const next = withoutData(value[i]);
+      if (next !== value[i]) (copy ??= value.slice())[i] = next;
+    }
+    return copy ?? value;
+  }
+  const record = value as Record<string, unknown>;
+  let copy: Record<string, unknown> | undefined;
+  for (const key of Object.keys(record)) {
+    // An edit's `changes` are what clients draw its diff from.
+    if (key === "changes") continue;
+    const next = withoutData(record[key]);
+    if (next !== record[key]) (copy ??= { ...record })[key] = next;
+  }
+  return copy ?? record;
+}
+
+/**
+ * Empty the pictures and files (screenshots, an image or PDF it read) out of
+ * a tool's native result before it is kept for replay and crosses the wire.
+ * No Klein client reads them, and they can be most of a session's bytes.
+ * Never changes `event`: an embedding app still uses it.
+ */
+export function stripResultData(event: AgentEvent): AgentEvent {
+  if (event.type !== "tool.completed" || event.result === undefined) return event;
+  const result = withoutData(event.result);
+  return result === event.result ? event : { ...event, result };
+}
+
 /**
  * Omit `sessionId` and `provider` (plus `raw`) from an event carried inside
  * an {@link EventBatchFrame} when the client negotiated `"compact-events"`.

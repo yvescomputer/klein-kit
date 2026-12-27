@@ -743,6 +743,11 @@ export class ComputerService {
     return { paused: this.#paused, chats, ...(suspended && suspended.length > 0 ? { suspended } : {}) };
   }
 
+  /** The chat used the computer or browser in this session, so closing it would take something from it: a desktop, a sign-in, an answer the user gave. */
+  holds(chatId: string): boolean {
+    return this.#chats.has(chatId) || this.#closing.has(chatId);
+  }
+
   /**
    * Runs one tool call for a chat. Never throws: failures are error results
    * the model can act on. `signal` is the agent cancelling the call.

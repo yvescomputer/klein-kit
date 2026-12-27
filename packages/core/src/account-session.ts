@@ -1,4 +1,5 @@
 import { BaseSession } from "./internal/base-session.js";
+import { resultOnly } from "./result-only.js";
 import type { UnstampedEvent } from "./internal/base-session.js";
 import type { ProviderAdapter } from "./adapter.js";
 import type { AgentSession, SessionOptions, TurnOptions, UserInput } from "./types/session.js";
@@ -86,9 +87,9 @@ export class AccountSession extends BaseSession {
     this.#childEnded = false;
     this.#child = child;
     this.nativeSessionId = child.nativeSessionId ?? resume;
-    void this.#pump(child, generation);
+    void this.#pump(child, generation, account);
   }
-  async #pump(child: AgentSession, generation: number): Promise<void> {
+  async #pump(child: AgentSession, generation: number, account: StoredProviderAccount): Promise<void> {
     try {
       for await (const event of child) {
         if (generation !== this.#generation || this.closed) break;
@@ -109,11 +110,17 @@ export class AccountSession extends BaseSession {
         if (event.type === "model.changed") this.#model = event.model;
         if (["session.ended", "turn.started", "turn.queued", "turn.completed", "turn.steered", "permission.resolved"].includes(event.type)) continue;
         const { provider: _provider, sessionId: _session, timestamp: _timestamp, turnId: _turn, ...payload } = event;
-        this.emit(payload as UnstampedEvent);
+        this.emit(this.#forAccount(payload as UnstampedEvent, account));
       }
     } catch (error) {
       if (!this.closed && generation === this.#generation) this.emit({ type: "notice", level: "warning", message: String(error) });
     }
+  }
+  /** MCP sign-ins are kept per account, so what a server's state holds for is the account it ran on. */
+  #forAccount(event: UnstampedEvent, { id, name }: StoredProviderAccount): UnstampedEvent {
+    if (id === "default") return event;
+    if (event.type === "mcp.connected") return { ...event, account: { id, name } };
+    return event.type === "notice" && event.mcp ? { ...event, mcp: { ...event.mcp, account: { id, name } } } : event;
   }
   protected async sendNative(input: UserInput, options: TurnOptions, _turnId: string): Promise<void> {
     this.#interrupted = false;
@@ -129,7 +136,7 @@ export class AccountSession extends BaseSession {
       let failure: unknown;
       const drained = new Promise<void>((resolve) => { this.#drained = resolve; });
       let sent = false;
-      try { const turn = this.#child.prompt(nextInput, options); sent = true; result = await turn; } catch (error) { failure = error; }
+      try { const turn = this.#child.prompt(nextInput, options); sent = true; result = await resultOnly(turn); } catch (error) { failure = error; }
       if (sent) await drained;
       this.#drained = undefined;
       const terminalFailure = this.#failure as { code?: string; message: string } | undefined;

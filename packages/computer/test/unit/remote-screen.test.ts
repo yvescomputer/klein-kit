@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { decodeRemoteVideo, type RemoteClientMessage, type RemoteEndReason, type RemoteHostMessage, type RemoteVideoFrame } from "@klein-kit/protocol";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createScreenHost } from "../../src/index.js";
 import { findWaylandSession } from "../../src/remote/wayland-session.js";
 import type { ScreenHost, ScreenOpenOptions, ScreenSession, ScreenSink } from "../../src/remote/types.js";
@@ -227,26 +227,41 @@ posix("held keys and buttons", () => {
     const viewer = new Viewer();
     viewer.acks = false;
     await showing({}, {}, viewer);
-    const start = performance.now();
-    viewer.say({ t: "key", code: "Backspace", down: true });
-    await until(async () => (await toldOf("release")).length > 0);
-    const after = performance.now() - start;
-    expect(after).toBeGreaterThan(950);
-    expect(after).toBeLessThan(1400);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      viewer.say({ t: "key", code: "Backspace", down: true });
+      vi.advanceTimersByTime(999);
+      expect(vi.getTimerCount()).toBe(1);
+      vi.advanceTimersByTime(2);
+      viewer.say({ t: "refresh" });
+    } finally {
+      vi.useRealTimers();
+    }
+    // Wait for the real child to log the marker before inspecting earlier input.
+    await until(async () => (await toldOf("refresh")).length > 0);
+    const events = (await told()).map(({ t }) => t).filter((t) => ["key", "release", "refresh"].includes(t));
+    expect(events).toEqual(["key", "release", "refresh"]);
   });
 
   it("stay down while the viewer is heard, and nothing is released that isn't held", async () => {
     const viewer = new Viewer();
     viewer.acks = false;
     await showing({}, {}, viewer);
-    viewer.say({ t: "button", button: "left", down: true, x: 0.5, y: 0.5, clicks: 1 });
-    for (let i = 0; i < 6; i++) {
-      await sleep(250);
-      viewer.say({ t: "ping", at: i });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      viewer.say({ t: "button", button: "left", down: true, x: 0.5, y: 0.5, clicks: 1 });
+      for (let i = 0; i < 6; i++) {
+        vi.advanceTimersByTime(250);
+        viewer.say({ t: "ping", at: i });
+      }
+      viewer.say({ t: "button", button: "left", down: false, x: 0.5, y: 0.5, clicks: 1 });
+      vi.advanceTimersByTime(1300);
+    } finally {
+      vi.useRealTimers();
     }
-    expect(await toldOf("release")).toEqual([]);
-    viewer.say({ t: "button", button: "left", down: false, x: 0.5, y: 0.5, clicks: 1 });
-    await sleep(1300);
+    // Wait until the real child has processed everything sent before the marker.
+    viewer.say({ t: "refresh" });
+    await until(async () => (await toldOf("refresh")).length > 0);
     expect(await toldOf("release")).toEqual([]);
   });
 

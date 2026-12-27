@@ -30,6 +30,11 @@ class FakeSession extends BaseSession {
   protected async sendNative(input: UserInput) { this.inputs.push(input); this.run(this); }
   fail(message = "usage limit reached", code = "usageLimitExceeded") { this.failTurn(message, code); }
   succeed() { this.emit({ type: "message.completed", text: "done" }); this.completeTurn(); }
+  mcp() {
+    this.emit({ type: "notice", level: "warning", message: "Sign in", mcp: { server: "acme-docs", problem: "sign-in" } });
+    this.emit({ type: "mcp.connected", server: "acme-docs" });
+    this.succeed();
+  }
   progress() { this.emit({ type: "tool.started", tool: { id: "write", name: "Write", kind: "file_edit", input: {} } }); }
   contextLimit() { this.completeTurn({ stopReason: "limit", stopDetail: "context window full" }); }
   protected async respondNative(_request: PermissionRequest, _response: PermissionResponse) {}
@@ -75,6 +80,14 @@ describe("provider accounts", () => {
     expect(await readFile(join(target, relative), "utf8")).toContain(id);
     expect(await readFile(join(target, parent), "utf8")).toContain(ancestor);
     await expect(stat(join(target, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+  it("says which added account an MCP server's state belongs to", async () => {
+    const { session } = await harness([(child) => child.mcp()]);
+    const seen: unknown[] = [];
+    session.on("notice", (event) => seen.push(event.mcp?.account?.name));
+    session.on("mcp.connected", (event) => seen.push(event.account?.name));
+    await session.prompt("hi");
+    expect(seen).toEqual(["Account 1", "Account 1"]);
   });
   it("reads each Claude account's own plan without returning credentials", async () => {
     const directory = await mkdtemp(join(tmpdir(), "klein-account-usage-")); folders.push(directory);

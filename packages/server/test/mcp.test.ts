@@ -521,10 +521,11 @@ describe("MCP session lifecycle", () => {
   });
 
   it("brings an idle-closed session back on the next message", async () => {
-    const { call, dir } = await ready({ idleSessionTimeoutMs: 60, retainClosedMs: 60 });
+    const { call, dir, client } = await ready({ idleSessionTimeoutMs: 60, retainClosedMs: 60 });
     const started = await call("start_session", { agent: "pi", cwd: dir, prompt: "hello" });
     const id = started.value.session_id as string;
-    await sleep(250); // Idle-closed, then retired.
+    // Idle-closed, then retired.
+    await expect.poll(async () => (await call("get_session", { session_id: id })).value.status, { timeout: 4_000 }).toBe("closed");
     const gone = await call("get_session", { session_id: id });
     expect(gone.value).toMatchObject({ session_id: id, status: "closed", resumable: true, native_session_id: started.value.native_session_id });
     const listed = await call("list_sessions", {});
@@ -532,6 +533,8 @@ describe("MCP session lifecycle", () => {
       expect.arrayContaining([expect.objectContaining({ session_id: id, resumable: true })]),
     );
 
+    // Once back it stays: on a slow machine it could idle out again before its status is read.
+    await client.request("settings.update", { idleSessionTimeoutMs: 0 });
     const back = await call("send_message", { session_id: id, prompt: "again" });
     expect(back.value).toMatchObject({ session_id: id, resumed: true, status: "idle", turn: { reply: "echo: again" } });
     expect(seenSessionOptions.at(-1)).toMatchObject({ resume: started.value.native_session_id });

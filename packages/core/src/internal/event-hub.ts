@@ -202,7 +202,11 @@ export class EventHub {
         return { done: false, value };
       },
       return: async () => {
+        // Nothing more will arrive: what it already took can still be read, then it ends.
+        done = true;
         cleanup();
+        notify?.();
+        notify = undefined;
         return { done: true, value: undefined };
       },
     };

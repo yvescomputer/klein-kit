@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { createAgent, createTaskState, getAdapter } from "@klein-kit/core";
+import { createAgent, createTaskState, getAdapter, resultOnly } from "@klein-kit/core";
 import type {
   AgentSession,
   PermissionResponse,
@@ -490,7 +490,7 @@ class Runner {
         ...(step.command !== undefined ? { command: step.command } : {}),
       });
       this.#emit({ type: "step.prompt", stepId: step.id, prompt, ...(feedback !== undefined ? { feedback } : {}) });
-      const turn: TurnResult = await session.prompt(prompt);
+      const turn: TurnResult = await resultOnly(session.prompt(prompt));
 
       this.#mergeSessionState(step.id, session, turn);
       record.endedAt = Date.now();

@@ -129,6 +129,103 @@ describe("klein-remote/1 integration", () => {
     expect(await session.steer(second.turnId)).toBe(false);
   });
 
+  it("holds a queued prompt while it is edited, and tells other clients the new words", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+    const watching = await makeClient(server);
+    const other = await watching.attach(session.id);
+
+    const first = session.prompt("slow:60");
+    const second = session.prompt("second");
+    const third = session.prompt("third");
+    expect(await session.holdQueued(second.turnId, true)).toBe(true);
+    await first;
+    await sleep(30);
+    expect(session.queuedTurns.map((turn) => turn.turnId)).toEqual([second.turnId, third.turnId]);
+
+    const started = eventPromise(other, "turn.started");
+    expect(await session.replaceQueued(second.turnId, "second, edited")).toBe(true);
+    expect((await second).text).toBe("echo: second, edited");
+    expect((await third).text).toBe("echo: third");
+    expect((await started).turnId).toBe(second.turnId);
+    expect((other as unknown as { inputFor(turnId: string): unknown }).inputFor(second.turnId)).toBe("second, edited");
+    expect(await session.replaceQueued(second.turnId, "late")).toBe(false);
+  });
+
+  it("lets go of a held prompt when the client that held it leaves", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+    const watching = await makeClient(server);
+    const other = await watching.attach(session.id);
+    const first = session.prompt("slow:40");
+    const second = session.prompt("second");
+    for (const turn of [first, second]) void Promise.resolve(turn).catch(() => undefined);
+    await session.holdQueued(second.turnId, true);
+    await eventPromise(other, "turn.completed");
+    const started = eventPromise(other, "turn.started");
+    await client.close();
+    expect((await started).turnId).toBe(second.turnId);
+  });
+
+  it("leaves a prompt that may only join the turn queued where the agent can't take it mid-turn", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+    expect(session.joinsTurns).toBe(true);
+
+    const first = session.prompt("slow:300");
+    const second = session.prompt("second");
+    expect(await session.steer(second.turnId, { join: true })).toBe(false);
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1.stopReason).toBe("completed");
+    expect(r2.text).toBe("echo: second");
+  });
+
+  it("holds the queue on a client's Stop for every client, until the next message", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+
+    const first = session.prompt("slow:5000");
+    const queued = eventPromise(session, "turn.queued");
+    const second = session.prompt("second");
+    await queued;
+    await session.interrupt({ holdQueue: true });
+    expect((await first).stopReason).toBe("interrupted");
+    expect(session.queuedTurns).toEqual([{ turnId: second.turnId, input: "second", held: true }]);
+    expect(session.lastInput).toBe("slow:5000");
+
+    const other = await (await makeClient(server)).attach(session.id);
+    expect(other.queuedTurns).toEqual([{ turnId: second.turnId, input: "second", held: true }]);
+    expect((await client.listSessions()).find((info) => info.sessionId === session.id)?.busy).toBe(false);
+
+    const started: string[] = [];
+    session.on("turn.started", (event) => started.push(event.turnId ?? ""));
+    const report = session.prompt("report", { keepQueueHeld: true });
+    expect((await report).text).toBe("echo: report");
+    expect(session.queuedTurns).toHaveLength(1);
+    const third = session.prompt("third");
+    expect((await second).text).toBe("echo: second");
+    expect(started).toEqual([report.turnId, third.turnId, second.turnId]);
+    expect(session.lastInput).toBe("second");
+  });
+
+  it("starts the next queued prompt for a client that doesn't ask to hold them", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+
+    const first = session.prompt("slow:5000");
+    const queued = eventPromise(session, "turn.queued");
+    const second = session.prompt("second");
+    await queued;
+    await session.interrupt();
+    expect((await first).stopReason).toBe("interrupted");
+    expect((await second).text).toBe("echo: second");
+  });
+
   it("routes permission requests through a client-side handler", async () => {
     const server = await makeServer();
     const client = await makeClient(server);

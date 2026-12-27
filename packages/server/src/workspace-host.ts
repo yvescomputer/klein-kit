@@ -149,11 +149,13 @@ export class WorkspaceHost implements WorkspaceChannel {
     return entry?.project && roots.some(({ path }) => inside(path, entry.project!)) ? entry.cwd : undefined;
   }
 
-  async #list(): Promise<IsolatedWorkspace[]> {
-    const all = await readdir(await this.#root());
-    const entries = await Promise.all(all.filter((n) => n.endsWith(".json")).map(async (name) => {
+  async #list(id?: string): Promise<IsolatedWorkspace[]> {
+    if (id !== undefined) checkId(id);
+    const ids = id !== undefined ? [id] : (await readdir(await this.#root()))
+      .filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -5));
+    const entries = await Promise.all(ids.map(async (key) => {
       try {
-        const record = await this.#record(name.slice(0, -5));
+        const record = await this.#record(key);
         await this.host.resolve(record.cwd);
         return record;
       } catch { return undefined; }
@@ -249,7 +251,7 @@ export class WorkspaceHost implements WorkspaceChannel {
     "workspace.write": (p) => this.transfers.write(p),
     "workspace.drop": ({ transfer }) => this.transfers.delete(transfer),
     "workspace.checkout": (p) => this.#checkout(p),
-    "workspace.list": () => this.#list(),
+    "workspace.list": ({ id }) => this.#list(id),
     "workspace.review": ({ id }) => this.#review(id),
     "workspace.discard": ({ id }) => this.#discard(id),
     "workspace.import": async ({ cwd, snapshot, from }) => {
@@ -293,7 +295,8 @@ async function transfer<T>(src: WorkspaceChannel, dst: WorkspaceChannel, snapsho
 
 export async function copyWorkspace(src: WorkspaceChannel, dst: WorkspaceChannel, cwd: string, project?: string, extras?: string[],
   cached?: Pick<IsolatedWorkspace, "id" | "tree">) {
-  const prior = cached && (await dst.request("workspace.list", {})).find((entry) =>
+  // Older hosts return the whole list. Verify the id and basis on either response.
+  const prior = cached && (await dst.request("workspace.list", { id: cached.id })).find((entry) =>
     entry.id === cached.id && entry.tree === cached.tree && entry.project === project);
   const basis = prior?.tree ?? (project ? (await dst.request("workspace.info", { cwd: project }).catch(() => undefined))?.tree : undefined);
   const initial = await src.request("workspace.capture", { cwd, ...(basis && { basis }), ...(extras?.length && { extras }) });

@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
+import { commands } from "./command-thread.js";
 
 /** The tree a session's diff is taken against: its folder as it was when the session started. */
 export interface DiffBase {
@@ -38,7 +38,7 @@ class GitError extends Error {
 
 function git(cwd: string, args: string[], timeoutMs = GIT_TIMEOUT_MS): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(
+    commands.exec(
       "git",
       ["-c", "core.quotepath=off", "-c", "color.ui=false", ...args],
       {
