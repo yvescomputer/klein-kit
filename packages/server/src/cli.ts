@@ -54,7 +54,7 @@ Options:
                      ${DEFAULT_ATTACH_HOSTS.join(", ")})
   --compute          Let paired clients run shell commands and sync isolated
                      workspaces as this user. Requires Full access. Off by default.
-  --max-tasks <n>    Concurrent background tasks (default up to 8)
+  --max-tasks <n>    Concurrent background tasks (default unlimited)
   --max-cpu <n>      Stop accepting work above this CPU percentage
   --reserve-gb <n>   Keep this much available memory before starting work
   --specialty <tag>  Preferred workload, for example builds (repeatable)

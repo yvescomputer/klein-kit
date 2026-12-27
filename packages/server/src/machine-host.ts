@@ -72,8 +72,8 @@ export class MachineHost {
     this.requireCompute();
     // Sampled pressure may be shared. Count instantaneous reservations again
     // after the await so simultaneous clients can't grab the last slot twice.
-    const cap = this.options.budget?.().maxTasks ?? Math.min(status.cpus, 8);
-    if (!status.slots || this.#reserved.size + this.agents + this.commands >= cap) {
+    const cap = this.options.budget?.().maxTasks;
+    if (!status.slots || (cap !== undefined && this.#reserved.size + this.agents + this.commands >= cap)) {
       throw new OpError("BAD_REQUEST", status.blocked ?? "Task limit reached");
     }
     const token = Symbol();

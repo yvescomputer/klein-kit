@@ -117,6 +117,21 @@ it("enforces the last available slot across clients and supports cancel and time
     expect((await client.request("command.get", { id, waitMs: 4000 })).status).toBe("timed-out");
   } finally { await second.close(); }
 });
+it("allows concurrent reservations without a task cap and still honors pauses", async () => {
+  const { MachineHost } = await import("../src/index.js");
+  let paused = false;
+  const host = new MachineHost({ allowCompute: () => true, budget: () => ({ paused }) }, () => 11);
+  const releases = await Promise.all(Array.from({ length: 10 }, () => host.reserve()));
+  try {
+    expect(await host.status()).toMatchObject({ agents: 21, slots: Number.MAX_SAFE_INTEGER });
+    paused = true;
+    await expect(host.reserve()).rejects.toThrow("Background work paused");
+  } finally {
+    for (const release of releases) release();
+    await host.jobs.close();
+  }
+});
+
 it("shares one host's last slot across desktop and paired dispatchers", async () => {
   const { MachineHost } = await import("../src/index.js");
   const options = { allowCompute: () => true, reservations: new Set<symbol>(), budget: () => ({ maxTasks: 1 }) };
