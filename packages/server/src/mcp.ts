@@ -28,7 +28,7 @@ import type { SessionHost } from "./host.js";
 import { modeWithin } from "./mcp-keys.js";
 import type { McpKeyring } from "./mcp-keys.js";
 import { OpError } from "./op-error.js";
-import { parsePermissionMode, projectRoots } from "./policy.js";
+import { projectRoots } from "./policy.js";
 import type { SessionPolicy } from "./policy.js";
 import type { SessionRecord } from "./session-records.js";
 
@@ -431,7 +431,7 @@ interface Tool {
   run(args: Record<string, unknown>, call: ToolCall): Promise<unknown>;
 }
 
-const MODES: PermissionMode[] = ["read-only", "ask", "accept-edits", "full-auto"];
+const MODES: PermissionMode[] = ["accept-edits", "full-auto"];
 
 const sessionIdSchema = { type: "string" };
 const waitSchema = { type: "integer", minimum: 0, maximum: MAX_WAIT_SECONDS };
@@ -981,9 +981,11 @@ async function checkFolder(context: McpHostContext, rawCwd: string | undefined):
 }
 
 function permissionArg(args: Record<string, unknown>, key: McpKeyInfo, fallback?: PermissionMode): PermissionMode {
-  const mode = args["permission_mode"] !== undefined && args["permission_mode"] !== null
-    ? parsePermissionMode(args["permission_mode"])
-    : (fallback !== undefined && modeWithin(fallback, key.maxMode) ? fallback : defaultMode(key));
+  const requested = args["permission_mode"];
+  const mode = requested == null
+    ? (fallback !== undefined && modeWithin(fallback, key.maxMode) ? fallback : defaultMode(key))
+    : MODES.find((option) => option === requested);
+  if (!mode) throw new Error(`permission_mode must be one of ${MODES.join(", ")}`);
   if (!modeWithin(mode, key.maxMode)) throw new Error(`this API key allows sessions up to ${key.maxMode}, not ${mode}`);
   return mode;
 }

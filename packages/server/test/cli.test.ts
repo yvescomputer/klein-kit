@@ -61,6 +61,18 @@ describe.skipIf(!existsSync(cli))("klein serve output", () => {
     expect(shown).toContain(`Token: ${identity.token}`);
   }, 40_000);
 
+  it("offers only Auto and Full access for new keys and server flags", async () => {
+    const config = await mkdtemp(join(tmpdir(), "klein-cli-modes-"));
+    cleanups.push(() => rm(config, { recursive: true, force: true }));
+    const run = (...args: string[]) => execFileSync(process.execPath, [cli, ...args], {
+      env: { ...process.env, XDG_CONFIG_HOME: config }, stdio: "pipe", timeout: 5000,
+    }).toString();
+    expect(run("mcp", "create-key", "local", "--max-mode", "auto")).toContain("up to Auto");
+    expect(run("mcp", "create-key", "other", "--max-mode", "full-access")).toContain("up to Full access");
+    expect(() => run("mcp", "create-key", "old", "--max-mode", "ask")).toThrow(/Choose auto or full-access/);
+    expect(() => run("serve", "--local", "--modes", "read-only")).toThrow(/Choose auto or full-access/);
+  });
+
   it("rejects a bad idle timeout", async () => {
     const config = await mkdtemp(join(tmpdir(), "klein-cli-"));
     cleanups.push(() => rm(config, { recursive: true, force: true }));

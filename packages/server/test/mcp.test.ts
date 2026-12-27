@@ -193,6 +193,12 @@ describe("MCP host", () => {
     expect(refused.isError).toBe(true);
     expect(refused.text).toMatch(/up to read-only/);
 
+    for (const permission_mode of ["ask", "read-only"]) {
+      const retired = await callTool(server, secret, "start_session", { agent: "pi", cwd: dir, prompt: "hi", permission_mode });
+      expect(retired.isError).toBe(true);
+      expect(retired.text).toContain("permission_mode must be one of accept-edits, full-auto");
+    }
+    // An existing key still imposes its original restriction when no mode is specified.
     const reading = await callTool(server, secret, "start_session", { agent: "pi", cwd: dir, prompt: "hi" });
     expect(reading.value.permission_mode).toBe("read-only");
 
