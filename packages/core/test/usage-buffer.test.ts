@@ -65,3 +65,23 @@ it("counts a carried final line once even when a newline arrives later", async (
   appendFileSync(path, "\n" + line(2) + "\n");
   expect((await claudeActivity(context))?.days[0]?.input).toBe(2);
 });
+
+it.each(["\r\n", ""])("finds late markers in long lines after skipping tool output, ending with %j", async (eol) => {
+  const chunk = 256 * 1024;
+  const skipped = JSON.stringify({ type: "user", content: "x".repeat(4 * chunk) }) + "\n";
+  // The first read keeps a 64-byte overlap for the next full chunk.
+  const pad = 7 * chunk - 6 * 64 - 2 - Buffer.byteLength(skipped) - line(1).indexOf('"usage"');
+  const text = skipped + line(1, "x".repeat(pad)) + eol;
+  writeFileSync(path, text);
+  expect((await claudeActivity(context))?.days[0]?.input).toBe(1);
+  expect(_test.fileCache.get(path)?.tailOffset).toBe(eol ? Buffer.byteLength(text) : skipped.length);
+  appendFileSync(path, (eol ? "" : "\n") + line(2) + "\n");
+  expect((await claudeActivity(context))?.days[0]?.input).toBe(2);
+});
+
+it("keeps an early usage marker while skipping a following unterminated tool result", async () => {
+  const first = JSON.stringify({ ...JSON.parse(line(1)), padding: "x".repeat(900_000) }) + "\n";
+  writeFileSync(path, first + "x".repeat(800_000));
+  expect((await claudeActivity(context))?.days[0]?.input).toBe(1);
+  expect(_test.fileCache.get(path)?.tailOffset).toBe(Buffer.byteLength(first));
+});

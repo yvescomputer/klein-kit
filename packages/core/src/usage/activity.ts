@@ -170,10 +170,26 @@ async function scanRange<S>(
   const readBuf = Buffer.allocUnsafe(chunkSize);
   let pos = startOffset;
   let carried = 0;
-  const remainderParts: Buffer[] = [];
-  let remainderBytes = 0;
   let lastCompleteOffset = startOffset;
   let lastSig = Buffer.alloc(0);
+
+  // A single tool result can span many chunks. Keep only the overlap needed
+  // for split markers and the append signature. Read the whole line back
+  // only if it contains a usage marker.
+  const overlap = Math.max(TAIL_SIG_BYTES, ...needles.map((needle) => needle.length - 1));
+  let longLine = false;
+  let matched = false;
+  const parseLongLine = async (end: number) => {
+    const line = Buffer.allocUnsafe(end - lastCompleteOffset);
+    let offset = 0;
+    while (offset < line.length) {
+      const { bytesRead } = await handle.read(line, offset, line.length - offset, lastCompleteOffset + offset);
+      if (!bytesRead) return; // Truncated during the scan.
+      offset += bytesRead;
+    }
+    const trimmed = line[line.length - 1] === 0x0d ? line.length - 1 : line.length;
+    parser.pushLine(line.toString("utf8", 0, trimmed), path, state, out);
+  };
 
   const captureSig = (buf: Buffer, endIdx: number): void => {
     const sigLen = Math.min(TAIL_SIG_BYTES, endIdx);
@@ -191,34 +207,36 @@ async function scanRange<S>(
     if (bytesRead === 0) break;
     const chunkStart = pos - carried;
     const chunk = readBuf.subarray(0, carried + bytesRead);
+    pos += bytesRead;
     carried = 0;
     const lastNlInChunk = chunk.lastIndexOf(0x0a);
 
     if (lastNlInChunk < 0) {
-      // No newline in this chunk: accumulate without quadratic concat.
-      remainderParts.push(Buffer.from(chunk));
-      remainderBytes += chunk.length;
-      pos += bytesRead;
+      if (pos === fileSize && !longLine) {
+        carried = chunk.length;
+        break;
+      }
+      matched ||= bufferMatchesAny(chunk, 0, chunk.length, needles);
+      if (pos === fileSize) {
+        if (matched) await parseLongLine(pos);
+        break;
+      }
+      longLine = true;
+      carried = Math.min(overlap, chunk.length, chunkSize - 1);
+      chunk.copy(readBuf, 0, chunk.length - carried);
       continue;
     }
 
-    let combined: Buffer;
-    let combinedStartOffset: number;
-    let completeEnd: number;
-    if (remainderBytes > 0) {
-      remainderParts.push(chunk);
-      combined = Buffer.concat(remainderParts, remainderBytes + chunk.length);
-      combinedStartOffset = chunkStart - remainderBytes;
-      completeEnd = remainderBytes + lastNlInChunk + 1;
-      remainderParts.length = 0;
-      remainderBytes = 0;
-    } else {
-      combined = chunk;
-      combinedStartOffset = chunkStart;
-      completeEnd = lastNlInChunk + 1;
+    let start = 0;
+    if (longLine) {
+      const end = chunk.indexOf(0x0a);
+      if (matched || bufferMatchesAny(chunk, 0, end, needles)) await parseLongLine(chunkStart + end);
+      start = end + 1;
+      longLine = false;
+      matched = false;
     }
-
-    const completeView = completeEnd === combined.length ? combined : combined.subarray(0, completeEnd);
+    const completeView = chunk.subarray(start, lastNlInChunk + 1);
+    const completeEnd = completeView.length;
     let searchFrom = 0;
 
     if (singleNeedle !== undefined) {
@@ -262,37 +280,24 @@ async function scanRange<S>(
       }
     }
 
-    lastCompleteOffset = combinedStartOffset + completeEnd;
-    captureSig(combined, completeEnd);
+    lastCompleteOffset = chunkStart + lastNlInChunk + 1;
+    captureSig(chunk, lastNlInChunk + 1);
 
-    if (completeEnd < combined.length) {
-      // Keep a short partial line at the front for the next read. Joining it
-      // with Buffer.concat would copy the entire next chunk on almost every
-      // read. Leave at least half the buffer for new data, even on long lines.
-      const tail = combined.subarray(completeEnd);
-      if (tail.length <= chunkSize / 2) {
-        tail.copy(readBuf);
-        carried = tail.length;
-      } else {
-        remainderParts.push(Buffer.from(tail));
-        remainderBytes = tail.length;
-      }
+    // Carry ordinary partial lines directly. For long tails leave room to
+    // make progress even if the next read still has no newline.
+    const tail = chunk.subarray(lastNlInChunk + 1);
+    carried = tail.length;
+    if (carried > chunkSize / 2 && pos < fileSize) {
+      longLine = true;
+      matched = bufferMatchesAny(tail, 0, carried, needles);
+      carried = Math.min(overlap, carried);
     }
-    pos += bytesRead;
+    tail.copy(readBuf, 0, tail.length - carried);
   }
 
-  // Handle a final line without a trailing newline (we still keep tailOffset at
-  // lastCompleteOffset so if the writer finishes that line later, we re-read it).
-  if (carried > 0) {
-    remainderParts.push(readBuf.subarray(0, carried));
-    remainderBytes += carried;
-  }
-  if (remainderBytes > 0) {
-    const remainder = remainderParts.length === 1 ? remainderParts[0]! : Buffer.concat(remainderParts, remainderBytes);
-    const lineEnd = remainder[remainder.length - 1] === 0x0d ? remainder.length - 1 : remainder.length;
-    if (lineEnd > 0 && bufferMatchesAny(remainder, 0, lineEnd, needles)) {
-      parser.pushLine(remainder.toString("utf8", 0, lineEnd), path, state, out);
-    }
+  if (carried > 0 && bufferMatchesAny(readBuf, 0, carried, needles)) {
+    const end = readBuf[carried - 1] === 0x0d ? carried - 1 : carried;
+    parser.pushLine(readBuf.toString("utf8", 0, end), path, state, out);
   }
 
   return { tailOffset: lastCompleteOffset, tailSignature: lastSig };

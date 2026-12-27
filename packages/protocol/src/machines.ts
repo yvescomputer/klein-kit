@@ -2,6 +2,7 @@ import type { ProviderId, UsageWindow } from "@klein-kit/core";
 
 /** Limits on accepting *new* background work, evaluated by the target host. */
 export interface MachineBudget {
+  /** No concurrent task limit when omitted. */
   maxTasks?: number;
   maxCpuPercent?: number;
   reserveMemoryGB?: number;
@@ -46,7 +47,7 @@ export interface MachineHealth {
   reasons: string[];
   agents: number;
   commands: number;
-  /** Zero when a host policy currently blocks background work. */
+  /** Zero when blocked, Number.MAX_SAFE_INTEGER when unlimited (v1 requires a finite number). */
   slots: number;
   blocked?: string;
   /** Capabilities actually permitted by the operator and current mode policy. */

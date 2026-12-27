@@ -1,9 +1,15 @@
 import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { _test, claudeActivity, codexActivity, loadScans, saveScans } from "../src/usage/activity.js";
 import { _test as cache } from "../src/usage/cache.js";
+
+vi.mock("node:fs/promises", async (load) => {
+  const fs = await load<typeof import("node:fs/promises")>();
+  return { ...fs, open: vi.fn(fs.open) };
+});
 
 let dir: string;
 let file: string;
@@ -37,8 +43,7 @@ beforeEach(() => {
   mkdirSync(join(dir, "sessions"));
   _test.fileCache.clear();
   cache.reset();
-  const filler = `${JSON.stringify({ type: "user", content: "PRIVATE ".repeat(1000) })}\n`.repeat(Math.ceil(cache.SAVE_AFTER_BYTES / 8000));
-  writeFileSync(claudeLog(), said("m1", 100) + filler + said("m2", 200));
+  writeFileSync(claudeLog(), said("m1", 100) + '{"text":"PRIVATE"}\n' + said("m2", 200));
   writeFileSync(codexLog(), total(1000) + total(1500));
   // Whole seconds, which `disguise` can put back exactly.
   const now = Math.floor(Date.now() / 1000);
@@ -50,6 +55,7 @@ const input = async (read: typeof claude) => (await read())?.days[0]?.input;
 
 it("reads nothing again after a restart, and goes on where each log ended", async () => {
   expect([await input(claude), await input(codex)]).toEqual([300, 1500]);
+  cache.due();
   await saveScans(file, since);
   await restart();
   disguise(claudeLog(), '"input_tokens":100', '"input_tokens":999');
@@ -73,6 +79,7 @@ it("reads nothing again after a restart, and goes on where each log ended", asyn
 
 it("reads a log again when it was rewritten", async () => {
   await claude();
+  cache.due();
   await saveScans(file, since);
   await restart();
   writeFileSync(claudeLog(), said("new", 7) + "y".repeat(cache.SAVE_AFTER_BYTES + 9_000_000) + "\n");
@@ -81,6 +88,7 @@ it("reads a log again when it was rewritten", async () => {
 
 it("keeps only counts, readable by the user alone, and writes nothing when little was read", async () => {
   await claude();
+  cache.due();
   await saveScans(file, since);
   expect(readFileSync(file, "utf8")).not.toContain("PRIVATE");
   if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
@@ -92,33 +100,45 @@ it("keeps only counts, readable by the user alone, and writes nothing when littl
   expect(statSync(file).mtimeMs).toBe(before);
 });
 
-it("counts nothing twice, whatever moment of a scan it was saved at", async () => {
+it("counts nothing twice across saves before, during and after an incremental scan", async () => {
   await codex();
-  const saves: string[] = [];
-  let last = 1500;
-  // A fast scan or a slow disk leaves time for few saves, so scan more until there are enough.
-  while (saves.length <= 3) {
-    appendFileSync(codexLog(), total(last + 200) + total(last + 300) + `${JSON.stringify({ type: "x", content: "z".repeat(1000) })}\n`.repeat(8000) + total(last + 400));
-    last += 400;
-    let done = false;
-    const scan = codex().finally(() => (done = true));
-    while (!done) {
-      cache.due();
-      saves.push(`${file}.${saves.length}`);
-      await saveScans(saves.at(-1)!, since);
+  const snapshot = async (phase: string) => {
+    cache.due();
+    await saveScans(file + phase, since);
+  };
+  await snapshot(".before");
+  appendFileSync(codexLog(), total(1700) + total(1800) + "x".repeat(300_000) + "\n" + total(1900));
+
+  // Pause the real reader after the first chunk has changed the counts,
+  // before the cursor catches up. Disk speed should not decide which saves run.
+  const calls = _test.fileCache.get(codexLog())!.calls;
+  const previous = calls.length;
+  const handle = await open(codexLog(), "r");
+  const read = handle.read.bind(handle);
+  vi.mocked(open).mockResolvedValueOnce(handle);
+  let saved = false;
+  vi.spyOn(handle, "read").mockImplementation(async (...args) => {
+    if (!saved && calls.length > previous) {
+      saved = true;
+      await snapshot(".during");
     }
-    await scan;
-  }
-  for (const save of saves) {
+    return read(...args);
+  });
+  expect(await input(codex)).toBe(1900);
+  expect(saved).toBe(true);
+  expect(readFileSync(file + ".during", "utf8")).not.toContain("b.jsonl");
+  await snapshot(".after");
+  for (const phase of [".before", ".during", ".after"]) {
     _test.fileCache.clear();
     cache.reset();
-    await loadScans(save);
-    expect(await input(codex)).toBe(last);
+    await loadScans(file + phase);
+    expect(await input(codex)).toBe(1900);
   }
 });
 
 it.each(["", "{", '{"version":0}\nnonsense', undefined])("starts over from a damaged or older file (%j)", async (text) => {
   await claude();
+  cache.due();
   await saveScans(file, since);
   const good = readFileSync(file, "utf8");
   writeFileSync(file, text ?? good.slice(0, -40));

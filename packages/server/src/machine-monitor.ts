@@ -274,7 +274,7 @@ export class MachineMonitor {
     if (!this.#measure || now - this.#measure.at > 1500) this.#measure = { at: now, promise: this.#sample() };
     const current = await this.#measure.promise;
     const budget = this.options.budget?.() ?? {};
-    const capacity = Math.max(0, (budget.maxTasks ?? Math.min(current.cpus, 8)) - agents - commands);
+    const capacity = budget.maxTasks === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, budget.maxTasks - agents - commands);
     const blocked = blockedByBudget(current, budget) ?? (capacity === 0 ? "Task limit reached" :
       budget.pauseApps?.length && await applicationRunning(budget.pauseApps) ? "A priority app is running" : undefined);
     return {
