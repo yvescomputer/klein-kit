@@ -1,12 +1,13 @@
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { PassThrough } from "node:stream";
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BaseSession } from "./internal/base-session.js";
 import { resolveCmdShim } from "./internal/cmd-shim.js";
 import { clearCmdShimCache, prepareSpawn } from "./internal/process.js";
@@ -31,6 +32,11 @@ import { createAntigravityAdapter, type AntigravityRuntime } from "./providers/a
 import type { AgentEvent } from "./types/events.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "./types/permissions.js";
 import type { SessionOptions, TurnOptions, UserInput } from "./types/session.js";
+
+vi.mock("node:fs/promises", async (load) => {
+  const fs = await load<typeof import("node:fs/promises")>();
+  return { ...fs, stat: vi.fn(fs.stat) };
+});
 
 const tempDirs: string[] = [];
 
@@ -318,13 +324,14 @@ describe("TTFT: accounts.ts O(1) prepareCodexHistory", () => {
     const source: StoredProviderAccount = { id: "s", name: "S", provider: "codex", enabled: true, env: { CODEX_HOME: src } };
     const dest: StoredProviderAccount = { id: "d", name: "D", provider: "codex", enabled: true, env: { CODEX_HOME: dst } };
 
-    const t0 = performance.now();
+    vi.mocked(stat).mockClear();
     await prepareCodexHistory(targetId, dest, [source, dest], {}, source);
-    const elapsed = performance.now() - t0;
+    // Unique matches need no metadata probes. Measure the work directly so
+    // unrelated disk contention cannot turn a fast lookup into a failure.
+    expect(stat).not.toHaveBeenCalled();
 
     expect(readFileSync(join(dst, "sessions", "2026", `rollout-${targetId}.jsonl`), "utf8")).toContain(targetId);
     expect(readFileSync(join(dst, "sessions", "2026", `rollout-${ancestorId}.jsonl`), "utf8")).toContain(ancestorId);
-    expect(elapsed).toBeLessThan(100);
   });
 });
 
