@@ -11,7 +11,6 @@ import { isTailscaleIpv4 } from "@klein-kit/protocol";
 import { tailscaleAddress } from "./addresses.js";
 import { DEFAULT_ATTACH_HOSTS } from "./attachments.js";
 import { McpKeyring, fileMcpStore } from "./mcp-keys.js";
-import { parsePermissionMode } from "./policy.js";
 import { startServer } from "./server.js";
 import { fileSessionStore } from "./session-records.js";
 
@@ -34,7 +33,7 @@ Options:
                      Tailscale is required for remote access)
   --local            Bind 127.0.0.1 only (for local testing)
   --modes <list>     Permission modes clients may use, comma-separated
-                     (read-only,ask,accept-edits,full-auto; default: all)
+                     (auto, full-access)
   --no-tls           Plain ws:// (phones require TLS)
   --rotate-token     Mint a new token, unpairing every device
   --show-token       Print the pairing token, QR code and link even when the
@@ -54,7 +53,7 @@ Options:
                      "none" turns URL attachments off; default:
                      ${DEFAULT_ATTACH_HOSTS.join(", ")})
   --compute          Let paired clients run shell commands and sync isolated
-                     workspaces as this user. Requires full-auto. Off by default.
+                     workspaces as this user. Requires Full access. Off by default.
   --max-tasks <n>    Concurrent background tasks (default up to 8)
   --max-cpu <n>      Stop accepting work above this CPU percentage
   --reserve-gb <n>   Keep this much available memory before starting work
@@ -72,7 +71,7 @@ klein mcp:
   keys                         List API keys
   create-key <name> [--max-mode <mode>]
                                Mint a key (printed once); mode caps what
-                               sessions it can run (default accept-edits)
+                               sessions it can run (auto or full-access, default auto)
   revoke-key <id or prefix>    Revoke a key
 
 Changes reach a running \`klein serve\` right away.
@@ -85,6 +84,17 @@ interface Identity {
 }
 
 const MODES: PermissionMode[] = ["read-only", "ask", "accept-edits", "full-auto"];
+
+// Persist the original protocol IDs so existing server configurations stay valid.
+function cliMode(value: string): PermissionMode {
+  if (value === "auto" || value === "accept-edits") return "accept-edits";
+  if (value === "full-access" || value === "full-auto") return "full-auto";
+  throw new Error("Choose auto or full-access.");
+}
+
+function modeLabel(mode: PermissionMode): string {
+  return mode === "full-auto" ? "Full access" : mode === "accept-edits" ? "Auto" : "Restricted";
+}
 
 function configDir(): string {
   const base = process.env["XDG_CONFIG_HOME"] ?? join(homedir(), ".config");
@@ -262,12 +272,10 @@ async function serve(argv: string[]): Promise<void> {
   const savedSettings = loadServeSettings();
   const port = values.port !== undefined ? Number(values.port) : 12199;
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`invalid port: ${values.port}`);
-  const flagModes = values.modes?.split(",").map((mode) => mode.trim()) as PermissionMode[] | undefined;
-  const unknownMode = flagModes?.find((mode) => !MODES.includes(mode));
-  if (unknownMode !== undefined) throw new Error(`unknown permission mode: ${unknownMode}`);
+  const flagModes = values.modes?.split(",").map((mode) => cliMode(mode.trim()));
   const permissionModes = flagModes ?? (savedSettings.permissionModes ?? undefined);
   if (values.compute && permissionModes && !permissionModes.includes("full-auto")) {
-    throw new Error("--compute needs full-auto enabled on this host");
+    throw new Error("--compute needs Full access enabled on this host");
   }
   const limit = (key: "max-tasks" | "max-cpu" | "reserve-gb", max: number) => {
     const value = Number(values[key]);
@@ -461,7 +469,7 @@ function mcpCommand(argv: string[]): void {
     }
     for (const key of keys) {
       const used = key.lastUsedAt !== undefined ? `last used ${new Date(key.lastUsedAt).toISOString()}` : "never used";
-      process.stdout.write(`${key.id}  ${key.prefix}…  ${key.name}  (up to ${key.maxMode}, ${used})\n`);
+      process.stdout.write(`${key.id}  ${key.prefix}…  ${key.name}  (up to ${modeLabel(key.maxMode)}, ${used})\n`);
     }
   };
   switch (action) {
@@ -487,9 +495,9 @@ function mcpCommand(argv: string[]): void {
       return;
     case "create-key": {
       const name = rest.join(" ");
-      const maxMode = parsePermissionMode(values["max-mode"] ?? "accept-edits");
+      const maxMode = cliMode(values["max-mode"] ?? "auto");
       const { key, secret } = keyring.create(name, maxMode);
-      process.stdout.write(`Created "${key.name}" (up to ${key.maxMode}). It is shown only once:\n\n${secret}\n\n`);
+      process.stdout.write(`Created "${key.name}" (up to ${modeLabel(key.maxMode)}). It is shown only once:\n\n${secret}\n\n`);
       if (!keyring.enabled) process.stdout.write("MCP is off; turn it on with `klein mcp on`.\n");
       return;
     }
