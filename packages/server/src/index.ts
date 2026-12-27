@@ -24,6 +24,7 @@ export { fileSessionStore, memorySessionStore } from "./session-records.js";
 export type { SessionRecord, SessionRecordStore } from "./session-records.js";
 export { DEFAULT_ATTACH_HOSTS } from "./attachments.js";
 export { MAX_WAIT_SECONDS, MCP_TOOL_NAMES } from "./mcp.js";
+export { commands } from "./command-thread.js";
 export { normalizeRemote, repoIdentity } from "./repo-identity.js";
 export {
   decodePairCode,

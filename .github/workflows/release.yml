@@ -1,0 +1,71 @@
+name: Publish packages
+
+# Push a tag such as v1.2.3 (npm tag "latest") or v1.2.3-next.4 ("next").
+# npm trusts this workflow directly, so there is no npm token to store.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency: npm-publish
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Accept only commits on main whose version matches the tag
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          node scripts/version.mjs check "$GITHUB_REF_NAME"
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm -r typecheck
+      - run: pnpm -r test
+      - run: pnpm -r --filter './packages/*' exec pnpm pack --pack-destination "$RUNNER_TEMP/npm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm
+          path: ${{ runner.temp }}/npm/*.tgz
+          if-no-files-found: error
+
+  # Only this job can publish, and it never installs dependencies.
+  publish:
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm
+          path: npm
+      - run: node scripts/publish.mjs npm
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 && exit 0
+          args=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then args+=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${args[@]}"

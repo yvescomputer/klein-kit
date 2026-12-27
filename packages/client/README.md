@@ -20,6 +20,7 @@ const result = await turn;
 - **Reconnects forever** — exponential backoff (250 ms → 16 s, jittered, reset after 30 s stable); auth failures block instead of burning retries.
 - **Turns survive outages** — mirrors reattach with a sequence cursor and replay what they missed; unacknowledged prompts re-send idempotently; results lost past the replay window are recovered from the server's settled-turn history.
 - **Attach from anywhere** — `client.attach(sessionId)` mirrors a session another device created; `session.detach()` leaves it running.
+- **Tool results come without their pictures** — in a hosted session's `tool.completed`, a string in `result` that is 4,096 or more characters of base64 (a screenshot, an image or PDF the agent read) arrives as `""`. Everything else in `result` is as the agent sent it.
 - **Screens** — `client.openRemoteScreen({ computer: "self" })` opens a screen on servers with the `remote-control` capability and returns `{ opened, send, onVideo, onMessage, onClose, close }`; video frames arrive as the host sent them. `client.onRemoteHandoffs()` follows agents waiting for a person. Needs a `webSocket` factory that sends headers, such as `ws`.
 - **Permission handlers stay local** — `onPermissionRequest` runs on the client and answers over the wire; without one, requests surface as `permission.requested` events for your UI.
 

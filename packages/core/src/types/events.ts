@@ -1,4 +1,4 @@
-import type { ProviderCapabilities, ProviderId } from "./provider.js";
+import type { ProviderCapabilities, ProviderId, Support } from "./provider.js";
 import type { PermissionMode, PermissionRequest } from "./permissions.js";
 import type { TurnResult, Usage } from "./session.js";
 
@@ -96,6 +96,20 @@ export interface ErrorInfo {
   code?: string;
 }
 
+/** The added provider account a session ran on; absent for the agent's own sign-in. */
+export interface McpAccount {
+  id: string;
+  name: string;
+}
+
+/** Why one of the session's own MCP servers isn't connected. */
+export interface McpServerProblem {
+  /** Its name in `SessionOptions.mcpServers`. */
+  server: string;
+  problem: "sign-in" | "failed";
+  account?: McpAccount;
+}
+
 /** One provider rate-limit window, normalized. Values are as reported. */
 export interface RateLimit {
   /** Window identity (e.g. "primary", "secondary"). */
@@ -117,11 +131,18 @@ export type AgentEvent =
       nativeSessionId?: string;
       model?: string;
       mode?: PermissionMode;
+      /** Set when the agent turned out to take a steered prompt another way than its capabilities said. */
+      steering?: Support;
     })
   | (EventBase & { type: "session.ended"; reason: "closed" | "exit" | "error" })
   | (EventBase & { type: "session.error"; error: ErrorInfo })
   | (EventBase & { type: "turn.started" })
-  | (EventBase & { type: "turn.queued"; position: number })
+  /**
+   * The turn waits in the queue. Repeated for a turn already there when a Stop
+   * leaves it waiting (`held`), when it is no longer held, and when the agent
+   * had it for the running turn and let go of it unread (`returned`).
+   */
+  | (EventBase & { type: "turn.queued"; position: number; held?: true; returned?: true })
   | (EventBase & { type: "turn.completed"; result: TurnResult })
   | (EventBase & { type: "turn.failed"; error: ErrorInfo })
   /**
@@ -200,7 +221,15 @@ export type AgentEvent =
        * progress): a newer one replaces the last instead of adding a row.
        */
       key?: string;
+      /**
+       * Set when the notice says that one of the session's `mcpServers` didn't
+       * connect. Each session says so once, until the server connects or its
+       * problem changes; an app with many sessions can use this to say it once.
+       */
+      mcp?: McpServerProblem;
     })
+  /** One of the session's `mcpServers` connected: at its start, or again after a problem. */
+  | (EventBase & { type: "mcp.connected"; server: string; account?: McpAccount })
   | (EventBase & { type: "unknown"; nativeType?: string });
 
 export type AgentEventType = AgentEvent["type"];

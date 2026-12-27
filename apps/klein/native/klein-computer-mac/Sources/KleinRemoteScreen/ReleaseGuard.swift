@@ -43,7 +43,8 @@ final class ReleaseGuard {
         _ = Responsibility.disclaim(&attributes)
         var environment = ProcessInfo.processInfo.environment
         environment["KLEIN_COMPUTER_DISCLAIMED"] = "1"
-        let argv = [path, "--remote-screen", ReleaseGuard.argument].map { strdup($0) } + [nil]
+        let arguments: [String] = [path, "--remote-screen", ReleaseGuard.argument]
+        let argv = arguments.map { strdup($0) } + [nil]
         let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
         defer {
             argv.forEach { free($0) }

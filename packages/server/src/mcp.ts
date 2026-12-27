@@ -549,7 +549,11 @@ async function drivableHost(call: ToolCall, args: Record<string, unknown>): Prom
 function settled(host: SessionHost, turnId: string | undefined): boolean {
   if (!host.live) return true;
   if (host.info().pendingPermissions) return true;
-  if (turnId !== undefined) return host.snapshot().settledTurns.some((turn) => turn.turnId === turnId);
+  if (turnId !== undefined) {
+    const { settledTurns, queuedTurns } = host.snapshot();
+    // One a Stop left waiting settles nothing by being waited for.
+    return settledTurns.some((turn) => turn.turnId === turnId) || queuedTurns.some((turn) => turn.turnId === turnId && turn.held);
+  }
   return !host.busy;
 }
 
@@ -645,8 +649,9 @@ function describeSession(host: SessionHost, turnId?: string): Record<string, unk
     turnId !== undefined
       ? snapshot.settledTurns.find((entry) => entry.turnId === turnId)
       : snapshot.settledTurns[snapshot.settledTurns.length - 1];
+  const held = snapshot.queuedTurns.some((entry) => entry.turnId === turnId && entry.held);
   // A turn just sent may not have started yet; it counts as work all the same.
-  const working = host.busy || (turnId !== undefined && turn === undefined && host.live);
+  const working = host.busy || (turnId !== undefined && turn === undefined && !held && host.live);
   const status = !host.live ? "ended" : pending.length > 0 ? "needs_input" : working ? "working" : "idle";
   const activity = status === "working" || status === "needs_input" ? host.activity() : undefined;
   const checklist = snapshot.taskState.checklist;
@@ -713,7 +718,9 @@ function describeSession(host: SessionHost, turnId?: string): Record<string, unk
     ...(info.updatedAt !== undefined ? { updated_at: iso(info.updatedAt) } : {}),
     ...(status === "ended" ? { resumable: resumable(host) } : {}),
     next:
-      queuePosition >= 0
+      held
+        ? "The user stopped this session, so your message waits for their next one. steer sends it now, cancel_queued drops it."
+        : queuePosition >= 0
         ? "Your message is queued behind the running turn. Call get_session with wait_seconds to wait; steer sends it to the agent now, cancel_queued drops it."
         : status === "working"
           ? "The agent is still working. Call get_session with wait_seconds to wait for its reply."
@@ -1237,6 +1244,8 @@ const TOOLS: Tool[] = [
       else if (effort !== undefined) override.effort = effort;
       state.overrides.set(host, override);
       const turnOptions: TurnOptions = {
+        // What the user stopped goes on when they say so, not when another agent writes.
+        keepQueueHeld: true,
         ...(override.model !== undefined ? { model: override.model } : {}),
         ...(effort === "default"
           ? { reasoningEffort: null }

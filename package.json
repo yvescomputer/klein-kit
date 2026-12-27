@@ -8,6 +8,8 @@
   "scripts": {
     "build": "pnpm -r build",
     "cli": "pnpm --filter klein-kit-cli start --cwd ../..",
+    "set-version": "node scripts/version.mjs set",
+    "check-version": "node scripts/version.mjs check",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test"
   },

@@ -316,6 +316,37 @@ describe("Codex App Server adapter", () => {
     await session.close();
   });
 
+  it("reports an MCP server that doesn't start once, until it works or has another problem", async () => {
+    const connection = new FakeConnection();
+    const session = new CodexSession(createCodexAdapter().capabilities, {
+      cwd: "/work/project",
+      mcpServers: [{ name: "acme-docs", url: "https://mcp.example.test" }],
+    }, connection);
+    const seen: unknown[] = [];
+    session.on("notice", (event) => seen.push([event.message, event.mcp]));
+    session.on("mcp.connected", (event) => seen.push(event.server));
+    await session.initialize();
+    const status = (params: Record<string, unknown>) =>
+      connection.emit({ method: "mcpServer/startupStatus/updated", params: { threadId: null, name: "acme-docs", ...params } });
+    status({ status: "starting" });
+    status({ status: "failed", error: "token expired", failureReason: "reauthenticationRequired" });
+    status({ status: "failed", error: "token expired", failureReason: "reauthenticationRequired" });
+    status({ status: "failed", error: "connection refused" });
+    status({ status: "cancelled" });
+    status({ status: "ready" });
+    status({ status: "failed" });
+    // From the user's own config.toml, which Codex reports itself.
+    status({ name: "someone-elses", status: "failed" });
+    status({ name: "someone-elses", status: "ready" });
+    await vi.waitFor(() => expect(seen).toEqual([
+      ['MCP server "acme-docs" needs you to sign in again: token expired', { server: "acme-docs", problem: "sign-in" }],
+      ['MCP server "acme-docs" failed to start: connection refused', { server: "acme-docs", problem: "failed" }],
+      "acme-docs",
+      ['MCP server "acme-docs" failed to start', { server: "acme-docs", problem: "failed" }],
+    ]));
+    await session.close();
+  });
+
   it("resumes a native thread without full-history hydration, with all session overrides", async () => {
     const connection = new FakeConnection();
     const session = new CodexSession(createCodexAdapter().capabilities, {
@@ -337,7 +368,7 @@ describe("Codex App Server adapter", () => {
     expect(connection.requests[0]).toEqual({
       method: "initialize",
       params: {
-        clientInfo: { name: "klein-kit", title: "Klein Kit", version: "0.3.0" },
+        clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.0.0" },
         capabilities: { experimentalApi: true, requestAttestation: false },
       },
     });

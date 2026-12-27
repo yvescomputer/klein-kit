@@ -40,7 +40,7 @@ await server.close();                // awaits hosted sessions (closeTimeoutMs, 
 - **TLS.** With `tls` the server listens on `wss://` and exposes `certFingerprint` (lowercase hex SHA-256 of the certificate DER, no colons) so clients can pin a self-signed certificate.
 - **`models.list { provider }`** answers a provider's models without a client session: the server asks a throwaway session (in the safest allowed mode) that is never listed or attachable, and always closes it.
 - **Context handoff.** When the paired desktop or standalone server advertises `handoff` in `hello.threadActions`, use `session.handoff` with the next prompt's `sessionId`, `turnId`, `input` and optional `options`, plus `from` (current provider), `provider` (destination) and optional `model`. The thread must be idle. Retry with the same turn ID after a disconnect. Ordinary `prompt` calls can include `expectedProvider` to reject delivery if another device has switched agents.
-- **Idle reaping.** A hosted session with no attached clients and no running or queued turn is closed after `idleSessionTimeoutMs` (default 30 min); a turn in flight postpones the clock until it settles.
+- **Idle reaping.** A hosted session with no attached clients and nothing left to do is closed after `idleSessionTimeoutMs` (default 30 min). A turn in flight, an open approval, a background command or sub-agent postpones the clock until it settles; an agent that scheduled its own wake-up is left running.
 - **Uploads** go to a private `mkdtemp` directory (0700, files 0600) that is removed on `close()`; files older than `uploadRetentionMs` (default 24 h) are swept. Oversized uploads (`maxUploadBytes`, default 25 MiB) are rejected from the base64 length before decoding, and WebSocket frames are capped at `maxPayloadBytes` (default: the base64-encoded upload cap + 1 MiB). The hello frame advertises the effective cap as `maxUploadBytes`, so clients can refuse a file before sending a frame that would close the socket.
 
 Ended sessions stay attachable for 5 minutes (`retainClosedMs`). The counterpart client is [`@klein-kit/client`](https://github.com/yvescomputer/klein-kit/tree/main/packages/client); the wire contract lives in [`@klein-kit/protocol`](https://github.com/yvescomputer/klein-kit/tree/main/packages/protocol) and `docs/design/remote-protocol.md`.
@@ -52,7 +52,7 @@ Interactive terminals, background commands and isolated checkout transfers requi
 opt-in (`klein serve --compute` or `machine.allowCompute` on an embedded
 server) and full-auto availability. They allow paired clients to run shell
 commands under the server account. See the [remote compute guide](https://github.com/yvescomputer/klein/blob/081170ddfdcf6841edabb0c5f396d09f275adc2d/docs/remote-compute.md)
-and [machine operations](https://github.com/yvescomputer/klein-kit/blob/v0.3.0/packages/protocol/src/machines.ts).
+and [machine operations](https://github.com/yvescomputer/klein-kit/blob/v1.0.0/packages/protocol/src/machines.ts).
 
 Check for the separate `terminal` capability before calling `terminal.open`
 with `cols`, `rows` and an optional absolute `cwd`. Keep one `terminal.read`
@@ -72,8 +72,8 @@ who may open them; the server advertises `remote-control`, hands out tickets
 and carries video and input on a second WebSocket at `/remote`. A ticket opens
 one connection within 15 seconds and dies with the control socket that asked
 for it. View-only sessions can't send input. Messages are never logged.
-See the [wire format](https://github.com/yvescomputer/klein-kit/blob/v0.3.0/packages/protocol/src/remote.ts), the
-[host interface](https://github.com/yvescomputer/klein-kit/blob/v0.3.0/packages/server/src/remote-control.ts) and the
+See the [wire format](https://github.com/yvescomputer/klein-kit/blob/v1.0.0/packages/protocol/src/remote.ts), the
+[host interface](https://github.com/yvescomputer/klein-kit/blob/v1.0.0/packages/server/src/remote-control.ts) and the
 [internals](https://github.com/yvescomputer/klein/blob/081170ddfdcf6841edabb0c5f396d09f275adc2d/docs/remote-control-internals.md).
 
 Full docs: [github.com/yvescomputer/klein-kit](https://github.com/yvescomputer/klein-kit#readme) · MIT © Yves Computer Company

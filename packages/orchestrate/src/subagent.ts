@@ -1,4 +1,4 @@
-import { createAgent, createTaskState, renderTaskState } from "@klein-kit/core";
+import { createAgent, createTaskState, renderTaskState, resultOnly } from "@klein-kit/core";
 import type {
   AgentEvent,
   ProviderId,
@@ -62,9 +62,9 @@ export async function runSubagent(options: SubagentOptions): Promise<SubagentRes
     const context = options.parentTaskState
       ? `Context from the parent task:\n\n${renderTaskState(options.parentTaskState)}\n\n`
       : "";
-    const result: TurnResult = await session.prompt(
+    const result: TurnResult = await resultOnly(session.prompt(
       `${context}Your task: ${options.task}\n\nWhen done, summarize what you did and anything the parent task must know.`,
-    );
+    ));
     const src = session.taskState;
     const hasState = src.checklist.length > 0 || src.filesTouched.length > 0;
     const taskState: TaskState = hasState

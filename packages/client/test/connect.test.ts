@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PROTOCOL_VERSION } from "@klein-kit/protocol";
 import { connect } from "../src/index.js";
 import { describeSocketFailure } from "../src/errors.js";
@@ -91,6 +91,8 @@ class ScriptedSocket implements WebSocketLike {
   closed: number[] = [];
   terminated = false;
   sent: Array<{ id: number; op: string }> = [];
+  /** The connection under a `ws` socket; browser sockets have none. */
+  _socket?: { bytesRead: number };
   #listeners = new Map<string, Array<(event: never) => void>>();
 
   send(data: string): void {
@@ -263,6 +265,114 @@ describe("dead links", () => {
     expect(sockets).toHaveLength(1);
     client.checkNow();
     expect(sockets).toHaveLength(2);
+    await client.close();
+  });
+});
+
+describe("slow links", () => {
+  afterEach(() => vi.useRealTimers());
+
+  /** A client with its usual timing, on a clock the test moves. */
+  async function slowClient(bytes = true) {
+    vi.useFakeTimers();
+    const { client, sockets } = await scriptedClient({ pingIntervalMs: 8_000, maxBackoffMs: 60_000 });
+    const socket = sockets[0]!;
+    if (bytes) socket._socket = { bytesRead: 100 };
+    const pings = () => socket.sent.filter((frame) => frame.op === "ping");
+    /** Part of a long message comes in every half second. */
+    const receive = async (ms: number) => {
+      for (let passed = 0; passed < ms; passed += 500) {
+        await vi.advanceTimersByTimeAsync(500);
+        socket._socket!.bytesRead += 30_000;
+      }
+    };
+    return { client, socket, pings, receive };
+  }
+
+  it("keeps a link on which one long message is still arriving", async () => {
+    const { client, socket, pings, receive } = await slowClient();
+    const history = client.request("session.history", { sessionId: "s" });
+    await receive(90_000);
+    expect(socket.terminated).toBe(false);
+    expect(client.state).toBe("connected");
+    // The server hears from us meanwhile: it drops clients that stay silent.
+    expect(pings().length).toBeGreaterThanOrEqual(11);
+    socket.reply(socket.sent.find((frame) => frame.op === "session.history")!.id, { seq: 1 });
+    await expect(history).resolves.toEqual({ seq: 1 });
+    await client.close();
+  });
+
+  it("notices a link that dies in the middle of a long message without waiting for the next ping", async () => {
+    const { client, socket, receive } = await slowClient();
+    const history = client.request("session.history", { sessionId: "s" });
+    const lost = expect(history).rejects.toMatchObject({ message: "server stopped answering pings" });
+    await receive(10_000); // A ping went out at 8 s.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(socket.terminated).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(socket.terminated).toBe(true);
+    await lost;
+    await client.close();
+  });
+
+  it.each([true, false])("notices an idle link that died as fast as ever (bytes known: %s)", async (bytes) => {
+    const { client, socket } = await slowClient(bytes);
+    await vi.advanceTimersByTimeAsync(11_900);
+    expect(socket.terminated).toBe(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(socket.terminated).toBe(true);
+    await client.close();
+  });
+
+  it("goes by whole messages on sockets that don't count bytes", async () => {
+    const { client, socket } = await slowClient(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    socket.emit("message", { data: JSON.stringify({ t: "projects", projects: [] }) });
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(socket.terminated).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(socket.terminated).toBe(true);
+    await client.close();
+  });
+
+  it("waits for a quick answer queued behind a long message", async () => {
+    const { client, socket, receive } = await slowClient();
+    let failed = false;
+    const list = client.request("session.list", {});
+    list.catch(() => { failed = true; });
+    await receive(60_000);
+    expect(failed).toBe(false);
+    socket.reply(socket.sent.find((frame) => frame.op === "session.list")!.id, { sessions: [] });
+    await expect(list).resolves.toEqual({ sessions: [] });
+    await client.close();
+  });
+
+  it("still gives up on a quick request the server forgot, long message or not", async () => {
+    const { client, socket, pings, receive } = await slowClient();
+    let failure: unknown;
+    client.request("session.list", {}).catch((error: unknown) => { failure = error; });
+    await receive(25_000);
+    expect(failure).toBeUndefined();
+    // The long message is through, and so are the answers to pings sent after the request.
+    for (const ping of pings()) socket.reply(ping.id);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failure).toMatchObject({ message: "the server didn't answer in time (session.list)" });
+    expect(socket.terminated).toBe(false);
+    await client.close();
+  });
+
+  it("fails a quick request with the link when that goes silent", async () => {
+    const { client, socket, pings } = await slowClient();
+    let failedAt: number | undefined;
+    const started = Date.now();
+    client.request("session.list", {}).catch(() => { failedAt = Date.now() - started; });
+    for (const at of [8_000, 16_000]) {
+      await vi.advanceTimersByTimeAsync(at - (Date.now() - started));
+      socket.reply(pings().at(-1)!.id);
+    }
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(failedAt).toBeLessThanOrEqual(22_000);
+    expect(socket.terminated).toBe(true);
     await client.close();
   });
 });

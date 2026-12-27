@@ -109,7 +109,7 @@ export interface ConnectOptions {
   fingerprint?: string;
   /** Liveness ping cadence while connected, ms. 0 disables. Default 30 000. */
   pingIntervalMs?: number;
-  /** Time a ping may take before the socket is declared dead. Default 10 000. */
+  /** How long the link may be silent, with a ping unanswered, before the socket is declared dead. Default 4 000. */
   pingTimeoutMs?: number;
   /** Reconnect backoff ceiling, ms. Default 16 000. */
   maxBackoffMs?: number;
@@ -123,6 +123,7 @@ export interface ConnectOptions {
   /**
    * How long a quick request (interrupt, respond, attach, …) may go
    * unanswered before it fails and the link is checked. Default 20 000.
+   * An answer queued behind a long message on a slow link gets longer.
    */
   requestTimeoutMs?: number;
   /**
@@ -234,6 +235,8 @@ const BACKOFF_BASE_MS = 150;
 const STABLE_RESET_MS = 20_000;
 /** Ping timeout for an on-demand link check: after sleep, waiting the full ping timeout is too slow. */
 const CHECK_TIMEOUT_MS = 2_000;
+/** A ping's wait is counted in this many looks at the link, not by the clock: a computer that slept isn't fooled. */
+const PING_LOOKS = 4;
 const CLIENT_WIRE_CAPABILITIES: readonly WireCapability[] = [
   "event-batch",
   "compact-events",
@@ -258,6 +261,8 @@ const QUICK_OPS: ReadonlySet<OpName> = new Set<OpName>([
   "session.list",
   "session.close",
   "cancelQueued",
+  "holdQueued",
+  "replaceQueued",
   "steer",
   "interrupt",
   "respond",
@@ -864,33 +869,51 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   #startPing(): void {
     const interval = this.#options.pingIntervalMs ?? 8_000;
     if (interval <= 0) return;
-    this.#pingTimer = setInterval(() => this.#ping(this.#options.pingTimeoutMs ?? 4_000), interval);
+    this.#pingTimer = setInterval(() => void this.#ping(this.#options.pingTimeoutMs ?? 4_000), interval);
     unref(this.#pingTimer);
   }
 
-  #ping(timeoutMs: number): void {
+  /** Bytes this link has delivered, unfinished messages included. Only `ws` knows; browser sockets don't say. */
+  #bytesRead(): number | undefined {
+    return (this.#socket as { _socket?: { bytesRead?: number } } | undefined)?._socket?.bytesRead;
+  }
+
+  /** Settles once the server answered or the link is gone. */
+  #ping(timeoutMs: number): Promise<void> {
     const generation = this.#generation;
     const sentAt = Date.now();
     this.#pingInFlight = true;
-    const timeout = setTimeout(() => {
+    let read = this.#bytesRead();
+    let silent = 0;
+    const watch = setInterval(() => {
+      // On a slow link one long message can take minutes, with the answer
+      // queued behind it: what arrives of it proves the socket is alive.
+      const now = this.#bytesRead();
+      if (now !== read) {
+        read = now;
+        silent = 0;
+        return;
+      }
+      if (++silent < PING_LOOKS) return;
+      clearInterval(watch);
       if (this.#generation === generation) this.#pingInFlight = false;
-      // Inbound traffic landing while the ping waited proves the socket is alive.
+      // So does a whole message, the only sign a browser's socket gives.
       if (Date.now() - this.#lastInboundAt < timeoutMs) return;
       if (this.#generation === generation && this.#state === "connected") {
         this.#dropSocket("server stopped answering pings");
       }
-    }, timeoutMs);
-    unref(timeout);
-    void this.request("ping", {}).then(
+    }, timeoutMs / PING_LOOKS);
+    unref(watch);
+    return this.request("ping", {}).then(
       () => {
-        clearTimeout(timeout);
+        clearInterval(watch);
         if (this.#generation === generation) {
           this.#pingInFlight = false;
           this.#latencyMs = Math.max(1, Date.now() - sentAt);
         }
       },
       () => {
-        clearTimeout(timeout);
+        clearInterval(watch);
         if (this.#generation === generation) this.#pingInFlight = false;
       },
     );
@@ -918,7 +941,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   checkNow(): void {
     if (this.#closedByUser) return;
     if (this.#state === "connected") {
-      this.#ping(CHECK_TIMEOUT_MS);
+      void this.#ping(CHECK_TIMEOUT_MS);
       return;
     }
     if (this.#state === "reconnecting" && this.#reconnectTimer) {
@@ -1109,10 +1132,17 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     };
     this.#pending.set(id, { op, resolve: settle(resolve), reject: settle(reject) });
     if (QUICK_OPS.has(op)) {
-      timer = setTimeout(() => {
+      const late = (): void => {
         if (!this.#pending.delete(id)) return;
         reject(connectionLost(`the server didn't answer in time (${op})`));
-        this.checkNow(); // Silence on a quick op usually means the link died.
+      };
+      timer = setTimeout(() => {
+        // Silence on a quick op usually means the link died, but the answer may
+        // be queued behind a long message. Answers keep their order: it isn't
+        // once a ping sent now has been answered.
+        const checked = this.#ping(CHECK_TIMEOUT_MS);
+        if (this.#bytesRead() === undefined) late();
+        else void checked.then(late);
       }, this.#options.requestTimeoutMs ?? 20_000);
       unref(timer);
     }
@@ -1132,7 +1162,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
       this.#lastInboundAt > 0 &&
       Date.now() - this.#lastInboundAt > IDLE_PROBE_THRESHOLD_MS
     ) {
-      this.#ping(CHECK_TIMEOUT_MS);
+      void this.#ping(CHECK_TIMEOUT_MS);
     }
   }
 

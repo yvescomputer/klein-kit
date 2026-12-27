@@ -12,6 +12,8 @@ export {
 } from "./create.js";
 export type { CreateAgentOptions, ResumeSessionOptions, WarmSessionOptions } from "./create.js";
 
+export { resultOnly } from "./result-only.js";
+
 export type { ProviderAdapter } from "./adapter.js";
 export { registerAdapter, getAdapter, registeredProviders } from "./adapter.js";
 
@@ -50,6 +52,8 @@ export type {
   FileChangeKind,
   SubagentInfo,
   ErrorInfo,
+  McpAccount,
+  McpServerProblem,
   RateLimit,
 } from "./types/events.js";
 
@@ -64,7 +68,9 @@ export type {
 
 export type {
   AgentSession,
+  InterruptOptions,
   QueuedTurn,
+  SteerOptions,
   SessionOptions,
   Turn,
   TurnOptions,
@@ -118,3 +124,4 @@ export type {
 
 export { listProviderAccounts, addProviderAccount, updateProviderAccount, removeProviderAccount } from "./accounts.js";
 export type { ProviderAccount, AddProviderAccount } from "./accounts.js";
+export { WAKE_TOOLS, mayWakeLater } from "./wakes.js";

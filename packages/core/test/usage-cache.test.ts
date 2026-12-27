@@ -94,22 +94,26 @@ it("keeps only counts, readable by the user alone, and writes nothing when littl
 
 it("counts nothing twice, whatever moment of a scan it was saved at", async () => {
   await codex();
-  appendFileSync(codexLog(), total(1700) + total(1800) + `${JSON.stringify({ type: "x", content: "z".repeat(1000) })}\n`.repeat(8000) + total(1900));
-  let done = false;
-  const scan = codex().finally(() => (done = true));
   const saves: string[] = [];
-  while (!done) {
-    cache.due();
-    saves.push(`${file}.${saves.length}`);
-    await saveScans(saves.at(-1)!, since);
+  let last = 1500;
+  // A fast scan or a slow disk leaves time for few saves, so scan more until there are enough.
+  while (saves.length <= 3) {
+    appendFileSync(codexLog(), total(last + 200) + total(last + 300) + `${JSON.stringify({ type: "x", content: "z".repeat(1000) })}\n`.repeat(8000) + total(last + 400));
+    last += 400;
+    let done = false;
+    const scan = codex().finally(() => (done = true));
+    while (!done) {
+      cache.due();
+      saves.push(`${file}.${saves.length}`);
+      await saveScans(saves.at(-1)!, since);
+    }
+    await scan;
   }
-  await scan;
-  expect(saves.length).toBeGreaterThan(3);
   for (const save of saves) {
     _test.fileCache.clear();
     cache.reset();
     await loadScans(save);
-    expect(await input(codex)).toBe(1900);
+    expect(await input(codex)).toBe(last);
   }
 });
 

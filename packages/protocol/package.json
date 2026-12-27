@@ -1,6 +1,6 @@
 {
   "name": "@klein-kit/protocol",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "description": "Wire types and constants for klein-remote/1, the protocol between @klein-kit/server and @klein-kit/client.",
   "license": "MIT",
   "author": "Yves Computer Company",
@@ -14,7 +14,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/.tsbuildinfo"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

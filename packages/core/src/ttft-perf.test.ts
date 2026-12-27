@@ -446,8 +446,11 @@ describe("TTFT: Claude Tier-1 control dedupe + Tier-2 warm standby pool", () => 
 
   it("achieves >10x TTFT reduction via warmSession() + live claim patching and enforces pool cap", async () => {
     // Windows CI can round a 2ms fake RPC timer up to a full 16ms tick.
-    // Keep the same ratio assertion using a distinguishable cold fixture.
-    const INIT_DELAY_MS = process.platform === "win32" ? 250 : 120;
+    // Allow a warm start two of those, and keep the same ratio assertion
+    // using a cold fixture slow enough that it isn't the tighter limit.
+    const windows = process.platform === "win32";
+    const INIT_DELAY_MS = windows ? 500 : 120;
+    const WARM_LIMIT_MS = windows ? 40 : 20;
     let spawns = 0;
     registerAdapter("claude", async () => ({
       id: "claude",
@@ -484,7 +487,7 @@ describe("TTFT: Claude Tier-1 control dedupe + Tier-2 warm standby pool", () => 
     await warm.close();
 
     expect(coldTtft).toBeGreaterThanOrEqual(INIT_DELAY_MS - 15);
-    expect(warmTtft).toBeLessThan(20);
+    expect(warmTtft).toBeLessThan(WARM_LIMIT_MS);
     expect(coldTtft / Math.max(warmTtft, 0.1)).toBeGreaterThan(10);
 
     // Pool cap of 2 standby sessions

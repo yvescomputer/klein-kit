@@ -1,5 +1,5 @@
-import { execFile } from "node:child_process";
 import type { RepoIdentity } from "@klein-kit/protocol";
+import { commands } from "./command-thread.js";
 
 const GIT_TIMEOUT_MS = 5000;
 /** A history with more first commits than this (merged-in projects) is told apart by these already. */
@@ -7,7 +7,7 @@ const MAX_ROOTS = 8;
 
 function git(cwd: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(
+    commands.exec(
       "git",
       args,
       {

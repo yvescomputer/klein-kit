@@ -13,6 +13,7 @@ import type {
   AgentEventType,
   AgentSession,
   ErrorInfo,
+  InterruptOptions,
   ModelInfo,
   PermissionHandler,
   PermissionMode,
@@ -21,6 +22,7 @@ import type {
   ProviderCapabilities,
   ProviderId,
   QueuedTurn,
+  SteerOptions,
   TaskState,
   Turn,
   TurnOptions,
@@ -28,7 +30,7 @@ import type {
   Usage,
   UserInput,
 } from "@klein-kit/core";
-import type { InitialPrompt, OpName, OpParams, OpResult, Snapshot } from "@klein-kit/protocol";
+import type { InitialPrompt, OpName, OpParams, OpResult, Snapshot, WireCapability } from "@klein-kit/protocol";
 import { RemoteError } from "./errors.js";
 
 /** Events the mirror may synthesize locally, pre-envelope. Distributes over the union. */
@@ -52,6 +54,8 @@ type SynthesizedEvent = DistributedOmit<
 
 /** The slice of the client the session mirror talks through. */
 export interface SessionRpc {
+  /** What the server said it can do in its last hello. */
+  readonly serverCapabilities?: ReadonlySet<WireCapability>;
   /** `wait: false` fails at once while reconnecting instead of waiting for the link. */
   request<O extends OpName>(op: O, params: OpParams<O>, options?: { wait?: boolean }): Promise<OpResult<O>>;
   /** Like request("prompt", …) but parked and re-sent across reconnects. */
@@ -171,6 +175,11 @@ export class RemoteAgentSession implements AgentSession {
     return this.#steeredTurnIds;
   }
 
+  /** The server can put a prompt into the running turn without ever stopping the turn for it (`steer` with `join`). */
+  get joinsTurns(): boolean {
+    return this.#rpc.serverCapabilities?.has("steer-join") === true;
+  }
+
   /** Input carried on a wire event frame (turn.started / turn.steered) for `turnId`, when present. */
   inputFor(turnId: string): UserInput | undefined {
     return this.#eventInputs.get(turnId);
@@ -204,6 +213,7 @@ export class RemoteAgentSession implements AgentSession {
     this.lastSeq = snapshot.seq;
     this.#activeTurnId = snapshot.activeTurnId;
     this.#queued = [...snapshot.queuedTurns];
+    for (const turn of this.#queued) this.#history.hold(turn.turnId, turn.held === true);
     this.#settledTurnIds = snapshot.settledTurns.map((turn) => turn.turnId);
     const activeSteers = snapshot.activeTurnSteers ?? [];
     const steeredIds = new Set<string>();
@@ -329,6 +339,7 @@ export class RemoteAgentSession implements AgentSession {
           this.nativeSessionId = event.nativeSessionId ?? this.nativeSessionId;
           this.#model = event.model ?? this.#model;
           this.#permissionMode = event.mode ?? this.#permissionMode;
+          if (event.steering !== undefined) this.#capabilities = { ...this.#capabilities, steering: event.steering };
         }
         break;
       case "model.changed":
@@ -341,11 +352,18 @@ export class RemoteAgentSession implements AgentSession {
         if (live) this.usage = { ...this.usage, ...event.usage };
         break;
       case "turn.queued":
-        if (event.turnId !== undefined && !this.#queued.some((q) => q.turnId === event.turnId)) {
-          this.#queued.push({
-            turnId: event.turnId,
-            input: this.#pendingTurns.get(event.turnId)?.input ?? "",
-          });
+        if (event.turnId !== undefined) {
+          const { turnId } = event;
+          const index = this.#queued.findIndex((q) => q.turnId === turnId);
+          const known = this.#queued[index];
+          const queued: QueuedTurn = {
+            turnId,
+            input: known?.input ?? this.#pendingTurns.get(turnId)?.input ?? "",
+            ...(event.held ? { held: event.held } : {}),
+          };
+          if (known === undefined) this.#queued.push(queued);
+          else this.#queued[index] = queued;
+          this.#history.hold(turnId, queued.held === true);
         }
         break;
       case "turn.started":
@@ -501,7 +519,7 @@ export class RemoteAgentSession implements AgentSession {
     if (this.#closed) throw new SessionClosedError(this.provider);
     const last = this.#history.latest;
     if (!last) throw new NoTurnToRetryError(this.provider);
-    const { turnId: _previousTurnId, ...carried } = last.options;
+    const { turnId: _previousTurnId, keepQueueHeld: _keep, ...carried } = last.options;
     return this.prompt(last.input, { ...carried, ...options });
   }
 
@@ -531,11 +549,36 @@ export class RemoteAgentSession implements AgentSession {
   }
 
   /** False when the turn isn't queued here, or the server had already started it. */
-  async steer(turnId: string): Promise<boolean> {
+  async steer(turnId: string, { join = false }: SteerOptions = {}): Promise<boolean> {
+    // An older server would pass over `join` and might stop the turn.
+    if ((join && !this.joinsTurns) || !(await this.#stillQueued(turnId))) return false;
+    const { steered } = await this.#rpc.request("steer", { sessionId: this.id, turnId, ...(join ? { join } : {}) });
+    return steered;
+  }
+
+  async holdQueued(turnId: string, held: boolean): Promise<boolean> {
+    if (!(await this.#stillQueued(turnId))) return false;
+    return (await this.#rpc.request("holdQueued", { sessionId: this.id, turnId, held })).queued;
+  }
+
+  async replaceQueued(turnId: string, input: UserInput): Promise<boolean> {
+    if (!(await this.#stillQueued(turnId))) return false;
+    const { replaced } = await this.#rpc.request("replaceQueued", { sessionId: this.id, turnId, input });
+    if (replaced) {
+      this.#history.replace(turnId, input);
+      this.#queued = this.#queued.map((queued) => (queued.turnId === turnId ? { ...queued, input } : queued));
+      const pending = this.#pendingTurns.get(turnId);
+      if (pending !== undefined) pending.input = input;
+    }
+    return replaced;
+  }
+
+  /** Whether the server has the turn waiting, as far as is known here. */
+  async #stillQueued(turnId: string): Promise<boolean> {
     if (this.#closed || this.#activeTurnId === turnId) return false;
     if (!this.#queued.some((queued) => queued.turnId === turnId)) {
       // A prompt just queued may still be on the wire ahead of its turn.queued
-      // frame: wait for the server to accept it before sending steer.
+      // frame: wait for the server to accept it before asking about it.
       const pending = this.#pendingTurns.get(turnId);
       if (pending === undefined) return false;
       await pending.sent;
@@ -547,8 +590,7 @@ export class RemoteAgentSession implements AgentSession {
         return false;
       }
     }
-    const { steered } = await this.#rpc.request("steer", { sessionId: this.id, turnId });
-    return steered;
+    return true;
   }
 
   async respond(requestId: string, response: PermissionResponse): Promise<void> {
@@ -560,11 +602,13 @@ export class RemoteAgentSession implements AgentSession {
    * turns fail as not sent); with nothing running on the server, that's
    * all there is to stop.
    */
-  async interrupt(): Promise<void> {
+  async interrupt(options: InterruptOptions = {}): Promise<void> {
     if (this.#closed) return;
     const withdrawn = this.#rpc.dropParked(this.id);
     if (withdrawn > 0 && this.#activeTurnId === undefined) return;
-    await this.#rpc.request("interrupt", { sessionId: this.id });
+    await this.#rpc.request("interrupt", {
+      sessionId: this.id, ...(options.holdQueue === true ? { holdQueue: true } : {}),
+    });
   }
 
   async setModel(model: string): Promise<void> {

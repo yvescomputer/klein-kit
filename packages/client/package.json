@@ -1,6 +1,6 @@
 {
   "name": "@klein-kit/client",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "description": "Connect to a @klein-kit/server over WebSocket and drive remote coding-agent sessions through the exact @klein-kit/core AgentSession API.",
   "license": "MIT",
   "author": "Yves Computer Company",
@@ -14,7 +14,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/.tsbuildinfo"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

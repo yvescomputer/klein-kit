@@ -23,7 +23,7 @@ const { text, usage, filesChanged } = await turn;
 - **Protocol-native fidelity** — checklists (a provider's plan or todo list, normalized to one `checklist.updated` event), tool calls with live output, file diffs, permission requests, reasoning streams, token/context usage, all as typed events with the untouched native payload on `event.raw`. Unclassifiable messages surface as `unknown` events, never dropped.
 - **Permissions** — preset modes (`read-only` / `ask` / `accept-edits` / `full-auto`) plus a callback carrying the full native request.
 - **Sessions that survive restarts** — `session.nativeSessionId` + `resumeSession()` use each backend's own persistence.
-- **Message queueing** — prompting a busy session queues the turn; inspect and cancel via `queuedTurns` / `cancelQueued`.
+- **Message queueing** — prompting a busy session queues the turn; inspect and cancel via `queuedTurns` / `cancelQueued`, or change a waiting turn's input with `holdQueued` / `replaceQueued`. `interrupt({ holdQueue: true })` leaves the queue waiting for the next prompt instead of starting its next turn.
 - **Capability matrix** — `session.capabilities` tells you per provider what's native, emulated, or absent; `session.raw()` exposes the underlying protocol client.
 
 Cross-agent orchestration (handoffs, reviewer loops, CI repair) lives in [`@klein-kit/orchestrate`](https://github.com/yvescomputer/klein-kit/tree/main/packages/orchestrate).

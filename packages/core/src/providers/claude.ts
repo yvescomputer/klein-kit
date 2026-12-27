@@ -31,6 +31,7 @@ export const CLAUDE_CAPABILITIES: ProviderCapabilities = {
   midSessionModelChange: "native",
   // A steered message is sent with priority "now"; CLIs that advertise it
   // (interrupt_send_now_v1) then make the running turn take it or stop for it.
+  // One that may only join the turn goes with "next", which never stops it.
   steering: "native",
 };
 

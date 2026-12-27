@@ -26,3 +26,13 @@ TypeScript SDK for driving locally installed coding agents (Codex App Server, Cl
 ## Adapter shape
 
 Each adapter lives in `packages/core/src/providers/<id>.ts` (plus `<id>/` subdirectory if it needs more files). It exports `create<Id>Adapter(): ProviderAdapter`. Sessions extend `BaseSession` (`src/internal/base-session.ts`), which owns event fan-out, turn lifecycle, task-state folding, and permission plumbing — adapters implement `sendNative`, `respondNative`, `interruptNative`, `closeNative`, `raw`, and translate backend messages into `this.emit(...)` calls.
+
+## Releasing
+
+All `@klein-kit/*` packages share one version.
+
+1. In a pull request, run `pnpm set-version 1.2.3`, or `1.2.3-next.4` for a preview. It updates every manifest and the versions reported in source.
+2. After it merges to `main`, tag that commit `v1.2.3` and push the tag.
+3. `.github/workflows/release.yml` tests, publishes to npm with provenance and creates the GitHub release. Rerun it if it stops halfway: published packages are skipped.
+
+Previews go to npm's `next` tag, everything else to `latest`. npm accepts this workflow as a trusted publisher, so there is no npm token.
