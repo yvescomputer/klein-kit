@@ -225,3 +225,42 @@ it("handles the last file being removed from a nested project", async () => {
   const { workspace } = await copyWorkspace(local.workspaces, remote, nested, target);
   expect(git(workspace.cwd, "ls-files")).toBe("");
 }, transferTimeout);
+
+it("keeps several chunks on their way, in order, and stops at a failure without leaving the transfer behind", async () => {
+  const bytes = randomBytes(8 * 1024 * 1024);
+  await writeFile(join(source, "large"), bytes);
+  let waiting = 0;
+  let most = 0;
+  let failAt = Infinity;
+  const offsets: number[] = [];
+  const dropped: string[] = [];
+  const far = {
+    // Answers late, as a distant machine would, and handles requests as they arrive.
+    request: async (op: string, params: { offset?: number; transfer?: string }) => {
+      if (op === "workspace.drop") dropped.push(params.transfer!);
+      if (op !== "workspace.write") return remote.request(op as "workspace.write", params as never);
+      offsets.push(params.offset!);
+      most = Math.max(most, ++waiting);
+      try {
+        if (params.offset! >= failAt) throw new Error("The link broke.");
+        const answer = await remote.request("workspace.write", params as never);
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return answer;
+      } finally { waiting--; }
+    },
+  } as unknown as Parameters<typeof copyWorkspace>[1];
+  const { workspace } = await copyWorkspace(local.workspaces, far, source, target);
+  expect(await readFile(join(workspace.cwd, "large"))).toEqual(bytes);
+  expect(offsets).toEqual([...offsets].sort((a, b) => a - b));
+  expect(offsets.length).toBeGreaterThan(8);
+  expect(most).toBeGreaterThan(1);
+  expect(most).toBeLessThanOrEqual(8);
+
+  offsets.length = dropped.length = 0;
+  failAt = 1024 * 1024;
+  await expect(copyWorkspace(local.workspaces, far, source, target)).rejects.toThrow("The link broke.");
+  expect(waiting).toBe(0);
+  // Those already on their way may still arrive. No new ones follow.
+  expect(offsets.at(-1)).toBeLessThan(failAt + 8 * 512 * 1024);
+  expect(dropped).toHaveLength(1);
+}, transferTimeout);
