@@ -2099,7 +2099,8 @@ describe("the Computer pane", () => {
     expect((second.content[1] as { text: string }).text).toBe("(no changes since rev 1)");
   });
 
-  it("diffs accessibility trees and omits identical screenshots on repeat user-window get_window_state reads", async () => {
+  // The stand-in screenshot tool is a shell script, and this code only runs on Linux.
+  it.skipIf(process.platform === "win32")("diffs accessibility trees and omits identical screenshots on repeat user-window get_window_state reads", async () => {
     const dir = await mkdtemp(join(tmpdir(), "klein-service-u-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const fakeGrim = join(dir, "grim");
