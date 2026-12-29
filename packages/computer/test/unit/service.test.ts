@@ -12,6 +12,7 @@ import { AgentDesktop, DesktopPausedError } from "../../src/desktop.js";
 import type { Launch } from "../../src/desktop.js";
 import type { Hypr, HyprClient } from "../../src/hypr.js";
 import { AuditLog } from "../../src/audit.js";
+import { AtspiClient } from "../../src/atspi.js";
 import { resultError } from "../../src/bridge-protocol.js";
 import type { ToolResult } from "../../src/bridge-protocol.js";
 import type { ComputerSupport, DependencyId } from "../../src/deps.js";
@@ -2046,5 +2047,125 @@ describe("the Computer pane", () => {
     const { service, desktop } = await launched({ watchWorkspace: 7 });
     expect(await service.popOut("chat-1")).toBe(7);
     expect(desktop.actions.at(-1)).toBe("pop out 7");
+  });
+
+  it("preserves element IDs and tree diffs across query-filtered get_window_state reads", async () => {
+    const { call, window, desktop } = await launched();
+    Object.assign(desktop, {
+      stateDir: "/tmp/klein-test-a11y",
+      isolation: { busAddress: "unix:path=/tmp/bus", a11yAddress: "unix:path=/tmp/a11y", privateRuntimeDir: "/tmp" },
+    });
+    const fullNodes = [
+      { path: [], role: "frame", name: "App", depth: 0, frame: [0, 0, 640, 400] as [number, number, number, number] },
+      ...Array.from({ length: 20 }, (_, i) => ({
+        path: [i],
+        role: "push button",
+        name: i === 10 ? "Save" : `Action ${i}`,
+        depth: 1,
+        actions: ["click"],
+        frame: [10, i * 20, 100, 18] as [number, number, number, number],
+      })),
+    ];
+    vi.spyOn(AtspiClient.prototype, "tree").mockImplementation(async (_pid, _title, opts) => ({
+      frame: [0, 0, 640, 400],
+      title: "App",
+      truncated: false,
+      nodes: opts?.query ? fullNodes.filter((n) => n.path.length === 0 || n.name.includes(opts.query!)) : fullNodes,
+    }));
+    vi.spyOn(AtspiClient.prototype, "describe").mockImplementation(async (_pid, _title, path) => {
+      const hit = fullNodes.find((n) => n.path.join(".") === path.join("."));
+      if (!hit) throw new Error("missing");
+      return hit;
+    });
+    vi.spyOn(AtspiClient.prototype, "action").mockResolvedValue({ action: "click" });
+    vi.spyOn(AtspiClient.prototype, "stop").mockResolvedValue();
+
+    const first = await call("get_window_state", { window, include_screenshot: false });
+    expect(json(first)).toMatchObject({ rev: 1 });
+    const firstTree = (first.content[1] as { text: string }).text;
+    expect(firstTree).toContain('e6 push button "Action 5"');
+    expect(firstTree).toContain('e11 push button "Save"');
+
+    // A query-filtered read must not wipe IDs of unqueried elements or break the next full diff.
+    const queried = await call("get_window_state", { window, query: "Save", include_screenshot: false });
+    expect((queried.content[1] as { text: string }).text).toContain('e11 push button "Save"');
+
+    // Clicking an element outside the query filter still succeeds (not STALE_ELEMENT).
+    expect(json(await call("click", { window, element: "e6" }))).toMatchObject({ ok: true, via: "accessibility" });
+
+    // Next full read keeps stable IDs and returns a compact no-changes diff instead of dumping all 21 nodes.
+    const second = await call("get_window_state", { window, include_screenshot: false });
+    expect(json(second)).toMatchObject({ diff: true });
+    expect((second.content[1] as { text: string }).text).toBe("(no changes since rev 1)");
+  });
+
+  it("diffs accessibility trees and omits identical screenshots on repeat user-window get_window_state reads", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "klein-service-u-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const fakeGrim = join(dir, "grim");
+    await writeFile(fakeGrim, "#!/bin/sh\nprintf '\\377\\330FAKEJPEGDATA\\377\\331'\n", { mode: 0o755 });
+    const prevPath = process.env["PATH"] ?? "";
+    process.env["PATH"] = `${dir}:${prevPath}`;
+    cleanups.push(async () => { process.env["PATH"] = prevPath; });
+
+    const win: HyprClient = {
+      ...client({ address: "0x5660ee01", class: "org.gnome.Calculator", initialClass: "org.gnome.Calculator", title: "Calculator", pid: 4321, size: [600, 400] }),
+      stableId: "abcd1234",
+    };
+    const userSession: UserSession = {
+      socket: "wayland-user",
+      hypr: {
+        clients: async () => [win],
+        activeWindow: async () => undefined,
+        shownWorkspaces: async () => ({ active: ["1"], special: [] }),
+      } as unknown as Hypr,
+      a11y: async () => ({ busAddress: "unix:path=/tmp/u-bus", a11yAddress: "unix:path=/tmp/u-a11y", runtimeDir: dir }),
+    };
+    let label = "Result 42";
+    const makeNodes = () => [
+      { path: [], role: "frame", name: "Calculator", depth: 0, frame: [0, 0, 600, 400] as [number, number, number, number] },
+      ...Array.from({ length: 15 }, (_, i) => ({
+        path: [i],
+        role: "push button",
+        name: i === 2 ? label : `Digit ${i}`,
+        depth: 1,
+        actions: ["click"],
+        frame: [10, i * 22, 80, 20] as [number, number, number, number],
+      })),
+    ];
+    vi.spyOn(AtspiClient.prototype, "tree").mockImplementation(async () => ({
+      frame: [0, 0, 600, 400],
+      title: "Calculator",
+      truncated: false,
+      nodes: makeNodes(),
+    }));
+    vi.spyOn(AtspiClient.prototype, "stop").mockResolvedValue();
+
+    const apps = { "org.gnome.Calculator": { user: "allow" as const } };
+    const { call } = await setup({ settings: { apps }, userSession: async () => userSession });
+
+    const first = await call("get_window_state", { window: "u:0x5660ee01" });
+    expect(first.content.some((p) => p.type === "image")).toBe(true);
+    const fullText = (first.content[1] as { text: string }).text;
+    expect(fullText).toContain('e3 push button "Result 42"');
+
+    // Unchanged repeat read: compact no-changes tree + duplicate screenshot omitted.
+    const unchanged = await call("get_window_state", { window: "u:0x5660ee01" });
+    expect(unchanged.content.some((p) => p.type === "image")).toBe(false);
+    expect(json(unchanged)).toMatchObject({ diff: true, screenshot_unchanged: true, screenshot_since_rev: 1 });
+    expect((unchanged.content[1] as { text: string }).text).toBe("(no changes since rev 1)");
+
+    // One node changes: preserves stable e3 ID and returns compact diff.
+    label = "Result 99";
+    const changed = await call("get_window_state", { window: "u:0x5660ee01" });
+    expect(json(changed)).toMatchObject({ diff: true, screenshot_unchanged: true });
+    const diffText = (changed.content[1] as { text: string }).text;
+    expect(diffText).toContain('~  e3 push button "Result 99"');
+    expect(diffText.length).toBeLessThan(fullText.length / 3);
+
+    // diff: false returns full tree and screenshot.
+    const full = await call("get_window_state", { window: "u:0x5660ee01", diff: false });
+    expect(full.content.some((p) => p.type === "image")).toBe(true);
+    expect((full.content[1] as { text: string }).text).toContain('e1 push button "Digit 0"');
   });
 });

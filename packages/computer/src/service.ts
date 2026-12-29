@@ -2020,8 +2020,10 @@ export class ComputerService {
     chat.forgetWindows();
     desktop.once("exit", (reason: DesktopExitReason) => {
       if (chat.desktop === desktop) {
+        for (const address of chat.windowIds.keys()) this.#titles.delete(address);
         chat.desktop = undefined;
         chat.forgetWindows();
+        chat.launches.clear();
         // Taken over or popped out: there is nothing left to hand back, and the agent's calls must not wait for it.
         chat.desktopGone();
       }
@@ -2171,6 +2173,8 @@ export class ComputerService {
       chat.windowIds.delete(address);
       chat.addresses.delete(id);
       chat.windowApps.delete(address);
+      chat.trees.delete(id);
+      chat.screenshots.delete(id);
       this.#titles.delete(address);
     }
     for (const client of clients) this.#windowId(chat, client);
@@ -2641,21 +2645,14 @@ export class ComputerService {
     const reader = await this.#userAtspi(target.session);
     if (tool === "get_window_state") {
       const state = args as ToolArgs["get_window_state"];
-      const readTree = async (): Promise<{ rev?: number; text?: string; tree_note?: string }> => {
+      const readTree = async (): Promise<{ rev?: number; text?: string; diff?: boolean; truncated?: boolean; tree_note?: string }> => {
         if (!state.include_tree) return {};
         if (!reader) {
           return { tree_note: "The user's session has accessibility off, so their windows show no tree; Klein never turns it on. Launch your own copy of the app with launch_app, or call request_handoff." };
         }
         try {
           const read = await abortable(reader.tree(target.client.pid, target.client.title, { maxNodes: 400, ...(state.query ? { query: state.query } : {}) }), signal);
-          const rev = chat.nextRev++;
-          const ids = new Map(read.nodes.map((node, index) => [node, `e${index}`]));
-          chat.trees.set(window, {
-            rev, title: target.client.title, nextId: read.nodes.length,
-            nodesById: new Map(read.nodes.map((node) => [ids.get(node)!, node])),
-            pathToId: new Map(read.nodes.map((node) => [node.path.join("."), ids.get(node)!])),
-          });
-          return { rev, text: compactTree(read.nodes, (node) => ids.get(node)!, (box) => this.#toImage(target.frame, box)) };
+          return this.#formatTree(chat, window, target.client.title, target.frame, read, state.query, state.diff);
         } catch (error) {
           if (error instanceof ToolError) throw error;
           chat.trees.delete(window);
@@ -2673,7 +2670,19 @@ export class ComputerService {
         });
         return image ? [{ data: image, mimeType: "image/jpeg" }] : [];
       };
-      const [tree, images] = await Promise.all([readTree(), readShot()]);
+      const [tree, rawImages] = await Promise.all([readTree(), readShot()]);
+      let images = rawImages;
+      let screenshotUnchangedSince: number | undefined;
+      if (rawImages.length === 1) {
+        const hash = createHash("sha256").update(rawImages[0]!.data).digest("hex");
+        const prevShot = chat.screenshots.get(window);
+        if (state.diff && prevShot?.hash === hash) {
+          images = [];
+          screenshotUnchangedSince = prevShot.rev;
+        } else {
+          chat.screenshots.set(window, { hash, ...(tree.rev !== undefined ? { rev: tree.rev } : {}) });
+        }
+      }
       const details = {
         window,
         app_id: target.app.identity.id,
@@ -2683,6 +2692,10 @@ export class ComputerService {
         in_use_by_user: target.active,
         stale_possible: !target.onScreen,
         ...(tree.rev !== undefined ? { rev: tree.rev } : {}),
+        ...(tree.diff ? { diff: true } : {}),
+        ...(rawImages.length === 1 && images.length === 0
+          ? { screenshot_unchanged: true, ...(screenshotUnchangedSince !== undefined ? { screenshot_since_rev: screenshotUnchangedSince } : {}) }
+          : {}),
         ...(tree.tree_note ? { tree_note: tree.tree_note } : {}),
         ...(target.active ? { note: "The user is using this window right now: you can look, but Klein will not act in it until they switch away." } : {}),
       };
@@ -2833,6 +2846,95 @@ export class ComputerService {
     return [Math.round(x * frame.scale), Math.round(y * frame.scale), Math.max(1, Math.round(width * frame.scale)), Math.max(1, Math.round(height * frame.scale))];
   }
 
+  /** Assigns stable path-keyed element IDs, updates chat.trees, and computes a compact diff on repeat full reads. */
+  #formatTree(
+    chat: ChatComputer,
+    window: string,
+    title: string,
+    frame: Frame,
+    tree: { nodes: readonly AtspiNode[]; truncated?: boolean },
+    query: string | undefined,
+    diff: boolean,
+  ): { rev: number; text: string; diff?: boolean; truncated?: boolean; tree_note?: string } {
+    const rev = chat.nextRev++;
+    const prev = chat.trees.get(window);
+    // Preserve prior pathToId/nodesById on query-filtered reads so unqueried elements
+    // remain actionable and the next full read keeps stable IDs for diffing.
+    const pathToId = query && prev ? new Map(prev.pathToId) : new Map<string, string>();
+    const nodesById = query && prev ? new Map(prev.nodesById) : new Map<string, AtspiNode>();
+    let nextId = prev?.nextId ?? 0;
+    const ids = new Map<AtspiNode, string>();
+    const usedIds = new Set<string>();
+    for (const node of tree.nodes) {
+      const pathKey = node.path.join(".");
+      const existingId = prev?.pathToId.get(pathKey);
+      const id = existingId && !usedIds.has(existingId) ? existingId : `e${nextId++}`;
+      usedIds.add(id);
+      ids.set(node, id);
+      pathToId.set(pathKey, id);
+      nodesById.set(id, node);
+    }
+
+    const fullText = compactTree(tree.nodes, (node) => ids.get(node)!, (box) => this.#toImage(frame, box));
+    const renderedLines = fullText ? fullText.split("\n") : [];
+    const lineMap = new Map<string, string>();
+    for (let i = 0; i < tree.nodes.length; i += 1) {
+      const id = ids.get(tree.nodes[i]!)!;
+      const line = renderedLines[i];
+      if (line !== undefined) lineMap.set(id, line);
+    }
+
+    let outText = fullText;
+    let isDiff = false;
+    if (diff && !query && prev?.lines !== undefined && prev.fullRev !== undefined) {
+      const added: string[] = [];
+      const changed: string[] = [];
+      const removed: string[] = [];
+      for (const [id, line] of lineMap) {
+        const old = prev.lines.get(id);
+        if (old === undefined) added.push(`+ ${line}`);
+        else if (old !== line) changed.push(`~ ${line}`);
+      }
+      for (const [id, old] of prev.lines) {
+        if (!lineMap.has(id)) removed.push(`- ${old}`);
+      }
+      const delta = added.length + changed.length + removed.length;
+      if (delta === 0) {
+        outText = `(no changes since rev ${prev.fullRev})`;
+        isDiff = true;
+      } else if (delta < Math.ceil(Math.max(1, renderedLines.length) * 0.65)) {
+        outText = [
+          `(diff from rev ${prev.fullRev}: +${added.length} ~${changed.length} -${removed.length}; pass diff:false for all ${renderedLines.length})`,
+          ...added,
+          ...changed,
+          ...removed,
+        ].join("\n");
+        isDiff = true;
+      }
+    }
+
+    // Preserve prior full lines when this read was filtered by `query`.
+    chat.trees.set(window, {
+      rev,
+      nodesById,
+      pathToId,
+      nextId,
+      title,
+      ...(!query
+        ? { lines: lineMap, fullRev: rev }
+        : prev?.lines && prev.fullRev !== undefined
+          ? { lines: prev.lines, fullRev: prev.fullRev }
+          : {}),
+    });
+
+    return {
+      rev,
+      text: outText,
+      ...(isDiff ? { diff: true } : {}),
+      ...(tree.truncated ? { truncated: true, tree_note: "The tree was cut short: pass query to find an element." } : {}),
+    };
+  }
+
   /** The window's tree for get_window_state, with a new rev (and compact diff on repeat reads); or why there is none. */
   async #tree(
     chat: ChatComputer,
@@ -2845,76 +2947,7 @@ export class ComputerService {
     if (!client) return { tree_note: "No accessibility on this desktop (at-spi2-core is missing): use coordinates in the screenshot." };
     try {
       const tree = await abortable(client.tree(target.client.pid, target.client.title, { maxNodes: 400, ...(query ? { query } : {}) }), signal);
-      const rev = chat.nextRev++;
-      const prev = chat.trees.get(target.window);
-      const pathToId = new Map<string, string>();
-      const nodesById = new Map<string, AtspiNode>();
-      let nextId = prev?.nextId ?? 0;
-      const ids = new Map<AtspiNode, string>();
-      for (const node of tree.nodes) {
-        const pathKey = node.path.join(".");
-        const existingId = prev?.pathToId.get(pathKey);
-        const id = existingId && !nodesById.has(existingId) ? existingId : `e${nextId++}`;
-        ids.set(node, id);
-        pathToId.set(pathKey, id);
-        nodesById.set(id, node);
-      }
-
-      const fullText = compactTree(tree.nodes, (node) => ids.get(node)!, (box) => this.#toImage(target.frame, box));
-      const renderedLines = fullText ? fullText.split("\n") : [];
-      const lineMap = new Map<string, string>();
-      for (let i = 0; i < tree.nodes.length; i += 1) {
-        const id = ids.get(tree.nodes[i]!)!;
-        const line = renderedLines[i];
-        if (line !== undefined) lineMap.set(id, line);
-      }
-
-      let outText = fullText;
-      let isDiff = false;
-      if (diff && !query && prev?.lines !== undefined && prev.fullRev !== undefined) {
-        const added: string[] = [];
-        const changed: string[] = [];
-        const removed: string[] = [];
-        for (const [id, line] of lineMap) {
-          const old = prev.lines.get(id);
-          if (old === undefined) added.push(`+ ${line}`);
-          else if (old !== line) changed.push(`~ ${line}`);
-        }
-        for (const [id, old] of prev.lines) {
-          if (!lineMap.has(id)) removed.push(`- ${old}`);
-        }
-        const delta = added.length + changed.length + removed.length;
-        if (delta === 0) {
-          outText = `(no changes since rev ${prev.fullRev})`;
-          isDiff = true;
-        } else if (delta < Math.ceil(Math.max(1, renderedLines.length) * 0.65)) {
-          outText = [
-            `(diff from rev ${prev.fullRev}: +${added.length} ~${changed.length} -${removed.length}; pass diff:false for all ${renderedLines.length})`,
-            ...added,
-            ...changed,
-            ...removed,
-          ].join("\n");
-          isDiff = true;
-        }
-      }
-
-      // Preserve prior full lines when this read was filtered by `query`.
-      chat.trees.set(target.window, {
-        rev,
-        nodesById,
-        pathToId,
-        nextId,
-        title: target.client.title,
-        ...(!query ? { lines: lineMap, fullRev: rev } : prev?.lines && prev.fullRev !== undefined
-          ? { lines: prev.lines, fullRev: prev.fullRev } : {}),
-      });
-
-      return {
-        rev,
-        text: outText,
-        ...(isDiff ? { diff: true } : {}),
-        ...(tree.truncated ? { truncated: true, tree_note: "The tree was cut short: pass query to find an element." } : {}),
-      };
+      return this.#formatTree(chat, target.window, target.client.title, target.frame, tree, query, diff);
     } catch (error) {
       if (error instanceof ToolError) throw error;
       chat.trees.delete(target.window);
