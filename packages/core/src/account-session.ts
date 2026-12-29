@@ -95,25 +95,37 @@ export class AccountSession extends BaseSession {
         if (generation !== this.#generation || this.closed) break;
         if (event.type === "session.ended") {
           this.#childEnded = true;
+          this.#drained?.();
           if (!this.turnActive) this.handleBackendExit(event.reason === "error" ? "The provider exited." : undefined);
           continue;
         }
-        if (event.type === "turn.failed" || event.type === "session.error") {
-          if (event.type === "session.error" && !this.turnActive) this.emit({ type: "session.error", error: event.error });
+        if (event.type === "turn.failed") {
           this.#failure = event.error;
           this.#drained?.();
           continue;
         }
-        if (event.type === "turn.completed") this.#drained?.();
+        if (event.type === "session.error") {
+          if (!this.turnActive) this.emit({ type: "session.error", error: event.error });
+          this.#failure = event.error;
+          continue;
+        }
+        if (event.type === "turn.completed") {
+          // A completed turn overrides any transient session.error emitted earlier in the run.
+          this.#failure = undefined;
+          this.#drained?.();
+          continue;
+        }
         if (event.type === "limits.updated") this.#limits = event.limits;
         if (event.type === "tool.started" || event.type === "message.delta") this.#progress = true;
         if (event.type === "model.changed") this.#model = event.model;
-        if (["session.ended", "turn.started", "turn.queued", "turn.completed", "turn.steered", "permission.resolved"].includes(event.type)) continue;
+        if (["turn.started", "turn.queued", "turn.steered", "permission.resolved"].includes(event.type)) continue;
         const { provider: _provider, sessionId: _session, timestamp: _timestamp, turnId: _turn, ...payload } = event;
         this.emit(this.#forAccount(payload as UnstampedEvent, account));
       }
     } catch (error) {
       if (!this.closed && generation === this.#generation) this.emit({ type: "notice", level: "warning", message: String(error) });
+    } finally {
+      if (generation === this.#generation) this.#drained?.();
     }
   }
   /** MCP sign-ins are kept per account, so what a server's state holds for is the account it ran on. */
@@ -158,6 +170,7 @@ export class AccountSession extends BaseSession {
       if (next < 0 || (this.#progress && resume === undefined)) {
         if (failure) this.failTurn(message, terminalFailure?.code);
         else if (result) this.completeTurn(result);
+        if (this.#childEnded) this.handleBackendExit(failure ? message : undefined);
         return;
       }
       if (this.#progress) nextInput = "Continue the previous request from where it stopped. The account reached its usage limit. Check the existing conversation and tool results; do not repeat completed actions.";
@@ -168,12 +181,18 @@ export class AccountSession extends BaseSession {
       this.#index = next;
       this.#limits = [];
       this.emit({ type: "notice", level: "info", message: `${account.name} ${signedOut ? "could not authenticate" : "reached its usage limit"}. Switching to ${this.accounts[next]!.name}.` });
-      await this.initialize(resume, false, account);
+      try {
+        await this.initialize(resume, false, account);
+      } catch (error) {
+        const initError = error instanceof Error ? error.message : String(error);
+        this.handleBackendExit(initError);
+        return;
+      }
     }
   }
   protected async respondNative(request: PermissionRequest, response: PermissionResponse): Promise<void> { await this.#child.respond(request.id, response); }
   protected async interruptNative(): Promise<void> { this.#interrupted = true; await this.#child?.interrupt(); }
-  protected async closeNative(): Promise<void> { ++this.#generation; await this.#child?.close(); }
+  protected async closeNative(): Promise<void> { ++this.#generation; this.#drained?.(); await this.#child?.close(); }
   override async listModels() { return this.#child.listModels(); }
   override async setModel(model: string): Promise<void> { await this.#child.setModel(model); this.#model = model; }
   override async setPermissionMode(mode: PermissionMode): Promise<void> { await this.#child.setPermissionMode(mode); this.permissionMode = mode; }
