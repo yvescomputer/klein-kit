@@ -24,6 +24,9 @@ const MAX_MODEL_LIST_PAGES = 100;
  * hanging there for the life of the app.
  */
 const START_TIMEOUT_MS = 60_000;
+/** How long close() waits on a graceful `turn/interrupt` before forcing teardown. */
+const CLOSE_INTERRUPT_TIMEOUT_MS = 2_000;
+
 /** What a spawned agent's effort is when its spawn names none (else it's the parent's). */
 const SUBAGENT_EFFORT_KEY = "agents.default_subagent_reasoning_effort";
 
@@ -487,21 +490,30 @@ export class CodexSession extends BaseSession {
   }
 
   protected async closeNative(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await this.#interruptTurn();
+      await Promise.race([
+        this.#interruptTurn(CLOSE_INTERRUPT_TIMEOUT_MS),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, CLOSE_INTERRUPT_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
     } catch {
       // The turn may have completed between the local check and the request.
+    } finally {
+      clearTimeout(timer);
     }
     for (const off of this.#unsubscribe) off();
     this.#unsubscribe = [];
     await this.#connection.close();
   }
 
-  async #interruptTurn(): Promise<void> {
+  async #interruptTurn(timeoutMs?: number): Promise<void> {
     const threadId = this.nativeSessionId;
     const turnId = this.#nativeTurnId;
     if (!threadId || !turnId) return;
-    await this.#connection.request("turn/interrupt", { threadId, turnId });
+    await this.#connection.request("turn/interrupt", { threadId, turnId }, timeoutMs);
   }
 
   #requireThread(): string {

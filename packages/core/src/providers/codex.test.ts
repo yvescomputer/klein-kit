@@ -1723,4 +1723,49 @@ describe("Codex JSON-RPC client", () => {
     stdout.write(`${JSON.stringify({ id: 1, result: { ok: true } })}\n`);
     await expect(answer).resolves.toEqual({ ok: true });
   });
+
+  it("closes a CodexSession even when turn/interrupt never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      let connectionClosed = false;
+      let ended = false;
+      const hungConnection: CodexRpcConnection = {
+        request(method) {
+          if (method === "initialize") return Promise.resolve({});
+          if (method === "config/read") return Promise.resolve({ config: {} });
+          if (method === "model/list") return Promise.resolve({ data: [] });
+          if (method === "thread/start") return Promise.resolve({ thread: { id: "t-hung" }, model: "m1" });
+          if (method === "turn/start") return Promise.resolve({ turn: { id: "turn-hung" } });
+          if (method === "turn/interrupt") return new Promise(() => {});
+          return Promise.resolve({});
+        },
+        notify() {},
+        respond() {},
+        respondError() {},
+        onMessage() { return () => {}; },
+        onInvalidMessage() { return () => {}; },
+        onExit() { return () => {}; },
+        close() {
+          connectionClosed = true;
+          return Promise.resolve();
+        },
+      };
+      const session = new CodexSession(createCodexAdapter().capabilities, {}, hungConnection);
+      session.on("session.ended", () => { ended = true; });
+      await session.initialize();
+      const turn = session.prompt("hello");
+      const turnRejection = expect(turn).rejects.toThrow("session closed before turn completed");
+      await vi.advanceTimersByTimeAsync(10);
+
+      const closing = session.close();
+      await vi.advanceTimersByTimeAsync(3_000);
+      await closing;
+      await turnRejection;
+
+      expect(connectionClosed).toBe(true);
+      expect(ended).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
