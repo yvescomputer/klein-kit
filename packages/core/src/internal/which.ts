@@ -1,4 +1,4 @@
-import { access, constants } from "node:fs/promises";
+import { access, constants, stat } from "node:fs/promises";
 import { currentPlatform, environmentValue, isWindows, pathForPlatform } from "./platform.js";
 import { runCommand } from "./process.js";
 
@@ -15,13 +15,26 @@ const defaultRuntime: WhichRuntime = {
 };
 
 const WHICH_CACHE_TTL_MS = 300_000;
+const VERSION_PROBE_TTL_MS = 300_000;
 const whichCache = new Map<string, { value: string | undefined; expiresAt: number }>();
 const whichInFlight = new Map<string, Promise<string | undefined>>();
+interface CachedVersionProbe {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  value: string;
+  expiresAt: number;
+}
+const versionProbeCache = new Map<string, CachedVersionProbe>();
+const versionProbeInFlight = new Map<string, Promise<string | undefined>>();
 
-/** Clear cached executable resolutions (primarily for tests or after PATH mutations). */
+/** Clear cached executable resolutions and version probes (primarily for tests or after PATH/install mutations). */
 export function clearWhichCache(): void {
   whichCache.clear();
   whichInFlight.clear();
+  versionProbeCache.clear();
+  versionProbeInFlight.clear();
 }
 
 /** Invalidate cached executable resolution for one binary/path, or everything when omitted. */
@@ -36,6 +49,11 @@ export function invalidateWhich(target?: string): void {
   }
   for (const key of whichInFlight.keys()) {
     if (key.endsWith(suffix)) whichInFlight.delete(key);
+  }
+  versionProbeCache.delete(target);
+  const prefix = `${target}\0`;
+  for (const key of versionProbeInFlight.keys()) {
+    if (key.startsWith(prefix)) versionProbeInFlight.delete(key);
   }
 }
 
@@ -205,12 +223,58 @@ async function resolveDirectParallel(candidate: string, runtime: WhichRuntime): 
   return undefined;
 }
 
-/** Run a binary for its version/status output; undefined on any failure. */
+/**
+ * Run a binary for its version/status output; undefined on any failure.
+ * `--version` probes are cached by target file stat `(dev, ino, size, mtimeMs)`
+ * with single-flight deduplication and a 5 min ceiling so repeated detection
+ * refreshes don't re-spawn every installed CLI.
+ */
 export async function probe(
   binary: string,
   args: string[],
   timeoutMs = 10_000,
 ): Promise<string | undefined> {
+  if (args.length === 1 && args[0] === "--version") {
+    const info = await stat(binary).catch(() => undefined);
+    if (info !== undefined) {
+      const now = Date.now();
+      const cached = versionProbeCache.get(binary);
+      if (
+        cached !== undefined
+        && cached.dev === info.dev
+        && cached.ino === info.ino
+        && cached.size === info.size
+        && cached.mtimeMs === info.mtimeMs
+        && cached.expiresAt > now
+      ) {
+        return cached.value;
+      }
+      const flightKey = `${binary}\0${info.dev}\0${info.ino}\0${info.size}\0${info.mtimeMs}`;
+      const pending = versionProbeInFlight.get(flightKey);
+      if (pending !== undefined) return pending;
+
+      const work = runCommand(binary, args, { timeoutMs })
+        .then((result) => {
+          if (result?.code !== 0) return undefined;
+          const value = result.stdout.trim();
+          versionProbeCache.set(binary, {
+            dev: info.dev,
+            ino: info.ino,
+            size: info.size,
+            mtimeMs: info.mtimeMs,
+            value,
+            expiresAt: Date.now() + VERSION_PROBE_TTL_MS,
+          });
+          return value;
+        })
+        .finally(() => {
+          if (versionProbeInFlight.get(flightKey) === work) versionProbeInFlight.delete(flightKey);
+        });
+      versionProbeInFlight.set(flightKey, work);
+      return work;
+    }
+    versionProbeCache.delete(binary);
+  }
   const result = await runCommand(binary, args, { timeoutMs });
   return result?.code === 0 ? result.stdout.trim() : undefined;
 }
