@@ -274,21 +274,55 @@ export class WorkspaceHost implements WorkspaceChannel {
   }
 }
 
-/** Bounded, sequential writes work over small WebSocket frame caps. */
+/** Chunks on their way at once: at most 4 MiB, enough to fill a fast link to a distant machine. */
+const WINDOW = 8;
+
+/** Bounded chunks work over small WebSocket frame caps. Several travel at once,
+ * or each would wait a whole round trip for the one before. Writes go out in order. */
 async function transfer<T>(src: WorkspaceChannel, dst: WorkspaceChannel, snapshot: WorkspaceSnapshot, finish: (data: WorkspaceSnapshot) => Promise<T>): Promise<T> {
   requireValid(snapshot.bytes >= 0 && snapshot.bytes <= MAX_PACK && Number.isSafeInteger(snapshot.bytes), "Snapshot too large.");
   if (!snapshot.transfer) return finish(snapshot);
   const incoming = randomUUID();
   const outgoing = snapshot.transfer;
+  const read = (offset: number) => src.request("workspace.read", { transfer: outgoing, offset });
+  const write = async (offset: number, data: string) => {
+    const next = await dst.request("workspace.write", { transfer: incoming, offset, data });
+    requireValid(next.offset === offset + Buffer.byteLength(data, "base64") && next.offset > offset, "Transfer interrupted.");
+  };
+  // Everything asked for and not yet answered. A failure waits for these before the transfer is dropped.
+  const open = new Set<Promise<unknown>>();
+  const track = <R>(work: Promise<R>) => {
+    open.add(work);
+    work.then(() => open.delete(work), () => open.delete(work));
+    return work;
+  };
   try {
-    for (let offset = 0; offset < snapshot.bytes;) {
-      const { data } = await src.request("workspace.read", { transfer: outgoing, offset });
-      const next = await dst.request("workspace.write", { transfer: incoming, offset, data });
-      requireValid(next.offset === offset + Buffer.byteLength(data, "base64") && next.offset > offset, "Transfer interrupted.");
-      offset = next.offset;
+    // The sender decides how large a chunk is: the first one tells.
+    const first = await read(0);
+    const step = Buffer.byteLength(first.data, "base64");
+    await write(0, first.data);
+    let sent: Promise<unknown> = Promise.resolve();
+    const writes: Promise<void>[] = [];
+    for (let offset = step; offset < snapshot.bytes; offset += step) {
+      if (writes.length >= WINDOW) await writes.shift();
+      const at = offset;
+      const chunk = track(read(at));
+      const before = sent;
+      const written = track((async () => {
+        const [{ data }] = await Promise.all([chunk, before]);
+        requireValid(Buffer.byteLength(data, "base64") === Math.min(step, snapshot.bytes - at), "Transfer interrupted.");
+        return { done: write(at, data) };
+      })());
+      // The next write may leave once this one has left, not once it is answered.
+      sent = written;
+      const answered = track(written.then(({ done }) => done));
+      answered.catch(() => {});
+      writes.push(answered);
     }
+    await Promise.all(writes);
     return await finish({ ...snapshot, transfer: incoming });
   } finally {
+    await Promise.allSettled(open);
     await Promise.allSettled([src.request("workspace.drop", { transfer: outgoing }), dst.request("workspace.drop", { transfer: incoming })]);
   }
 }
