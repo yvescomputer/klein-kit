@@ -46,7 +46,8 @@ type SynthesizedEvent = DistributedOmit<
         | "session.error"
         | "session.ended"
         | "notice"
-        | "permission.requested";
+        | "permission.requested"
+        | "permission.resolved";
     }
   >,
   "provider" | "sessionId" | "timestamp"
@@ -60,6 +61,8 @@ export interface SessionRpc {
   request<O extends OpName>(op: O, params: OpParams<O>, options?: { wait?: boolean }): Promise<OpResult<O>>;
   /** Like request("prompt", …) but parked and re-sent across reconnects. */
   requestPrompt(params: OpParams<"prompt">): Promise<OpResult<"prompt">>;
+  /** True while `turnId` is parked offline or in flight waiting for server acknowledgment. */
+  hasPendingPrompt?(sessionId: string, turnId: string): boolean;
   /** Like request("session.close", …) but remembered and sent after a reconnect. */
   requestClose(sessionId: string): Promise<void>;
   /** Withdraw the session's prompts still parked for the connection; returns how many. */
@@ -263,6 +266,13 @@ export class RemoteAgentSession implements AgentSession {
       });
     }
 
+    // Requests resolved or canceled while we were away have no event left to replay.
+    for (const requestId of known.keys()) {
+      if (!this.#pendingPermissions.has(requestId)) {
+        this.#publish({ type: "permission.resolved", requestId, behavior: "canceled" });
+      }
+    }
+
     // Requests raised while we were away have no event left to replay.
     for (const request of snapshot.pendingPermissions) {
       if (!known.has(request.id)) this.#surfacePermission(request);
@@ -295,7 +305,8 @@ export class RemoteAgentSession implements AgentSession {
       }
       const stillRunning =
         snapshot.activeTurnId === turnId ||
-        snapshot.queuedTurns.some((queued) => queued.turnId === turnId);
+        snapshot.queuedTurns.some((queued) => queued.turnId === turnId) ||
+        this.#rpc.hasPendingPrompt?.(this.id, turnId) === true;
       if (!stillRunning) {
         this.#failTurnLocally(turnId, {
           message: "result lost during disconnect",
