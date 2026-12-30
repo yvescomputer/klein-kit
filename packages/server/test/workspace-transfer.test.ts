@@ -1,13 +1,25 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, mkdir, readFile, realpath, stat, writeFile, unlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, realpath, stat, writeFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import WS from "ws";
 import { connect, type KleinClient } from "@klein-kit/client";
-import { copyWorkspace, MachineHost, receiveChanges, startServer, type KleinServer } from "../src/index.js";
+import { copyWorkspace, MachineHost, receiveChanges, startServer, type KleinServer, type WorkspaceChannel } from "../src/index.js";
 import { removeTestDirectory } from "./cleanup.js";
+
+/** Cuts the next record of a worktree short, as a full disk would. */
+const disk = vi.hoisted(() => ({ full: false }));
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  const write = (async (path, data, options) => {
+    if (!disk.full || !String(path).endsWith(".json")) return fs.writeFile(path, data, options);
+    await fs.writeFile(path, String(data).slice(0, -1), options);
+    throw new Error("No space left");
+  }) as typeof fs.writeFile;
+  return { ...fs, writeFile: write };
+});
 
 let base: string;
 let repo: string;
@@ -247,6 +259,39 @@ it("makes each copy a worktree of one private store and leaves the user's own re
   expect(git(second.workspace.cwd, "branch", "--list", first.workspace.branch)).toBe("");
   await remote.request("workspace.discard", { id: second.workspace.id });
   await expect(stat(store)).rejects.toThrow("ENOENT");
+}, transferTimeout);
+
+it("leaves nothing behind when a copy fails, and keeps a store that another copy uses", async () => {
+  await remote.close();
+  await server.close();
+  restrict = false;
+  await start();
+  const root = join(base, "state", "workspaces");
+  const stores = () => readdir(join(root, ".stores"));
+  // The project has arrived in the store by the time this file is refused.
+  const refused: WorkspaceChannel = {
+    request: (op, params) => remote.request(op, op === "workspace.checkout"
+      ? { ...params, snapshot: { ...(params as { snapshot: object }).snapshot, extras: [{ path: "../out", data: "" }] } } as typeof params : params),
+  };
+  const fail = async (project?: string) => {
+    await expect(copyWorkspace(local.workspaces, refused, source, project)).rejects.toThrow("relative file name");
+    disk.full = true;
+    try {
+      await expect(copyWorkspace(local.workspaces, remote, source, project)).rejects.toThrow();
+    } finally { disk.full = false; }
+  };
+  await fail();
+  await fail(target);
+  expect(await readdir(root)).toEqual([".stores"]);
+  expect(await stores()).toEqual([]);
+
+  const { workspace } = await copyWorkspace(local.workspaces, remote, source, target);
+  const kept = await stores();
+  expect(kept).toHaveLength(1);
+  await fail(target);
+  expect(await stores()).toEqual(kept);
+  expect(await remote.request("workspace.list", {})).toEqual([workspace]);
+  expect((await remote.request("workspace.review", { id: workspace.id })).files).toEqual([]);
 }, transferTimeout);
 
 it("works where Git may not discover bare repositories", async () => {

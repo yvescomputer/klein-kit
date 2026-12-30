@@ -227,6 +227,9 @@ export class WorkspaceHost implements WorkspaceChannel {
         return wire(record);
       } catch (error) {
         await removeWorktree(directory, cwd, branch).catch(() => {});
+        // A record cut short would keep the store for good.
+        await rm(join(root, id + ".json"), { force: true }).catch(() => {});
+        await this.#dropUnused(root, store).catch(() => {});
         throw error;
       }
     });
@@ -308,9 +311,14 @@ export class WorkspaceHost implements WorkspaceChannel {
     return this.#inStore(store, async () => {
       await removeWorktree(directory, entry.cwd, entry.branch);
       await rm(join(root, id + ".json"), { force: true });
-      if (!await this.#storeUsed(root, store)) await rm(directory, { recursive: true, force: true });
+      await this.#dropUnused(root, store);
       return {};
     });
+  }
+
+  /** Delete a store no worktree is left in. Only inside `#inStore`. */
+  async #dropUnused(root: string, store: string) {
+    if (!await this.#storeUsed(root, store)) await rm(join(root, ".stores", store), { recursive: true, force: true });
   }
 
   /** Any record that names it counts, also one whose folder can't be read now. */

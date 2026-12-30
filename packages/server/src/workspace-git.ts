@@ -263,7 +263,6 @@ export async function removeWorktree(store: string, cwd: string, branch: string)
   await inStore(store, ["branch", "-q", "-D", branch]).catch(() => { /* Renamed or deleted by the agent. */ });
 }
 
-/** Approved files, written beside the checkout and kept out of its commits. A file that is there already stays. */
 /** Keep files that came beside a snapshot out of a worktree's commits and reviews. */
 export async function exclude(cwd: string, paths: readonly string[]) {
   const info = resolve(cwd, await line(cwd, ["rev-parse", "--git-path", "info/exclude"]));
@@ -274,6 +273,7 @@ export async function exclude(cwd: string, paths: readonly string[]) {
   await appendFile(info, missing.join("\n") + "\n", { mode: 0o600 });
 }
 
+/** Approved files, written beside the checkout and kept out of its commits. A file that is there already stays. */
 export async function writeExtras(cwd: string, extras: WorkspaceFile[]): Promise<string[]> {
   const root = await realpath(cwd);
   const files = extras.map((extra) => {
