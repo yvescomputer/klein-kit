@@ -274,9 +274,9 @@ it("puts approved files into a worktree that exists, without letting them come b
 
 it("keeps copies from an earlier version usable: review, reuse and discard", async () => {
   const id = "0a0a0a0a-1b1b-4c4c-8d8d-0e0e0e0e0e0e";
-  const root = join(base, "state", "workspaces");
+  await mkdir(join(base, "state", "workspaces", id), { recursive: true });
+  const root = await realpath(join(base, "state", "workspaces"));
   const cwd = join(root, id);
-  await mkdir(cwd, { recursive: true });
   // The tree to copy, in a repository of its own as version 1.1 made it.
   const { tree, transfer } = await local.workspaces.request("workspace.capture", { cwd: source });
   await local.workspaces.request("workspace.drop", { transfer: transfer! });

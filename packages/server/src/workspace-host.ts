@@ -130,7 +130,7 @@ export class WorkspaceHost implements WorkspaceChannel {
     const root = await this.#root();
     const cwd = join(root, id);
     const record: HostWorkspace = JSON.parse(await readFile(join(root, id + ".json"), "utf8").catch(() => {
-      throw new OpError("NOT_FOUND", "This isolated workspace no longer exists.");
+      throw new OpError("NOT_FOUND", "This worktree no longer exists.");
     }));
     requireValid(record.id === id && record.cwd === cwd && await realpath(cwd) === cwd, "Workspace identity changed.");
     requireValid(record.store === undefined || STORE.test(record.store), "Workspace identity changed.");
