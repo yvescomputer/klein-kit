@@ -14,7 +14,7 @@ export interface MachineOptions {
   budget?: () => MachineBudget;
   specialties?: () => string[];
   power?: () => Power;
-  /** Private host-owned directory for job records and isolated workspaces. */
+  /** Private host-owned directory for job records and worktrees. */
   directory?: string;
   inUse?: (cwd: string) => boolean;
   /** Share the admission limit across the embedded desktop and its paired listener. */

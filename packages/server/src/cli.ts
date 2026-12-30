@@ -52,8 +52,8 @@ Options:
                      (repeatable; "*.example.com" covers subdomains, "*" any,
                      "none" turns URL attachments off; default:
                      ${DEFAULT_ATTACH_HOSTS.join(", ")})
-  --compute          Let paired clients run shell commands and sync isolated
-                     workspaces as this user. Requires Full access. Off by default.
+  --compute          Let paired clients run shell commands and work in
+                     worktrees as this user. Requires Full access. Off by default.
   --max-tasks <n>    Concurrent background tasks (default unlimited)
   --max-cpu <n>      Stop accepting work above this CPU percentage
   --reserve-gb <n>   Keep this much available memory before starting work

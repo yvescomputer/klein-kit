@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -6,8 +6,8 @@ import type { IsolatedWorkspace, WorkspaceOps, WorkspaceSnapshot } from "@klein-
 import type { MachineHost } from "./machine-host.js";
 import { OpError } from "./op-error.js";
 import { folderContents, fileChunk } from "./workspace-files.js";
-import { withProject } from "./workspace-git.js";
-import { checkout, hasTree, MAX_PACK, oid, pack, readExtras, requireValid, review, unpack, workingCopy, workingTree } from "./workspace-git.js";
+import { copyPaths, ignoredMatches, secretFiles } from "./ignored-files.js";
+import { addWorktree, exclude, hasTree, MAX_PACK, oid, openStore, pack, readExtras, removeWorktree, requireValid, review, unpack, withProject, workingCopy, workingTree, writeExtras } from "./workspace-git.js";
 
 type Params<K extends keyof WorkspaceOps> = WorkspaceOps[K]["params"];
 type Result<K extends keyof WorkspaceOps> = WorkspaceOps[K]["result"];
@@ -23,6 +23,13 @@ function inside(root: string, path: string) {
   return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 const CHUNK = 512 * 1024;
+/** What the host keeps about a worktree. Copies from before stores were repositories of their own and have none. */
+interface HostWorkspace extends IsolatedWorkspace {
+  store?: string;
+}
+const STORE = /^[0-9a-f]{64}$/;
+function wire({ store: _store, ...workspace }: HostWorkspace): IsolatedWorkspace { return workspace; }
+
 interface Transfer {
   parts: Buffer[];
   size: number;
@@ -96,6 +103,8 @@ class Transfers {
 export class WorkspaceHost implements WorkspaceChannel {
   readonly transfers = new Transfers();
   #directory: Promise<string> | undefined;
+  /** Stores being opened, filled or emptied, one step at a time each. */
+  #stores = new Map<string, Promise<unknown>>();
 
   constructor(private readonly host: MachineHost, private readonly restricted: boolean) {}
 
@@ -108,14 +117,23 @@ export class WorkspaceHost implements WorkspaceChannel {
     })();
   }
 
-  async #record(id: string): Promise<IsolatedWorkspace> {
+  /** Preparing or deleting a store never overlaps another use of it. */
+  #inStore<T>(store: string, work: () => Promise<T>): Promise<T> {
+    const next = (this.#stores.get(store) ?? Promise.resolve()).catch(() => {}).then(work);
+    this.#stores.set(store, next);
+    void next.catch(() => {}).finally(() => { if (this.#stores.get(store) === next) this.#stores.delete(store); });
+    return next;
+  }
+
+  async #record(id: string): Promise<HostWorkspace> {
     checkId(id);
     const root = await this.#root();
     const cwd = join(root, id);
-    const record: IsolatedWorkspace = JSON.parse(await readFile(join(root, id + ".json"), "utf8").catch(() => {
-      throw new OpError("NOT_FOUND", "This isolated workspace no longer exists.");
+    const record: HostWorkspace = JSON.parse(await readFile(join(root, id + ".json"), "utf8").catch(() => {
+      throw new OpError("NOT_FOUND", "This worktree no longer exists.");
     }));
     requireValid(record.id === id && record.cwd === cwd && await realpath(cwd) === cwd, "Workspace identity changed.");
+    requireValid(record.store === undefined || STORE.test(record.store), "Workspace identity changed.");
     return record;
   }
 
@@ -135,7 +153,7 @@ export class WorkspaceHost implements WorkspaceChannel {
     const record = await this.#record(cwd.slice(root.length + 1).split(sep)[0]!);
     const path = await this.host.resolve(cwd);
     requireValid(inside(record.cwd, path), "Choose a folder inside this workspace.");
-    return record;
+    return wire(record);
   }
 
   /** A private checkout is usable only while its originating host project remains allowed. */
@@ -157,7 +175,7 @@ export class WorkspaceHost implements WorkspaceChannel {
       try {
         const record = await this.#record(key);
         await this.host.resolve(record.cwd);
-        return record;
+        return wire(record);
       } catch { return undefined; }
     }));
     return entries.filter((v) => v !== undefined).sort((a, b) => b.createdAt - a.createdAt);
@@ -195,16 +213,62 @@ export class WorkspaceHost implements WorkspaceChannel {
     const root = await this.#root();
     const cwd = join(root, id);
     const branch = "klein/" + id.slice(0, 8);
-    await mkdir(cwd, { mode: 0o700 });
-    try {
-      const base = await checkout(cwd, snapshot, data, branch, path, prior?.cwd);
-      const record = { id, cwd, branch, base, tree: snapshot.tree, createdAt: Date.now(), ...(path && { project: path }) };
-      await writeFile(join(root, id + ".json"), JSON.stringify(record), { flag: "wx", mode: 0o600 });
-      return record;
-    } catch (error) {
-      await rm(cwd, { recursive: true, force: true });
-      throw error;
-    }
+    // One store per project here. Without a project, copies of the same source find it through the earlier one.
+    const store = prior?.store ?? createHash("sha256").update(path !== undefined ? path + "\0" + snapshot.tree.length : randomUUID()).digest("hex");
+    const directory = join(root, ".stores", store);
+    const source = prior ? { cwd: prior.cwd, exact: true } : path !== undefined ? { cwd: path, exact: false } : undefined;
+    return this.#inStore(store, async () => {
+      await mkdir(cwd, { mode: 0o700 });
+      try {
+        await openStore(directory, snapshot.tree);
+        const base = await addWorktree(directory, cwd, snapshot, data, branch, source);
+        const record: HostWorkspace = { id, cwd, branch, base, tree: snapshot.tree, createdAt: Date.now(), ...(path && { project: path }), store };
+        await writeFile(join(root, id + ".json"), JSON.stringify(record), { flag: "wx", mode: 0o600 });
+        return wire(record);
+      } catch (error) {
+        await removeWorktree(directory, cwd, branch).catch(() => {});
+        // A record cut short would keep the store for good.
+        await rm(join(root, id + ".json"), { force: true }).catch(() => {});
+        await this.#dropUnused(root, store).catch(() => {});
+        throw error;
+      }
+    });
+  }
+
+  async #add({ id, files }: Params<"workspace.add">) {
+    const entry = await this.#record(id);
+    await this.host.resolve(entry.cwd);
+    requireValid(Array.isArray(files) && files.length <= 32, "Choose up to 32 shared files.");
+    return { added: await writeExtras(entry.cwd, files) };
+  }
+
+  /**
+   * What a snapshot of `cwd` leaves out: the ignored files and folders the
+   * patterns pick, and files that look like secrets. Local to this host.
+   */
+  async leftOut(cwd: string, patterns: readonly string[]) {
+    requireValid(Array.isArray(patterns) && patterns.every((pattern) => typeof pattern === "string"), "Invalid patterns.");
+    const path = await this.host.resolve(cwd);
+    return withProject(path, await this.#root(), async () => {
+      const [ignored, secrets] = await Promise.all([ignoredMatches(path, patterns), secretFiles(path)]);
+      return { path, ignored, secrets: secrets.filter((name) => !ignored.includes(name)) };
+    });
+  }
+
+  /** Between two folders of this host, so nothing crosses to another computer. */
+  async #copy({ id, cwd, patterns }: Params<"workspace.copy">) {
+    const entry = await this.#record(id);
+    await this.host.resolve(entry.cwd);
+    const { path, ignored, secrets } = await this.leftOut(cwd, patterns);
+    const paths = [...ignored, ...secrets];
+    await exclude(entry.cwd, paths);
+    return copyPaths(path, entry.cwd, paths);
+  }
+
+  /** Read files the owner approved, for `workspace.add` on another host. Local to this host like restoreTree. */
+  async pick(cwd: string, paths: string[]) {
+    requireValid(paths.length <= 32, "Choose up to 32 shared files.");
+    return readExtras(await this.host.resolve(cwd), paths);
   }
 
   async #review(id: string) {
@@ -237,9 +301,37 @@ export class WorkspaceHost implements WorkspaceChannel {
       !this.host.options.inUse?.(entry.cwd), "Stop the work in this folder before removing it.");
     // Derive the location from the validated id and private root, never a client path.
     const root = await this.#root();
-    await rm(join(root, id), { recursive: true, force: true });
-    await rm(join(root, id + ".json"), { force: true });
-    return {};
+    const { store } = entry;
+    if (store === undefined) {
+      await rm(join(root, id), { recursive: true, force: true });
+      await rm(join(root, id + ".json"), { force: true });
+      return {};
+    }
+    const directory = join(root, ".stores", store);
+    return this.#inStore(store, async () => {
+      await removeWorktree(directory, entry.cwd, entry.branch);
+      await rm(join(root, id + ".json"), { force: true });
+      await this.#dropUnused(root, store);
+      return {};
+    });
+  }
+
+  /** Delete a store no worktree is left in. Only inside `#inStore`. */
+  async #dropUnused(root: string, store: string) {
+    if (!await this.#storeUsed(root, store)) await rm(join(root, ".stores", store), { recursive: true, force: true });
+  }
+
+  /** Any record that names it counts, also one whose folder can't be read now. */
+  async #storeUsed(root: string, store: string) {
+    for (const name of await readdir(root)) {
+      if (!name.endsWith(".json")) continue;
+      const text = await readFile(join(root, name), "utf8").catch((error) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
+      if (text.includes(store)) return true;
+    }
+    return false;
   }
 
   readonly operations: { [K in keyof WorkspaceOps]: (p: Params<K>) => Promise<Result<K>> | Result<K> } = {
@@ -251,6 +343,8 @@ export class WorkspaceHost implements WorkspaceChannel {
     "workspace.write": (p) => this.transfers.write(p),
     "workspace.drop": ({ transfer }) => this.transfers.delete(transfer),
     "workspace.checkout": (p) => this.#checkout(p),
+    "workspace.add": (p) => this.#add(p),
+    "workspace.copy": (p) => this.#copy(p),
     "workspace.list": ({ id }) => this.#list(id),
     "workspace.review": ({ id }) => this.#review(id),
     "workspace.discard": ({ id }) => this.#discard(id),

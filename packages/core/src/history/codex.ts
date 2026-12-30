@@ -48,7 +48,7 @@ export class CodexHistory {
   static async over(connection: CodexRpcConnection): Promise<CodexHistory> {
     try {
       await connection.request("initialize", {
-        clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.1.0" },
+        clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.2.0" },
         capabilities: { experimentalApi: true, requestAttestation: false },
       }, REQUEST_TIMEOUT_MS);
       connection.notify("initialized");
