@@ -139,9 +139,17 @@ export interface WorkspaceSnapshot {
   /** Present when the pack must be read in chunks. */
   transfer?: string;
   /** Individually approved ignored files, outside the Git object database. */
-  extras?: Array<{ path: string; data: string }>;
+  extras?: WorkspaceFile[];
 }
 
+/** One file that travels beside the snapshot, never through Git. */
+export interface WorkspaceFile {
+  path: string;
+  /** Base64. */
+  data: string;
+}
+
+/** A chat's or command's own Git worktree, in the host's private folder. */
 export interface IsolatedWorkspace {
   id: string;
   cwd: string;
@@ -177,6 +185,10 @@ export interface WorkspaceOps {
     params: { project?: string; snapshot: WorkspaceSnapshot; cached?: string };
     result: IsolatedWorkspace;
   };
+  /** Put approved files into a worktree that exists already. One that is there is kept. */
+  "workspace.add": { params: { id: string; files: WorkspaceFile[] }; result: { added: string[] } };
+  /** Copy what a snapshot of `cwd` on the same host leaves out: files that look like secrets, and the ignored ones the .gitignore-style patterns pick. */
+  "workspace.copy": { params: { id: string; cwd: string; patterns: string[] }; result: { copied: string[]; failed: string[] } };
   "workspace.list": { params: { id?: string }; result: IsolatedWorkspace[] };
   "workspace.review": { params: { id: string }; result: WorkspaceReview };
   "workspace.discard": { params: { id: string }; result: Record<string, never> };

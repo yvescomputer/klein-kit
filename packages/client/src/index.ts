@@ -1,5 +1,5 @@
 export { connect, KleinClient } from "./client.js";
-export type { WorkspaceOps, WorkspaceReview, WorkspaceSnapshot, WorkingCopyInfo, IsolatedWorkspace, CommandRequest, CommandSummary, CommandResult, CommandArtifact, MachineHealth, MachineBudget, MachineLimit, MachineGpu, MachinePressure } from "@klein-kit/protocol";
+export type { WorkspaceFile, WorkspaceOps, WorkspaceReview, WorkspaceSnapshot, WorkingCopyInfo, IsolatedWorkspace, CommandRequest, CommandSummary, CommandResult, CommandArtifact, MachineHealth, MachineBudget, MachineLimit, MachineGpu, MachinePressure } from "@klein-kit/protocol";
 export { normalizeServerUrl } from "./url.js";
 export { exchangePairCode, probeKleinPeer } from "./pair.js";
 export type { ExchangePairCodeOptions } from "./pair.js";

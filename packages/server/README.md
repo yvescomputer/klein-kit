@@ -48,7 +48,7 @@ Ended sessions stay attachable for 5 minutes (`retainClosedMs`). The counterpart
 ## Machines
 
 Check the `machines` capability before requesting `machine.status`.
-Interactive terminals, background commands and isolated checkout transfers require explicit host
+Interactive terminals, background commands and worktrees for a chat or command require explicit host
 opt-in (`klein serve --compute` or `machine.allowCompute` on an embedded
 server) and full-auto availability. They allow paired clients to run shell
 commands under the server account. See the [remote compute guide](https://github.com/yvescomputer/klein/blob/081170ddfdcf6841edabb0c5f396d09f275adc2d/docs/remote-compute.md)

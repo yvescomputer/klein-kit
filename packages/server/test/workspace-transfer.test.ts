@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, mkdir, readFile, realpath, writeFile, unlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, stat, writeFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import WS from "ws";
 import { connect, type KleinClient } from "@klein-kit/client";
 import { copyWorkspace, MachineHost, receiveChanges, startServer, type KleinServer } from "../src/index.js";
@@ -225,3 +225,104 @@ it("handles the last file being removed from a nested project", async () => {
   const { workspace } = await copyWorkspace(local.workspaces, remote, nested, target);
   expect(git(workspace.cwd, "ls-files")).toBe("");
 }, transferTimeout);
+
+it("makes each copy a worktree of one private store and leaves the user's own repository alone", async () => {
+  const before = [git(target, "worktree", "list"), git(target, "branch", "--all"), git(target, "count-objects", "-v")];
+  const [first, second] = await Promise.all([
+    copyWorkspace(local.workspaces, remote, source, target), copyWorkspace(local.workspaces, remote, source, target),
+  ]);
+  const common = (cwd: string) => realpath(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"));
+  expect(await common(first.workspace.cwd)).toBe(await common(second.workspace.cwd));
+  expect(await common(first.workspace.cwd)).toContain(join("state", "workspaces", ".stores"));
+  expect((await stat(join(first.workspace.cwd, ".git"))).isFile()).toBe(true);
+  expect([git(target, "worktree", "list"), git(target, "branch", "--all"), git(target, "count-objects", "-v")]).toEqual(before);
+  // The store holds the snapshot only, never the project's history.
+  expect(git(first.workspace.cwd, "log", "--format=%an %s", first.workspace.branch)).toMatch(/^Klein Workspace from [0-9a-f]{40}$/);
+  await writeFile(join(first.workspace.cwd, "mine"), "one");
+  expect(git(second.workspace.cwd, "status", "--porcelain")).toBe("");
+  const store = await common(first.workspace.cwd);
+  await remote.request("workspace.discard", { id: first.workspace.id });
+  expect(await read(second.workspace.cwd, "changed")).toBe("new content");
+  expect(git(second.workspace.cwd, "worktree", "list")).not.toContain(first.workspace.id);
+  expect(git(second.workspace.cwd, "branch", "--list", first.workspace.branch)).toBe("");
+  await remote.request("workspace.discard", { id: second.workspace.id });
+  await expect(stat(store)).rejects.toThrow("ENOENT");
+}, transferTimeout);
+
+it("works where Git may not discover bare repositories", async () => {
+  await writeFile(join(base, "gitconfig"), "[safe]\n\tbareRepository = explicit\n");
+  vi.stubEnv("GIT_CONFIG_GLOBAL", join(base, "gitconfig"));
+  try {
+    const { workspace } = await copyWorkspace(local.workspaces, remote, source, target);
+    expect(await read(workspace.cwd, "changed")).toBe("new content");
+    await remote.request("workspace.discard", { id: workspace.id });
+  } finally { vi.unstubAllEnvs(); }
+}, transferTimeout);
+
+it("puts approved files into a worktree that exists, without letting them come back", async () => {
+  const { workspace } = await copyWorkspace(local.workspaces, remote, source, target);
+  await writeFile(join(workspace.cwd, ".npmrc"), "the agent's own");
+  const files = await local.workspaces.pick(source, [".env", ".npmrc", ".env.local"]);
+  expect((await remote.request("workspace.add", { id: workspace.id, files })).added.sort()).toEqual([".env", ".env.local"]);
+  expect(await read(workspace.cwd, ".env")).toBe(".env");
+  expect(await read(workspace.cwd, ".npmrc")).toBe("the agent's own");
+  expect(git(workspace.cwd, "status", "--porcelain")).toBe("");
+  expect((await remote.request("workspace.review", { id: workspace.id })).files).toEqual([]);
+  await expect(remote.request("workspace.add", { id: workspace.id, files: [{ path: "../out", data: "" }] })).rejects.toThrow("relative file name");
+  await expect(local.workspaces.pick(source, ["../sibling"])).rejects.toThrow("relative file name");
+}, transferTimeout);
+
+it("keeps copies from an earlier version usable: review, reuse and discard", async () => {
+  const id = "0a0a0a0a-1b1b-4c4c-8d8d-0e0e0e0e0e0e";
+  const root = join(base, "state", "workspaces");
+  const cwd = join(root, id);
+  await mkdir(cwd, { recursive: true });
+  // The tree to copy, in a repository of its own as version 1.1 made it.
+  const { tree, transfer } = await local.workspaces.request("workspace.capture", { cwd: source });
+  await local.workspaces.request("workspace.drop", { transfer: transfer! });
+  git(cwd, "init", "-q", "-b", "klein/0a0a0a0a");
+  for (const name of ["changed", "staged", "untouched", "untracked", ".gitignore"]) await writeFile(join(cwd, name), await read(source, name));
+  git(cwd, "add", "-A");
+  expect(git(cwd, "write-tree")).toBe(tree);
+  git(cwd, "commit", "-qm", "Workspace snapshot");
+  const old = { id, cwd, branch: "klein/0a0a0a0a", base: git(cwd, "rev-parse", "HEAD"), tree, createdAt: 1, project: await realpath(target) };
+  await writeFile(join(root, id + ".json"), JSON.stringify(old));
+  await writeFile(join(cwd, "changed"), "work from before");
+  expect((await remote.request("workspace.review", { id })).files).toEqual(["changed"]);
+  const next = await copyWorkspace(local.workspaces, remote, source, await realpath(target), [], old);
+  expect(next.bytes).toBe(0);
+  expect(await read(next.workspace.cwd, "changed")).toBe("new content");
+  await remote.request("workspace.discard", { id });
+  await expect(stat(cwd)).rejects.toThrow("ENOENT");
+  expect(await read(next.workspace.cwd, "untouched")).toBe("untouched");
+}, transferTimeout);
+
+it("copies what a snapshot left out between two folders of one computer", { timeout: transferTimeout }, async () => {
+  await mkdir(join(target, "keys"));
+  await writeFile(join(target, "keys", "dev"), "key");
+  await writeFile(join(target, ".env.local"), "there");
+  await writeFile(join(repo, "..", "clone", ".git", "info", "exclude"), "keys/\n");
+  const { workspace } = await copyWorkspace(remote, remote, target, target);
+  expect(await stat(join(workspace.cwd, ".env")).catch(() => undefined)).toBeUndefined();
+  const result = await remote.request("workspace.copy", { id: workspace.id, cwd: target, patterns: [".env*", "keys/"] });
+  expect(result.copied.sort()).toEqual([".env", ".env.local", ".npmrc", "keys"]);
+  expect(result.failed).toEqual([]);
+  expect(await read(workspace.cwd, ".env.local")).toBe("there");
+  expect(await read(workspace.cwd, "keys/dev")).toBe("key");
+  // Neither the chat's commits nor its changes include them.
+  expect((await remote.request("workspace.review", { id: workspace.id })).files).toEqual([]);
+  expect(git(workspace.cwd, "status", "--porcelain")).toBe("");
+  await expect(remote.request("workspace.copy", { id: workspace.id, cwd: repo, patterns: [] })).rejects.toThrow();
+});
+
+it("copies them for a plain folder too", async () => {
+  const plain = join(base, "plain");
+  await mkdir(plain);
+  await writeFile(join(plain, "a.txt"), "a");
+  await writeFile(join(plain, ".env"), "KEY=1");
+  const { workspace, omitted } = await copyWorkspace(local.workspaces, local.workspaces, plain, plain);
+  expect(omitted).toBe(1);
+  expect(await local.workspaces.leftOut(plain, [".env*"])).toMatchObject({ ignored: [], secrets: [".env"] });
+  expect((await local.workspaces.request("workspace.copy", { id: workspace.id, cwd: plain, patterns: [".env*"] })).copied).toEqual([".env"]);
+  expect(await read(workspace.cwd, ".env")).toBe("KEY=1");
+});
