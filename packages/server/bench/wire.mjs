@@ -331,10 +331,10 @@ const SCENARIOS = {
     about: "240 keys typed into a shell, 25 ms apart, each echoed",
     serve: () => terminalHost(),
     async run({ client, go }) {
-      const { id: terminal } = await client.request("terminal.open", { cols: 120, rows: 40 });
+      const terminal = await shell(client, { cols: 120, rows: 40 });
       let heard = () => undefined;
       let open = true;
-      const reading = (async () => { while (open) { const { data } = await client.request("terminal.read", { id: terminal }); if (data) heard(data); } })().catch(() => undefined);
+      const reading = (async () => { while (open) { const { data } = await terminal.read(); if (data) heard(data); } })().catch(() => undefined);
       await sleep(400);
       await go();
       const late = [];
@@ -342,12 +342,12 @@ const SCENARIOS = {
       for (const key of keys) {
         const at = performance.now();
         const echoed = new Promise((done) => { heard = done; });
-        await Promise.all([client.request("terminal.write", { id: terminal, data: key }), echoed]);
+        await Promise.all([terminal.write(key), echoed]);
         late.push(performance.now() - at);
         await sleep(Math.max(0, 25 - (performance.now() - at)));
       }
       open = false;
-      return { late, after: async () => { await client.request("terminal.close", { id: terminal }); await reading; } };
+      return { late, after: async () => { await terminal.close(); await reading; } };
     },
   },
 
@@ -355,15 +355,22 @@ const SCENARIOS = {
     about: "a command that prints 4 MB of coloured log into a terminal",
     serve: () => terminalHost(true),
     async run({ client, ready, go }) {
-      const { id: terminal } = await client.request("terminal.open", { cols: 160, rows: 50 });
-      await client.request("terminal.read", { id: terminal });
+      const terminal = await shell(client, { cols: 160, rows: 50 });
+      await terminal.read();
       await go();
       const begin = Date.now();
-      await client.request("terminal.write", { id: terminal, data: `cat ${ready}; echo bench-e""nd\n` });
-      for (let seen = ""; !seen.includes("bench-end");) seen = (seen + (await client.request("terminal.read", { id: terminal })).data).slice(-4096);
+      await terminal.write(`cat ${ready}; echo bench-e""nd\n`);
+      for (let seen = ""; !seen.includes("bench-end");) seen = (seen + (await terminal.read()).data).slice(-4096);
       const ms = Date.now() - begin;
-      return { ms, after: () => client.request("terminal.close", { id: terminal }) };
+      return { ms, after: () => terminal.close() };
     },
+  },
+
+  "terminal-far": {
+    about: "the same 4 MB on a computer 60 ms away",
+    delay: 30,
+    serve: () => terminalHost(true),
+    run: (context) => SCENARIOS["terminal-noise"].run(context),
   },
 
   "machine-status": {
@@ -415,6 +422,16 @@ async function open(client, sessionId) {
   const history = client.sessionHistory ? await client.sessionHistory(sessionId) : await client.request("session.history", { sessionId });
   if (!history.timeline?.items.length || history.messages.length < 300) throw new Error("history is not whole");
   await client.attach(sessionId, { afterSeq: history.seq, cursorOnly: true }).then((session) => session.detach());
+}
+
+/** As the desktop opens one: a client from before `openTerminal` asks for output again and again. */
+async function shell(client, size) {
+  if (client.openTerminal) return client.openTerminal(size);
+  const { id } = await client.request("terminal.open", size);
+  return {
+    read: () => client.request("terminal.read", { id }), write: (data) => client.request("terminal.write", { id, data }),
+    close: () => client.request("terminal.close", { id }),
+  };
 }
 
 function savedChat(kit) {
