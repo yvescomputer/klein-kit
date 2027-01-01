@@ -116,6 +116,21 @@ export const WS_SUBPROTOCOL = "klein-remote.v1";
 
 export const TOKEN_SUBPROTOCOL_PREFIX = "klein-token.";
 
+/**
+ * Binary messages from the server on {@link WS_PATH}, for clients that
+ * activated `"zstd"`: byte 0 is one of these, then comes the length of the
+ * text in UTF-8 bytes (u32, big endian), then the next piece of a zstd stream,
+ * flushed, that unpacks to exactly that text. The text is a frame like any
+ * other, and its place is where this message is. `start` begins a new stream;
+ * `end` is a byte by itself and lets go of the last one.
+ */
+export const WIDE_KIND = { end: 0, start: 1, next: 2 } as const;
+export const WIDE_HEADER = 5;
+/** The stream refers back to at most 2^22 bytes, which both sides keep in memory. */
+export const WIDE_WINDOW_LOG = 22;
+/** The longest text, in bytes: as much as `ws` accepts by default. */
+export const WIDE_MAX_TEXT = 100 * 1024 * 1024;
+
 /** Core error codes plus transport-level additions. */
 export type RemoteErrorCode =
   | KleinErrorCode
@@ -148,6 +163,8 @@ export type WireCapability =
   | "event-batch"
   | "compact-events"
   | "etag"
+  /** Long texts from the server come as {@link WIDE_KIND} binary messages. */
+  | "zstd"
   | "delta-attach"
   | "session-history"
   | "http-blobs"

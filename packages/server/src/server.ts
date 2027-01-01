@@ -83,6 +83,7 @@ import type { MachineOptions } from "./machine-monitor.js";
 import { MachineHost } from "./machine-host.js";
 import { BackgroundWorkflows } from "./machine-workflows.js";
 import type { WorkflowSubscriber } from "./workflow-host.js";
+import { WideSender, canCompressWide } from "./wide-compression.js";
 import { OpError, toWireError } from "./op-error.js";
 import { listDirectory, makeDirectory, MAX_REPO_PATHS, repoIdentities } from "./browse.js";
 import { handleMcpRequest } from "./mcp.js";
@@ -112,6 +113,7 @@ const SERVER_CAPABILITIES: readonly WireCapability[] = [
   "event-batch",
   "compact-events",
   "etag",
+  ...(canCompressWide ? ["zstd" as const] : []),
   "delta-attach",
   "http-blobs",
   "linked-files",
@@ -360,6 +362,8 @@ interface ClientConn {
   /** The handoffs this socket was last told about, as JSON. */
   lastHandoffs: string | undefined;
   socket: WebSocket;
+  /** Everything said to this client goes through here, or it could overtake. */
+  wide: WideSender;
   /** The address it connected to, so dropping that address can drop it too. */
   host: string | undefined;
   alive: boolean;
@@ -417,7 +421,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
   const heartbeatMs = options.heartbeatMs ?? 15_000;
   const remote = options.tls && options.remoteControl ? new RemoteSockets(options.remoteControl, log, heartbeatMs) : undefined;
   const activatable = (capability: string): capability is WireCapability =>
-    SERVER_CAPABILITY_SET.has(capability) || (remote !== undefined && capability === "remote-control");
+    (SERVER_CAPABILITY_SET.has(capability) && (capability !== "zstd" || options.compression !== false)) || (remote !== undefined && capability === "remote-control");
 
   const hosts = new Map<string, SessionHost>();
   /**
@@ -531,7 +535,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       if (conn.lastSessionsEtag === etag) continue;
       conn.lastSessionsEtag = etag;
       serialized ??= `{"t":"sessions","sessions":${sessionsJson},"etag":${JSON.stringify(etag)}}`;
-      conn.socket.send(serialized);
+      conn.wide.send(serialized);
     }
   };
 
@@ -578,7 +582,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       if (conn.lastProjectsEtag === etag) continue;
       conn.lastProjectsEtag = etag;
       serialized ??= `{"t":"projects","projects":${projectsJson},"etag":${JSON.stringify(etag)}}`;
-      conn.socket.send(serialized);
+      conn.wide.send(serialized);
     }
   };
 
@@ -597,7 +601,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
     const handoffs = JSON.stringify(remote.handoffs());
     if (conn.lastHandoffs === handoffs) return;
     conn.lastHandoffs = handoffs;
-    conn.socket.send(`{"t":"remote.handoffs","handoffs":${handoffs}}`);
+    conn.wide.send(`{"t":"remote.handoffs","handoffs":${handoffs}}`);
   };
   const unsubscribeHandoffs = remote && options.remoteControl?.onHandoffs(() => {
     for (const conn of conns) pushHandoffs(conn);
@@ -1202,7 +1206,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
   };
 
   const sendFrame = (conn: ClientConn, frame: unknown): void => {
-    if (conn.socket.readyState === WebSocket.OPEN) conn.socket.send(JSON.stringify(frame));
+    if (conn.socket.readyState === WebSocket.OPEN) conn.wide.send(JSON.stringify(frame));
   };
 
   /**
@@ -1355,7 +1359,10 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
         compact: conn.capabilities.has("compact-events"),
         ...(params.batchWindowMs !== undefined ? { windowMs: params.batchWindowMs } : {}),
       });
-      afterReply.push(() => pushHandoffs(conn));
+      afterReply.push(() => {
+        conn.wide.enabled = conn.capabilities.has("zstd");
+        pushHandoffs(conn);
+      });
       return { capabilities: [...conn.capabilities] };
     },
     detect: async (_conn, params) => ({
@@ -2026,7 +2033,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
         response = { t: "res", id: frame.id, ok: false, error: toWireError(error) };
       }
     }
-    if (conn.socket.readyState === WebSocket.OPEN) conn.socket.send(JSON.stringify(response));
+    if (conn.socket.readyState === WebSocket.OPEN) conn.wide.send(JSON.stringify(response));
     // Release frames held by attach subscriptions only after a successful reply
     // is on the wire, so events for a session/workflow never precede the
     // response that attached it or leak after a failed handler.
@@ -2359,6 +2366,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       remote: remote?.connect(address, readOnly),
       lastHandoffs: undefined,
       socket,
+      wide: new WideSender(socket),
       host: req.socket.localAddress?.replace(/^::ffff:/, ""),
       alive: true,
       bytesRead: 0,
@@ -2402,14 +2410,15 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       maxUploadBytes: currentUploadLimit(),
       ...(threadActions.length > 0 ? { threadActions: [...threadActions] } : {}),
       capabilities: [
-        ...SERVER_CAPABILITIES,
+        ...SERVER_CAPABILITIES.filter(activatable),
         ...(computerHost ? ["paired-computer" as const] : []),
         ...(remote ? ["remote-control" as const] : []),
         ...(options.sessionSource?.history ? ["session-history" as const] : []),
       ],
       ...(conn.capabilities.size > 0 ? { activeCapabilities: [...conn.capabilities] } : {}),
     };
-    socket.send(JSON.stringify(hello));
+    conn.wide.send(JSON.stringify(hello));
+    conn.wide.enabled = conn.capabilities.has("zstd");
     pushHandoffs(conn);
 
     socket.on("pong", () => {
@@ -2425,6 +2434,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       conn.computer.close();
       conn.remote?.close();
       conn.batcher.dispose();
+      conn.wide.close();
       // Detaching arms each session's idle reaper once nobody is left.
       for (const { host, subscriber } of conn.subscriptions.values()) {
         host.detach(subscriber);
@@ -2445,7 +2455,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       machine.terminals.closeAll(conn);
       conn.computer.close();
       conn.remote?.close();
-      conn.socket.close(code, reason);
+      conn.wide.afterwards(() => conn.socket.close(code, reason));
       const force = setTimeout(() => conn.socket.terminate(), 1000);
       force.unref?.();
       conn.socket.once("close", () => clearTimeout(force));

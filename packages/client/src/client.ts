@@ -38,6 +38,7 @@ import type {
 import { RemoteError, connectionLost, describeSocketFailure, reconstructError } from "./errors.js";
 import { connectRemoteScreen } from "./remote-screen.js";
 import type { RemoteScreen } from "./remote-screen.js";
+import { WideReceiver, canReadWide } from "./wide-compression.js";
 import { RemoteAgentSession } from "./session.js";
 import type { SessionRpc } from "./session.js";
 import { normalizeServerUrl } from "./url.js";
@@ -335,6 +336,8 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   #maxUploadBytes: number | undefined;
   #serverCapabilities = new Set<WireCapability>();
   #activeCapabilities = new Set<WireCapability>();
+  /** A server sent something "zstd" can't read: do without from then on. */
+  #wideFailed = false;
   #etagCache = new Map<string, { etag: string; value: unknown }>();
 
   #nextId = 1;
@@ -368,6 +371,13 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     this.#factory = options.webSocket ?? defaultFactory;
   }
 
+  /** What to ask servers for. */
+  get #wanted(): readonly WireCapability[] {
+    return canReadWide && !this.#wideFailed && this.#options.compression !== false
+      ? [...CLIENT_WIRE_CAPABILITIES, "zstd"]
+      : CLIENT_WIRE_CAPABILITIES;
+  }
+
   #init(): WebSocketInit {
     const token = this.#options.token;
     const perMessageDeflate = this.#options.compression === false ? false : { threshold: 2048 };
@@ -375,7 +385,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     if (token !== undefined) headers.authorization = `Bearer ${token}`;
     // 0-RTT capability activation on upgrade (zero extra RTT on modern servers).
     if (this.#options.batchWindowMs !== false) {
-      headers[CAPABILITIES_HEADER] = CLIENT_WIRE_CAPABILITIES.join(",");
+      headers[CAPABILITIES_HEADER] = this.#wanted.join(",");
       if (typeof this.#options.batchWindowMs === "number") {
         headers[BATCH_WINDOW_HEADER] = String(this.#options.batchWindowMs);
       }
@@ -633,10 +643,24 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
       // Eliminate Nagle delay (40-200ms) on unpinned ws sockets too; wait for hello before trusting it.
       tuneSocket();
     });
-    socket.addEventListener("message", (event) => {
+    const binary = socket as { binaryType?: string };
+    if (binary.binaryType === "blob") binary.binaryType = "arraybuffer";
+    const wide = new WideReceiver((text) => receive(text), () => {
+      if (this.#generation !== generation) return;
+      this.#wideFailed = true;
+      this.#dropSocket("the server sent something unreadable");
+    });
+    socket.addEventListener("message", ({ data }) => {
       if (this.#generation !== generation) return;
       this.#lastInboundAt = Date.now();
-      const text = typeof event.data === "string" ? event.data : String(event.data);
+      // Without "zstd" a server has nothing binary to say, and some factories hand texts over as bytes.
+      const compressed = typeof data !== "string" && this.#activeCapabilities.has("zstd");
+      if (compressed && data instanceof ArrayBuffer) wide.receive(new Uint8Array(data));
+      else if (compressed && data instanceof Uint8Array) wide.receive(data);
+      else wide.receive(typeof data === "string" ? data : String(data));
+    });
+    const receive = (text: string): void => {
+      if (this.#generation !== generation) return;
       let frame: ServerFrame;
       try {
         frame = JSON.parse(text) as ServerFrame;
@@ -679,8 +703,10 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
         return;
       }
       this.#onFrame(frame);
-    });
-    socket.addEventListener("close", (event) => {
+    };
+    // What came before the close is still delivered before it.
+    socket.addEventListener("close", (event) => wide.afterwards(() => {
+      wide.close();
       if (this.#generation !== generation) return;
       clearTimeout(helloTimer);
       if (event.code === CLOSE_UNAUTHORIZED) {
@@ -702,7 +728,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
       }
       fail(failure);
       this.#handleDisconnect(failure.message);
-    });
+    }));
     socket.addEventListener("error", (event) => {
       // `ws` says what went wrong here (refused, DNS, certificate, HTTP
       // status); the close event that follows only carries 1006. Browser
@@ -738,7 +764,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
    */
   #negotiateCapabilities(): void {
     if (this.#serverCapabilities.size === 0 || this.#options.batchWindowMs === false) return;
-    const requested = CLIENT_WIRE_CAPABILITIES.filter((cap) => this.#serverCapabilities.has(cap));
+    const requested = this.#wanted.filter((cap) => this.#serverCapabilities.has(cap));
     if (requested.length === 0) return;
     // Already activated at 0-RTT via X-Klein-Capabilities upgrade header: skip client.hello.
     if (requested.every((cap) => this.#activeCapabilities.has(cap))) return;
@@ -751,7 +777,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     this.#send(
       "client.hello",
       params,
-      () => undefined,
+      (reply: OpResult<"client.hello">) => { this.#activeCapabilities = new Set(reply.capabilities); },
       () => undefined,
     );
   }
