@@ -383,6 +383,39 @@ describe("OpenCode protocol translation", () => {
     ]);
   });
 
+  it("emits only new bytes when rolling tool output drops earlier lines and frees completed output", () => {
+    const state = createOpencodeTranslatorState(rootSessionId);
+    const update = (toolState: Record<string, unknown>) =>
+      translateOpencodeEvent(
+        event("message.part.updated", {
+          part: { id: "prt_tail", type: "tool", callID: "tail_1", tool: "bash", state: toolState },
+        }),
+        state,
+      ).events;
+
+    const TAIL = 4_096;
+    let buf = "";
+    let emitted = "";
+    let expected = "";
+    for (let i = 0; i < 60; i++) {
+      const line = `step-${String(i).padStart(4, "0")} ${"z".repeat(180)}\n`;
+      expected += line;
+      buf += line;
+      if (buf.length > TAIL) buf = buf.slice(buf.length - TAIL);
+      for (const ev of update({ status: "running", input: { command: "test" }, metadata: { output: buf } })) {
+        if (ev.type === "tool.output") emitted += ev.chunk;
+      }
+    }
+    const trailing = "all passed\n";
+    const finalBuf = (buf + trailing).slice(-TAIL);
+    expected += trailing;
+    for (const ev of update({ status: "completed", input: { command: "test" }, output: finalBuf })) {
+      if (ev.type === "tool.output") emitted += ev.chunk;
+    }
+    expect(emitted).toBe(expected);
+    expect(state.toolOutputs.has("tail_1")).toBe(false);
+  });
+
   it("maps permission requests with the native payload intact", () => {
     const state = createOpencodeTranslatorState(rootSessionId);
     const raw = event("permission.asked", {

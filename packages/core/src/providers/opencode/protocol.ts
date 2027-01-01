@@ -664,6 +664,7 @@ function translateToolPart(
     started();
     const output = stringValue(toolState["output"]);
     const chunk = output === undefined ? undefined : newOutputChunk(callId, output, translatorState);
+    translatorState.toolOutputs.delete(callId);
     if (chunk !== undefined) events.push({ type: "tool.output", toolId: callId, chunk, raw });
     events.push({ type: "tool.completed", toolId: callId, outcome: "success", result: toolState, raw });
 
@@ -679,8 +680,10 @@ function translateToolPart(
     started();
     // The error is all a failed tool has to say; it follows whatever output streamed.
     const error = stringValue(toolState["error"]);
+    const hadOutput = Boolean(translatorState.toolOutputs.get(callId));
+    translatorState.toolOutputs.delete(callId);
     if (error) {
-      const chunk = translatorState.toolOutputs.get(callId) ? `\n${error}` : error;
+      const chunk = hadOutput ? `\n${error}` : error;
       events.push({ type: "tool.output", toolId: callId, chunk, raw });
     }
     events.push({ type: "tool.completed", toolId: callId, outcome: "error", result: toolState, raw });
@@ -698,8 +701,56 @@ function newOutputChunk(
   const hadPrevious = state.toolOutputs.has(callId);
   const previous = state.toolOutputs.get(callId) ?? "";
   state.toolOutputs.set(callId, output);
-  if (hadPrevious && output === previous) return undefined;
-  return output.startsWith(previous) ? output.slice(previous.length) : output;
+  if (!hadPrevious) return output;
+  const chunk = rollingTailDelta(previous, output);
+  return chunk.length > 0 ? chunk : undefined;
+}
+
+/**
+ * Extract only the newly appended suffix when a tool reports a rolling tail
+ * window of its output. Fast-paths pure growth and anchored tail shifts, then
+ * falls back to O(N) KMP suffix-prefix matching so repetitive output stays linear.
+ */
+function rollingTailDelta(previous: string, next: string): string {
+  if (previous.length === 0) return next;
+  if (next === previous) return "";
+  if (next.startsWith(previous)) return next.slice(previous.length);
+
+  const anchorLen = Math.min(64, next.length);
+  if (anchorLen >= 16) {
+    const pos = previous.indexOf(next.slice(0, anchorLen), 1);
+    if (pos > 0) {
+      const overlap = previous.length - pos;
+      if (overlap <= next.length && next.startsWith(previous.slice(pos))) {
+        return next.slice(overlap);
+      }
+    }
+  }
+
+  const maxOverlap = Math.min(previous.length, next.length);
+  if (maxOverlap < 2) return next;
+
+  const lps = new Int32Array(maxOverlap);
+  let k = 0;
+  for (let i = 1; i < maxOverlap; i += 1) {
+    const ch = next.charCodeAt(i);
+    while (k > 0 && next.charCodeAt(k) !== ch) k = lps[k - 1]!;
+    if (next.charCodeAt(k) === ch) k += 1;
+    lps[i] = k;
+  }
+
+  let matched = 0;
+  for (let i = previous.length - maxOverlap; i < previous.length; i += 1) {
+    const ch = previous.charCodeAt(i);
+    while (matched > 0 && (matched === maxOverlap || next.charCodeAt(matched) !== ch)) {
+      matched = lps[matched - 1]!;
+    }
+    if (next.charCodeAt(matched) === ch) matched += 1;
+  }
+
+  const lineAligned = matched >= 4 && previous.length > matched && previous.charCodeAt(previous.length - matched - 1) === 10;
+  const significant = matched >= 16 || lineAligned || (matched >= 2 && matched * 2 >= maxOverlap);
+  return significant ? next.slice(matched) : next;
 }
 
 function translateMessageInfo(

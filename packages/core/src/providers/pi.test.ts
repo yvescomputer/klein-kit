@@ -304,6 +304,72 @@ describe("Pi native event translation", () => {
     );
   });
 
+  it("emits only new bytes when rolling tail output drops earlier lines", () => {
+    const state = createPiTranslationState();
+    events({ type: "tool_execution_start", toolCallId: "bash_1", toolName: "bash", args: { command: "build" } }, state);
+
+    const TAIL = 4_096;
+    let buf = "";
+    let emitted = "";
+    let expected = "";
+    for (let i = 0; i < 60; i++) {
+      const line = `step-${String(i).padStart(4, "0")} ${"a".repeat(180)}\n`;
+      expected += line;
+      buf += line;
+      if (buf.length > TAIL) buf = buf.slice(buf.length - TAIL);
+      for (const ev of events({
+        type: "tool_execution_update",
+        toolCallId: "bash_1",
+        partialResult: { content: [{ type: "text", text: buf }] },
+      }, state)) {
+        if (ev.type === "tool.output") emitted += ev.chunk;
+      }
+    }
+    // Identical repeat emits no duplicate output.
+    expect(events({
+      type: "tool_execution_update",
+      toolCallId: "bash_1",
+      partialResult: { content: [{ type: "text", text: buf }] },
+    }, state).filter((ev) => ev.type === "tool.output")).toEqual([]);
+
+    // Final result with rolling tail + one extra trailing line emits only that trailing line.
+    const trailing = "done!\n";
+    const finalBuf = (buf + trailing).slice(-TAIL);
+    expected += trailing;
+    for (const ev of events({
+      type: "tool_execution_end",
+      toolCallId: "bash_1",
+      toolName: "bash",
+      result: { content: [{ type: "text", text: finalBuf }] },
+      isError: false,
+    }, state)) {
+      if (ev.type === "tool.output") emitted += ev.chunk;
+    }
+    expect(emitted).toBe(expected);
+  });
+
+  it("handles repetitive rolling tails and unrelated replacements without dropping characters", () => {
+    const state = createPiTranslationState();
+    events({ type: "tool_execution_start", toolCallId: "rep", toolName: "bash", args: {} }, state);
+    const base = `${"a".repeat(120)}b`;
+    const next = `${"a".repeat(100)}bcde`;
+    events({ type: "tool_execution_update", toolCallId: "rep", partialResult: { content: [{ type: "text", text: base }] } }, state);
+    expect(events({
+      type: "tool_execution_update",
+      toolCallId: "rep",
+      partialResult: { content: [{ type: "text", text: next }] },
+    }, state)).toContainEqual(expect.objectContaining({ type: "tool.output", toolId: "rep", chunk: "cde" }));
+
+    // Unrelated short replacement with 1-char boundary coincidence must not drop 'o'.
+    events({ type: "tool_execution_start", toolCallId: "swap", toolName: "bash", args: {} }, state);
+    events({ type: "tool_execution_update", toolCallId: "swap", partialResult: { content: [{ type: "text", text: "hello" }] } }, state);
+    expect(events({
+      type: "tool_execution_update",
+      toolCallId: "swap",
+      partialResult: { content: [{ type: "text", text: "orange" }] },
+    }, state)).toContainEqual(expect.objectContaining({ type: "tool.output", toolId: "swap", chunk: "orange" }));
+  });
+
   it("maps session and per-message token usage plus dollar cost", () => {
     const state = createPiTranslationState();
     expect(events({

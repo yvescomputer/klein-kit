@@ -383,9 +383,11 @@ function translateToolUpdate(raw: PiRecord, state: PiTranslationState): PiTransl
   if (!id) return [unknown(raw, "tool_execution_update")];
   const accumulated = textFromToolResult(raw["partialResult"]);
   if (accumulated === undefined) return [unknown(raw, "tool_execution_update")];
+  const hadPrevious = state.toolOutput.has(id);
   const previous = state.toolOutput.get(id) ?? "";
-  const chunk = accumulated.startsWith(previous) ? accumulated.slice(previous.length) : accumulated;
   state.toolOutput.set(id, accumulated);
+  const chunk = hadPrevious ? rollingTailDelta(previous, accumulated) : accumulated;
+  if (hadPrevious && chunk.length === 0) return [];
   return [event({ type: "tool.output", toolId: id, chunk, raw })];
 }
 
@@ -397,16 +399,20 @@ function translateToolEnd(raw: PiRecord, state: PiTranslationState): PiTranslati
   const result = raw["result"];
   const translations: PiTranslation[] = [];
   const finalOutput = textFromToolResult(result);
+  const hadPrevious = state.toolOutput.has(id);
   const previous = state.toolOutput.get(id) ?? "";
-  if (finalOutput !== undefined && finalOutput !== previous) {
-    translations.push(
-      event({
-        type: "tool.output",
-        toolId: id,
-        chunk: finalOutput.startsWith(previous) ? finalOutput.slice(previous.length) : finalOutput,
-        raw,
-      }),
-    );
+  if (finalOutput !== undefined) {
+    const chunk = hadPrevious ? rollingTailDelta(previous, finalOutput) : finalOutput;
+    if (chunk.length > 0) {
+      translations.push(
+        event({
+          type: "tool.output",
+          toolId: id,
+          chunk,
+          raw,
+        }),
+      );
+    }
   }
   state.toolOutput.delete(id);
   state.toolCalls.delete(id);
@@ -653,4 +659,53 @@ function numberValue(value: unknown): number | undefined {
 
 function booleanValue(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
+}
+
+/**
+ * Extract only the newly appended suffix when a tool reports a rolling tail
+ * window of its output. Fast-paths pure growth and anchored tail shifts, then
+ * falls back to O(N) KMP suffix-prefix matching so repetitive output never goes
+ * quadratic. Self-contained so `dist/providers/pi/*.js` stays unpackable alone.
+ */
+function rollingTailDelta(previous: string, next: string): string {
+  if (previous.length === 0) return next;
+  if (next === previous) return "";
+  if (next.startsWith(previous)) return next.slice(previous.length);
+
+  // Fast path: anchored rolling-tail match (first hit at >= 1 is longest).
+  const anchorLen = Math.min(64, next.length);
+  if (anchorLen >= 16) {
+    const pos = previous.indexOf(next.slice(0, anchorLen), 1);
+    if (pos > 0) {
+      const overlap = previous.length - pos;
+      if (overlap <= next.length && next.startsWith(previous.slice(pos))) {
+        return next.slice(overlap);
+      }
+    }
+  }
+
+  const maxOverlap = Math.min(previous.length, next.length);
+  if (maxOverlap < 2) return next;
+
+  const lps = new Int32Array(maxOverlap);
+  let k = 0;
+  for (let i = 1; i < maxOverlap; i += 1) {
+    const ch = next.charCodeAt(i);
+    while (k > 0 && next.charCodeAt(k) !== ch) k = lps[k - 1]!;
+    if (next.charCodeAt(k) === ch) k += 1;
+    lps[i] = k;
+  }
+
+  let matched = 0;
+  for (let i = previous.length - maxOverlap; i < previous.length; i += 1) {
+    const ch = previous.charCodeAt(i);
+    while (matched > 0 && (matched === maxOverlap || next.charCodeAt(matched) !== ch)) {
+      matched = lps[matched - 1]!;
+    }
+    if (next.charCodeAt(matched) === ch) matched += 1;
+  }
+
+  const lineAligned = matched >= 4 && previous.length > matched && previous.charCodeAt(previous.length - matched - 1) === 10;
+  const significant = matched >= 16 || lineAligned || (matched >= 2 && matched * 2 >= maxOverlap);
+  return significant ? next.slice(matched) : next;
 }
