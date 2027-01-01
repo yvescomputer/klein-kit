@@ -59,7 +59,7 @@ import type {
   OpParams,
   OpResult,
   PairExchangeResult,
-  RequestFrame,
+  ClientFrame,
   ResponseFrame,
   ServerSettings,
   ServerSettingsPatch,
@@ -84,6 +84,7 @@ import { MachineHost } from "./machine-host.js";
 import { BackgroundWorkflows } from "./machine-workflows.js";
 import type { WorkflowSubscriber } from "./workflow-host.js";
 import { WideSender, canCompressWide } from "./wide-compression.js";
+import { HistoryVersions } from "./history-versions.js";
 import { OpError, toWireError } from "./op-error.js";
 import { listDirectory, makeDirectory, MAX_REPO_PATHS, repoIdentities } from "./browse.js";
 import { handleMcpRequest } from "./mcp.js";
@@ -104,12 +105,14 @@ import {
   sanitizeWorkflow,
 } from "./policy.js";
 import type { SafeSessionOptions, SessionPolicy } from "./policy.js";
+import { SessionLists } from "./session-list.js";
 
 const SERVER_VERSION = "1.4.0";
 /** Wire extensions advertised in HelloFrame.capabilities and activatable via client.hello or 0-RTT headers. */
 const SERVER_CAPABILITIES: readonly WireCapability[] = [
   "machines",
   "terminal",
+  "terminal-stream",
   "event-batch",
   "compact-events",
   "etag",
@@ -118,6 +121,7 @@ const SERVER_CAPABILITIES: readonly WireCapability[] = [
   "http-blobs",
   "linked-files",
   "push-sync",
+  "session-list-changes",
   "create-with-prompt",
   "warm-session",
   "steer-join",
@@ -512,6 +516,8 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
     return [...ended, ...stopped];
   };
 
+  const sessionLists = new SessionLists();
+
   const broadcastSessions = (): void => {
     sessionsPushMicrotask = false;
     if (sessionsPushTimer !== undefined) {
@@ -526,17 +532,27 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       }
     }
     if (!hasSubscriber) return;
-    const sessions = listAllSessions(true);
-    const sessionsJson = JSON.stringify(sessions);
-    const etag = etagOf(sessionsJson);
+    const list = sessionLists.version(listAllSessions(true));
+    const { etag } = list;
     let serialized: string | undefined;
+    /** By the list a client has. Nearly always they all have the same. */
+    const changed = new Map<string, string | undefined>();
     for (const conn of conns) {
       if (conn.closed || !conn.capabilities.has("push-sync") || conn.socket.readyState !== WebSocket.OPEN) continue;
-      if (conn.lastSessionsEtag === etag) continue;
+      const base = conn.lastSessionsEtag;
+      if (base === etag) continue;
       conn.lastSessionsEtag = etag;
-      serialized ??= `{"t":"sessions","sessions":${sessionsJson},"etag":${JSON.stringify(etag)}}`;
-      conn.wide.send(serialized);
+      let frame: string | undefined;
+      if (conn.capabilities.has("session-list-changes")) {
+        if (base !== undefined && !changed.has(base)) {
+          const changes = sessionLists.changes(base, list);
+          changed.set(base, changes && JSON.stringify({ t: "sessions.changed", changes, etag }));
+        }
+        frame = base !== undefined ? changed.get(base) : undefined;
+      }
+      conn.wide.send(frame ?? (serialized ??= `{"t":"sessions","sessions":${list.json},"etag":${JSON.stringify(etag)}}`));
     }
+    sessionLists.keep(list);
   };
 
   const notifySessionsChanged = (urgent = false): void => {
@@ -1205,6 +1221,8 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
     };
   };
 
+  const historyVersions = new HistoryVersions();
+
   const sendFrame = (conn: ClientConn, frame: unknown): void => {
     if (conn.socket.readyState === WebSocket.OPEN) conn.wide.send(JSON.stringify(frame));
   };
@@ -1318,7 +1336,12 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
     "command.list": () => machine.requireCompute().jobs.list(),
     "command.cancel": (_conn, params) => machine.requireCompute().jobs.cancel(params?.id),
     "command.artifact": (_conn, params) => machine.requireCompute().jobs.artifact(params?.id, params?.name),
-    "terminal.open": (conn, params) => machine.terminals.open(conn, params),
+    "terminal.open": async (conn, params, afterReply) => {
+      const opened = await machine.terminals.open(conn, params);
+      const { stream } = opened;
+      if (stream !== undefined) afterReply.push(() => machine.terminals.start(conn, stream, (frame) => sendFrame(conn, frame)));
+      return opened;
+    },
     "terminal.read": (conn, params) => machine.terminals.read(conn, params),
     "terminal.write": (conn, params) => machine.terminals.write(conn, params),
     "terminal.resize": (conn, params) => machine.terminals.resize(conn, params),
@@ -1505,11 +1528,12 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       }).catch(() => false);
       return { warmed: warmed === true };
     },
-    "session.history": (_conn, params) => {
+    "session.history": async (_conn, params) => {
       if (typeof params?.sessionId !== "string" || !options.sessionSource?.history) {
         throw new OpError("BAD_REQUEST", "session.history requires a desktop session id");
       }
-      return options.sessionSource.history(params.sessionId);
+      const history = await options.sessionSource.history(params.sessionId);
+      return typeof params.ifNoneMatch === "string" ? historyVersions.answer(params.sessionId, history, params.ifNoneMatch) : history;
     },
     "session.attach": (conn, params, afterReply) => {
       if (typeof params?.sessionId !== "string") throw new OpError("BAD_REQUEST", "session.attach requires sessionId");
@@ -1583,11 +1607,26 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       }
       return {};
     },
-    "session.list": (conn, params) => {
+    "session.list": (conn, params, afterReply) => {
       const sessions = listAllSessions(params?.stopped === true);
+      // Pushes are about the list with the stopped ones, so only that one counts as what the client has.
+      if (conn.capabilities.has("session-list-changes") && params?.stopped === true && typeof params.ifNoneMatch === "string") {
+        const list = sessionLists.version(sessions);
+        const { etag } = list;
+        const had = conn.lastSessionsEtag;
+        const changes = params.ifNoneMatch === etag ? undefined : sessionLists.changes(params.ifNoneMatch, list);
+        sessionLists.keep(list);
+        afterReply.push(() => {
+          // A push that overtook this reply was newer than it.
+          if (conn.lastSessionsEtag !== had) notifySessionsChanged();
+          conn.lastSessionsEtag = etag;
+        });
+        if (params.ifNoneMatch === etag) return { sessions: [], etag, notModified: true };
+        return changes ? { sessions: [], etag, changes } : { sessions, etag };
+      }
       if (!wantEtag(conn, params)) return { sessions };
       const etag = etagOf(sessions);
-      conn.lastSessionsEtag = etag;
+      if (!conn.capabilities.has("session-list-changes")) conn.lastSessionsEtag = etag;
       if (etagMatches(params?.ifNoneMatch, etag)) return { sessions: [], etag, notModified: true };
       return { sessions, etag };
     },
@@ -2003,11 +2042,15 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
   };
 
   const dispatch = async (conn: ClientConn, raw: string): Promise<void> => {
-    let frame: RequestFrame;
+    let frame: ClientFrame;
     try {
-      frame = JSON.parse(raw) as RequestFrame;
+      frame = JSON.parse(raw) as ClientFrame;
     } catch {
       return; // Not JSON; nothing to reply to.
+    }
+    if (frame?.t === "term") {
+      machine.terminals.heard(conn, frame);
+      return;
     }
     if (frame?.t !== "req" || typeof frame.id !== "number") return;
 
@@ -2413,7 +2456,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
         ...SERVER_CAPABILITIES.filter(activatable),
         ...(computerHost ? ["paired-computer" as const] : []),
         ...(remote ? ["remote-control" as const] : []),
-        ...(options.sessionSource?.history ? ["session-history" as const] : []),
+        ...(options.sessionSource?.history ? ["session-history" as const, "history-changes" as const] : []),
       ],
       ...(conn.capabilities.size > 0 ? { activeCapabilities: [...conn.capabilities] } : {}),
     };

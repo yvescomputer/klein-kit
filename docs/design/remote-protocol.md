@@ -18,6 +18,35 @@ The 0.3 packages still use protocol version 1. This document covers the original
 - [Screen control](../../packages/protocol/src/remote.ts) uses a separate media socket on hosts that enable it.
 - [Pairing codes](../../packages/protocol/src/pair-code.ts) let a client exchange a short-lived code for credentials.
 
+### Streamed terminals
+
+A server with `terminal-stream` takes `stream: true` in `terminal.open` and answers with a number, `stream`, that stands for the terminal on this socket. From then on neither side asks or confirms:
+
+```json
+{ "t": "term", "n": 3, "data": "ls\r" }                  client → server, what was typed
+{ "t": "term", "n": 3, "data": "ls\r\n" }               server → client, output
+{ "t": "term", "n": 3, "used": 9120 }                    client → server, how much output it used since it last said so
+{ "t": "term", "n": 3, "data": "", "exitCode": 0 }       server → client, the last one; or "error"
+```
+
+The server keeps at most 256 K characters on their way or unused, and stops reading from the shell when its own buffer is full too. A client says what it used at least every 8 K characters, and something at least every 15 seconds: the server closes a terminal it heard nothing of for 45. Resizing and closing are requests as before. Without `stream`, output is read with `terminal.read`.
+
+### Opening a saved chat again
+
+`session.history` returns a desktop's saved conversation. With `history-changes` a client can name the one it has: `{ sessionId, ifNoneMatch }`, `""` for none. The answer then has an `etag`, and if the server still knows which rows that history had, `changes` in place of the rows:
+
+```json
+{ "seq": 812, "messages": [], "etag": "…", "changes": { "base": "…",
+  "messages": [{ "keep": [0, 300] }, { "add": [{ "role": "user", "text": "…" }] }],
+  "timeline": { "userOffset": 0, "items": [{ "keep": [0, 40] }, { "keep": [44, 1306] }, { "add": [{ }] }] } } }
+```
+
+Each list is put together from front to back: `keep` takes so many rows from an index of the client's list, `add` brings new ones. The server remembers hashes of the rows, not the rows, for 50,000 rows over all chats.
+
+### What changed in the session list
+
+With `push-sync` the server pushes the whole session list whenever something in it changes. A client that also activates `session-list-changes` gets `{ "t": "sessions.changed", "changes", "etag" }` instead, as long as the server knows which list the client has: the last one pushed, or the one named by `ifNoneMatch` in `session.list` with `stopped: true`. `changes.base` is that list's etag. A client that holds another list drops the frame and asks for `session.list`. The server remembers the last eight lists; for an older one, or when the order changed, it sends everything.
+
 ## Transport
 
 The session socket carries JSON text frames.

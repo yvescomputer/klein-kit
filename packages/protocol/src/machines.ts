@@ -100,10 +100,40 @@ export interface TerminalSize {
   rows: number;
 }
 
+/**
+ * Output of a terminal opened with `stream`, as it comes. The server sends no
+ * more than {@link TERMINAL_WINDOW} characters ahead of what the client said
+ * it used. `exitCode` or `error` is the last thing it says about it.
+ */
+export interface TerminalOutputFrame {
+  t: "term";
+  /** What `terminal.open` answered as `stream`. */
+  n: number;
+  data: string;
+  exitCode?: number;
+  error?: string;
+}
+
+/** From the client, without a reply: what was typed, and how much output it used since it last said so. */
+export interface TerminalInputFrame {
+  t: "term";
+  n: number;
+  data?: string;
+  used?: number;
+}
+
+/** UTF-16 units of output that may be on their way or unread. */
+export const TERMINAL_WINDOW = 256 * 1024;
+/** A client says what it used at least this often, in UTF-16 units: with less unsaid the server never waits for it. */
+export const TERMINAL_USED_EVERY = 8 * 1024;
+/** A server closes a stream it hasn't heard of for three times this long, ms. Anything sent about it counts. */
+export const TERMINAL_ALIVE_MS = 15_000;
+
 /** A shell belongs to the authenticated socket that opened it. Reads wait for
  * output, giving the renderer control over how fast it consumes the stream. */
 export interface TerminalOps {
-  "terminal.open": { params: TerminalSize & { cwd?: string }; result: { id: string; shell: string; cwd: string } };
+  /** `stream` (with the `terminal-stream` capability): output arrives as {@link TerminalOutputFrame} and isn't read. */
+  "terminal.open": { params: TerminalSize & { cwd?: string; stream?: boolean }; result: { id: string; shell: string; cwd: string; stream?: number } };
   "terminal.read": { params: { id: string }; result: { data: string; exitCode?: number } };
   "terminal.write": { params: { id: string; data: string }; result: {} };
   "terminal.resize": { params: TerminalSize & { id: string }; result: {} };
