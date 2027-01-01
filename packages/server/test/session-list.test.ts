@@ -79,7 +79,7 @@ describe("the session list over the wire", () => {
       list: () => sessions, get: () => undefined, open: async () => { throw new Error("no"); }, create: async () => { throw new Error("no"); },
       onChange: (listener: (urgent?: boolean) => void) => { listeners.add(listener); return () => listeners.delete(listener); },
     } as unknown as SessionSource;
-    const server = await startServer({ port: 0, heartbeatMs: 0, sessionSource });
+    const server = await startServer({ port: 0, heartbeatMs: 0, compression: false, sessionSource });
     cleanups.push(() => server.close());
     return {
       server,
