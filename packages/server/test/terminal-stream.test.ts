@@ -104,8 +104,9 @@ describe.skipIf(process.platform === "win32")("streamed terminals", () => {
   it("holds a flood back until it is read, then delivers all of it in order", async () => {
     await launch();
     const terminal = await client.openTerminal(size);
-    await terminal.write("stty -echo; echo rea''dy\n");
-    await until(terminal, /ready\r\n.*[$#] $/s);
+    // macOS can turn a newline into "\r\r\n" when it has to wait: no "\r" at all then.
+    await terminal.write("stty -echo -opost; echo rea''dy\n");
+    await until(terminal, /ready\n.*[$#] $/s);
     got.length = 0;
     await terminal.write("i=0; while [ $i -lt 60000 ]; do echo \"🖥️ line $i\"; i=$((i+1)); done; exit\n");
     await new Promise((done) => setTimeout(done, 1_000));
@@ -119,7 +120,7 @@ describe.skipIf(process.platform === "win32")("streamed terminals", () => {
       text += data;
       if (exitCode !== undefined) break;
     }
-    const lines = text.split("\r\n").filter((line) => line.includes("line"));
+    const lines = text.split("\n").filter((line) => line.includes("line"));
     expect(lines).toEqual(Array.from({ length: 60_000 }, (_, n) => `🖥️ line ${n}`));
   }, 20_000);
 
