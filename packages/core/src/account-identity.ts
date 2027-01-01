@@ -1,0 +1,100 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { accountEnvironment, GEMINI_DIR, providerAccounts, updateProviderAccount, type ProviderAccount, type StoredProviderAccount } from "./accounts.js";
+import { detectProviders } from "./create.js";
+import { currentPlatform, mergeEnvironment, userHome } from "./internal/platform.js";
+import { runCommand } from "./internal/process.js";
+import type { ProviderId } from "./types/provider.js";
+
+/** Who an account is signed in as. `signedIn` is undefined where its CLI wouldn't say. */
+export interface AccountIdentity {
+  signedIn?: boolean;
+  email?: string;
+}
+
+const TIMEOUT_MS = 10_000;
+const EMAIL_RE = /[^\s"'<>()[\],:;]+@[^\s"'<>()[\],:;]+\.[a-z]{2,}/i;
+
+function parse(text: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+const found = (signedIn: unknown, email: unknown): AccountIdentity => ({
+  ...(typeof signedIn === "boolean" ? { signedIn } : {}),
+  ...(signedIn !== false && typeof email === "string" && EMAIL_RE.test(email) ? { email: EMAIL_RE.exec(email)![0] } : {}),
+});
+
+/** The address in Codex's ID token: read, never checked, and only ever shown. */
+function tokenEmail(token: unknown): unknown {
+  const body = typeof token === "string" ? token.split(".")[1] : undefined;
+  return body !== undefined ? parse(Buffer.from(body, "base64url").toString("utf8"))["email"] : undefined;
+}
+
+async function readIdentity(account: StoredProviderAccount, binary: string, base: NodeJS.ProcessEnv): Promise<AccountIdentity> {
+  const env = mergeEnvironment([account.id === "default" ? base : accountEnvironment(account, base)]);
+  const run = (args: string[]) => runCommand(binary, args, { env, timeoutMs: TIMEOUT_MS });
+  switch (account.provider) {
+    case "claude": {
+      // Leaves with 1 when signed out and still prints its answer.
+      const answer = parse((await run(["auth", "status", "--json"]))?.stdout ?? "");
+      return found(answer["loggedIn"], answer["email"]);
+    }
+    case "codex": {
+      const home = env["CODEX_HOME"] || join(userHome({ platform: currentPlatform.platform, env, home: currentPlatform.home }), ".codex");
+      const auth = parse(await readFile(join(home, "auth.json"), "utf8").catch(() => ""));
+      const tokens = auth["tokens"] as Record<string, unknown> | null | undefined;
+      if (tokens || auth["OPENAI_API_KEY"]) return found(true, tokenEmail(tokens?.["id_token"]));
+      // Codex can keep its sign-in in the system's keyring, which only it reads.
+      const status = await run(["login", "status"]);
+      return status === undefined ? {} : { signedIn: status.code === 0 };
+    }
+    case "cursor": {
+      const text = (await run(["status", "--format", "json"]))?.stdout ?? "";
+      const answer = parse(text);
+      return found(answer["isAuthenticated"], text);
+    }
+    case "antigravity": {
+      const directory = account.env[GEMINI_DIR];
+      if (directory !== undefined) {
+        const saved = parse(await readFile(join(directory, "antigravity-cli", "antigravity-oauth-token"), "utf8").catch(() => ""));
+        return found(saved["token"] !== undefined, saved["id_token_email"]);
+      }
+      if (account.env["GEMINI_API_KEY"]) return { signedIn: true };
+      const status = await run(["login", "--status"]);
+      // Before 1.6 there was no such command, and it says nothing of use.
+      return status?.code === 0 ? found(true, status.stdout) : /not signed in/i.test(`${status?.stdout ?? ""}${status?.stderr ?? ""}`) ? { signedIn: false } : {};
+    }
+    default:
+      return {};
+  }
+}
+
+/** Ask an account's CLI who it is signed in as. Starts no session and uses no quota. */
+export async function accountIdentity(provider: ProviderId, id: string): Promise<AccountIdentity> {
+  const [accounts, [status]] = await Promise.all([providerAccounts(provider), detectProviders([provider])]);
+  const account = accounts.find((entry) => entry.id === id);
+  if (account === undefined || status?.installed !== true || status.path === undefined) return {};
+  const identity = await readIdentity(account, status.path, process.env).catch((): AccountIdentity => ({}));
+  // Remembered, so a chat that switches can name both accounts without asking again.
+  if (identity.email !== undefined && identity.email !== account.email) {
+    await updateProviderAccount(id, { email: identity.email }, provider).catch(() => undefined);
+  }
+  return identity;
+}
+
+/** Every account of a provider, the CLI's own sign-in first, with who each is signed in as. */
+export async function describeProviderAccounts(provider: ProviderId): Promise<Array<ProviderAccount & { signedIn?: boolean }>> {
+  const accounts = await providerAccounts(provider);
+  return Promise.all(accounts.map(async ({ env: _env, ...account }) => {
+    const { signedIn, email } = await accountIdentity(provider, account.id);
+    return {
+      ...account,
+      ...(email !== undefined ? { email, name: account.label ?? email } : {}),
+      ...(signedIn !== undefined ? { signedIn } : {}),
+    };
+  }));
+}

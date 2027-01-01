@@ -227,10 +227,21 @@ export type AgentEvent =
        * problem changes; an app with many sessions can use this to say it once.
        */
       mcp?: McpServerProblem;
+      /** Set when the session goes on under another of the user's accounts: say which, and why. */
+      accountSwitch?: AccountSwitch;
     })
   /** One of the session's `mcpServers` connected: at its start, or again after a problem. */
   | (EventBase & { type: "mcp.connected"; server: string; account?: McpAccount })
   | (EventBase & { type: "unknown"; nativeType?: string });
+
+/** The session now runs on `to`, because `from` is used up or signed out. */
+export interface AccountSwitch {
+  from: { id: string; name: string };
+  to: { id: string; name: string };
+  reason: "limit" | "signed-out";
+  /** When `from` can be used again, in epoch milliseconds, where the provider says. */
+  resetsAt?: number;
+}
 
 export type AgentEventType = AgentEvent["type"];
 

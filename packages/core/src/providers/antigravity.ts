@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { basename, extname } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ProviderAdapter } from "../adapter.js";
+import { GEMINI_DIR } from "../accounts.js";
 import { ProviderNotAuthenticatedError, ProviderNotInstalledError, ProtocolError } from "../errors.js";
 import { ACP_ERRORS, AcpRequestError, AcpStdioClient, type AcpConnection, type AcpId, type AcpMessage } from "../internal/acp.js";
 import { BaseSession } from "../internal/base-session.js";
@@ -154,7 +155,9 @@ export function createAntigravityAdapter(runtime: AntigravityRuntime = defaultRu
       }
       const env = mergeEnvironment([process.env, options.env]);
       for (const name of STRIPPED_ENV) delete env[name];
-      const child = runtime.spawn(path, ["acp"], { cwd: options.cwd ?? process.cwd(), env });
+      // An added account's folder. Only this flag moves it: agy reads no variable for it.
+      const geminiDir = options.env?.[GEMINI_DIR];
+      const child = runtime.spawn(path, ["acp", ...(geminiDir ? ["--gemini-dir", geminiDir] : [])], { cwd: options.cwd ?? process.cwd(), env });
       if (child.pid !== undefined) options.onSpawn?.(child.pid);
       const connection = new AcpStdioClient(child, "antigravity", "Antigravity", (process) => runtime.terminateProcessTree(process));
       const session = new AntigravitySession(path, options, connection, runtime, env);
