@@ -115,7 +115,7 @@ export class CodexSession extends BaseSession {
   /** Start a thread, go on in `resume`'s, or (with `fork`) in a copy of it. */
   async initialize(resume?: string, fork = false): Promise<void> {
     await this.#connection.request("initialize", {
-      clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.2.0" },
+      clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.3.0" },
       capabilities: { experimentalApi: true, requestAttestation: false },
     }, START_TIMEOUT_MS);
     this.#connection.notify("initialized");

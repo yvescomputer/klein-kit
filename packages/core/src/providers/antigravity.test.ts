@@ -350,6 +350,13 @@ describe("Antigravity over ACP", () => {
     await session.close();
   });
 
+  it("starts in the folder of an added account", async () => {
+    const harness = createHarness();
+    const session = await startSession(harness, { env: { KLEIN_GEMINI_DIR: "/accounts/work" } });
+    expect(harness.agents[0]!.args).toEqual(["acp", "--gemini-dir", "/accounts/work"]);
+    await session.close();
+  });
+
   it("authenticates with an account's Gemini API key", async () => {
     const harness = createHarness();
     const session = await startSession(harness, { env: { GEMINI_API_KEY: "key" } });

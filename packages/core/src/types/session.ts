@@ -127,6 +127,8 @@ export interface SessionOptions {
    * without such a setting are told about them in their system prompt.
    */
   additionalDirectories?: string[];
+  /** The provider account to run on, by id (see `providerAccounts()`). Left out, the preferred one. */
+  account?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
   /** Defaults to "ask" when a handler is given, otherwise "accept-edits". */
@@ -291,6 +293,13 @@ export interface AgentSession extends AsyncIterable<AgentEvent> {
   listModels(): Promise<ModelInfo[]>;
   setModel(model: string): Promise<void>;
   setPermissionMode(mode: PermissionMode): Promise<void>;
+  /** The account it runs on, or will with its next turn. Undefined where the provider has only one. */
+  readonly account?: string | undefined;
+  /**
+   * Run on this account from the next turn on, with the same history. Absent
+   * where the provider had only one account when the session started.
+   */
+  useAccount?(id: string): Promise<void>;
 
   /** Subscribe to one event type; returns an unsubscribe function. */
   on<T extends AgentEventType>(type: T, listener: (event: AgentEventOf<T>) => void): () => void;

@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { CodexJsonRpcClient } from "../providers/codex/protocol.js";
-import { environmentValue, mergeEnvironment, pathForPlatform, userHome } from "../internal/platform.js";
+import { currentPlatform, environmentValue, mergeEnvironment, pathForPlatform, userHome } from "../internal/platform.js";
 import { runCommand } from "../internal/process.js";
+import type { ProviderId } from "../types/provider.js";
 import type { PlanUsage, UsageSpend, UsageWindow } from "./types.js";
 
 /**
@@ -283,7 +284,7 @@ export async function codexPlan(binary: string, context: Context): Promise<PlanU
     });
     const ask = (method: string, params?: unknown) =>
       Promise.race([client!.request(method, params, context.timeoutMs), exited]);
-    await ask("initialize", { clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.2.0" } });
+    await ask("initialize", { clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.3.0" } });
     client.notify("initialized");
     const account = record(await ask("account/read", {}));
     const kind = str(record(account["account"])["type"]);
@@ -397,3 +398,13 @@ export async function cursorPlan(context: Context): Promise<PlanUsage> {
 }
 
 export type { Context as PlanContext };
+
+/** When an account that ran into its limit can be used again. Undefined where the provider doesn't say. */
+export async function planResetsAt(provider: ProviderId, env: NodeJS.ProcessEnv, binary: string | undefined, timeoutMs: number): Promise<number | undefined> {
+  const context: Context = { env, timeoutMs, platform: currentPlatform.platform };
+  const plan = provider === "claude" ? await claudePlan(context)
+    : provider === "codex" && binary !== undefined ? await codexPlan(binary, context) : undefined;
+  const spent = (plan?.windows ?? []).filter((window) => window.usedPercent >= 100)
+    .flatMap((window) => window.resetsAt !== undefined && window.resetsAt > Date.now() ? [window.resetsAt] : []);
+  return spent.length > 0 ? Math.max(...spent) : undefined;
+}
