@@ -97,7 +97,7 @@ describe("session.history over the wire", () => {
       list: () => [], get: () => undefined, open: async () => { throw new Error("no"); }, create: async () => { throw new Error("no"); },
       history: async () => now,
     } as unknown as SessionSource;
-    const server = await startServer({ port: 0, heartbeatMs: 0, sessionSource });
+    const server = await startServer({ port: 0, heartbeatMs: 0, compression: false, sessionSource });
     cleanups.push(() => server.close());
     let received = 0;
     const sockets: WS[] = [];
