@@ -22,7 +22,7 @@ const size = { cols: 80, rows: 24 };
 
 /** `hide`: a server from before streams, which doesn't offer them. */
 async function launch({ hide = false } = {}) {
-  host = await startServer({ port: 0, machine: { allowCompute: () => allowed, directory: join(root, "state") } });
+  host = await startServer({ port: 0, compression: false, machine: { allowCompute: () => allowed, directory: join(root, "state") } });
   sent = [];
   got = [];
   client = await connect(host.url, {
@@ -105,7 +105,7 @@ describe.skipIf(process.platform === "win32")("streamed terminals", () => {
     await launch();
     const terminal = await client.openTerminal(size);
     await terminal.write("stty -echo; echo rea''dy\n");
-    await until(terminal, /ready/);
+    await until(terminal, /ready\r\n.*[$#] $/s);
     got.length = 0;
     await terminal.write("i=0; while [ $i -lt 60000 ]; do echo \"🖥️ line $i\"; i=$((i+1)); done; exit\n");
     await new Promise((done) => setTimeout(done, 1_000));
@@ -125,7 +125,7 @@ describe.skipIf(process.platform === "win32")("streamed terminals", () => {
 
   it("gives the output of a shell that ends at once", async () => {
     await launch();
-    vi.stubEnv("SHELL", "/bin/true");
+    vi.stubEnv("SHELL", "/usr/bin/true");
     const terminal = await client.openTerminal(size);
     let last = await terminal.read();
     while (last.exitCode === undefined) last = await terminal.read();
