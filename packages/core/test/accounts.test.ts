@@ -182,4 +182,73 @@ describe("provider accounts", () => {
     expect(env["CLAUDE_CODE_OAUTH_TOKEN"]).toBe("");
     expect(env["CLAUDE_CONFIG_DIR"]).toBe("/profiles/work");
   });
+
+  it("keeps the completed reply when a transient session.error occurs earlier in the turn", async () => {
+    const { session, children } = await harness([
+      (child) => {
+        // Transient error mid-turn (e.g. rate-limit warning) before the turn succeeds.
+        child["emit"]({ type: "session.error", error: { message: "429 Too Many Requests", code: "429" } });
+        setTimeout(() => child.succeed(), 5);
+      },
+      (child) => child.succeed(),
+    ]);
+    const result = await session.prompt("hello");
+    expect(result).toMatchObject({ text: "done", stopReason: "completed" });
+    expect(children).toHaveLength(1);
+  });
+
+  it("ends the AccountSession cleanly when the last account exits with a rate limit", async () => {
+    const { session } = await harness([
+      (child) => {
+        child["handleBackendExit"]("429 Too Many Requests");
+      },
+      (child) => {
+        child["handleBackendExit"]("429 Too Many Requests");
+      },
+    ]);
+    let endedReason: string | undefined;
+    session.on("session.ended", (event) => { endedReason = event.reason; });
+    await expect(session.prompt("task")).rejects.toThrow("429 Too Many Requests");
+    expect(endedReason).toBe("error");
+  });
+
+  it("ends the AccountSession cleanly when switching to the next account fails to initialize", async () => {
+    let calls = 0;
+    const accounts: StoredProviderAccount[] = [
+      { id: crypto.randomUUID(), provider: "claude", name: "Account 1", enabled: true, env: { ACCOUNT: "0" } },
+      { id: crypto.randomUUID(), provider: "claude", name: "Account 2", enabled: true, env: { ACCOUNT: "1" } },
+    ];
+    const adapter: ProviderAdapter = {
+      id: "claude",
+      capabilities: CLAUDE_CAPABILITIES,
+      async detect() { return { provider: "claude", installed: true }; },
+      async createSession(next) {
+        calls += 1;
+        if (calls === 1) return new FakeSession(next, (child) => child.fail("usage limit reached", "usageLimitExceeded"));
+        throw new Error("spawn EACCES");
+      },
+    };
+    const session = new AccountSession(adapter, {}, accounts, 0);
+    sessions.push(session);
+    await session.initialize();
+    let endedReason: string | undefined;
+    session.on("session.ended", (event) => { endedReason = event.reason; });
+    await expect(session.prompt("task")).rejects.toThrow("spawn EACCES");
+    expect(endedReason).toBe("error");
+    // Session is closed (so Klein shows Resume rather than sending to closed Account 1).
+    expect(() => session.prompt("next")).toThrow("session is closed");
+  });
+
+  it("unwinds sendNative cleanly when closed mid-turn", async () => {
+    const { session } = await harness([() => {}, (child) => child.succeed()]);
+    let sendSettled = false;
+    const origSend = session["sendNative"].bind(session);
+    session["sendNative"] = (...args) => origSend(...args).finally(() => { sendSettled = true; });
+    const turn = session.prompt("stuck");
+    const rejected = expect(turn).rejects.toThrow("session closed before turn completed");
+    await session.close();
+    await rejected;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sendSettled).toBe(true);
+  });
 });
