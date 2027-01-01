@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { accountEnvironment, GEMINI_DIR, providerAccounts, updateProviderAccount, type ProviderAccount, type StoredProviderAccount } from "./accounts.js";
+import { accountEnvironment, accountLimits, GEMINI_DIR, providerAccounts, updateProviderAccount, type ProviderAccount, type StoredProviderAccount } from "./accounts.js";
 import { detectProviders } from "./create.js";
 import { currentPlatform, mergeEnvironment, userHome } from "./internal/platform.js";
 import { runCommand } from "./internal/process.js";
@@ -86,15 +86,24 @@ export async function accountIdentity(provider: ProviderId, id: string): Promise
   return identity;
 }
 
+/** An account and how it stands now. */
+export interface ProviderAccountStatus extends ProviderAccount {
+  signedIn?: boolean;
+  /** Its usage limit is reached: when Klein tries it again, in ms. */
+  limitedUntil?: number;
+}
+
 /** Every account of a provider, the CLI's own sign-in first, with who each is signed in as. */
-export async function describeProviderAccounts(provider: ProviderId): Promise<Array<ProviderAccount & { signedIn?: boolean }>> {
-  const accounts = await providerAccounts(provider);
+export async function describeProviderAccounts(provider: ProviderId): Promise<ProviderAccountStatus[]> {
+  const [accounts, limits] = await Promise.all([providerAccounts(provider), accountLimits(provider)]);
   return Promise.all(accounts.map(async ({ env: _env, ...account }) => {
     const { signedIn, email } = await accountIdentity(provider, account.id);
+    const limitedUntil = limits.get(account.id);
     return {
       ...account,
       ...(email !== undefined ? { email, name: account.label ?? email } : {}),
       ...(signedIn !== undefined ? { signedIn } : {}),
+      ...(limitedUntil !== undefined ? { limitedUntil } : {}),
     };
   }));
 }

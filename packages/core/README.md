@@ -24,6 +24,7 @@ const { text, usage, filesChanged } = await turn;
 - **Permissions** — preset modes (`read-only` / `ask` / `accept-edits` / `full-auto`) plus a callback carrying the full native request.
 - **Sessions that survive restarts** — `session.nativeSessionId` + `resumeSession()` use each backend's own persistence.
 - **Message queueing** — prompting a busy session queues the turn; inspect and cancel via `queuedTurns` / `cancelQueued`, or change a waiting turn's input with `holdQueued` / `replaceQueued`. `interrupt({ holdQueue: true })` leaves the queue waiting for the next prompt instead of starting its next turn.
+- **Several accounts per provider** — `addProviderAccount({ provider: "claude" })` gives Claude, Codex, Cursor/Grok, Antigravity or Pi a second sign-in with a folder of its own, next to the CLI's. Chats, settings and skills stay shared. When an account reaches its usage limit the session goes on with the next one and emits a `notice` whose `accountSwitch` names both. `describeProviderAccounts()` says who each is signed in as and until when it is used up.
 - **Capability matrix** — `session.capabilities` tells you per provider what's native, emulated, or absent; `session.raw()` exposes the underlying protocol client.
 
 Cross-agent orchestration (handoffs, reviewer loops, CI repair) lives in [`@klein-kit/orchestrate`](https://github.com/yvescomputer/klein-kit/tree/main/packages/orchestrate).

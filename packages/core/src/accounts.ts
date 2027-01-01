@@ -346,6 +346,18 @@ export async function providerAccounts(provider: ProviderId): Promise<StoredProv
 const cooldowns = new Map<string, number>();
 const limitsFile = () => join(root(), "limits.json");
 let limitsRead: { path: string; done: Promise<void> } | undefined;
+let limitsWriting: Promise<void> = Promise.resolve();
+
+/** The limits still standing, by `provider:account`, as any process here last wrote them. */
+async function readLimits(path = limitsFile()): Promise<Record<string, number>> {
+  try {
+    const saved: unknown = JSON.parse(await readFile(path, "utf8"));
+    if (typeof saved !== "object" || saved === null) return {};
+    return Object.fromEntries(Object.entries(saved).filter((entry): entry is [string, number] => typeof entry[1] === "number" && entry[1] > Date.now()));
+  } catch {
+    return {};
+  }
+}
 
 /** Limits outlast Klein: a week's one is still used up after a restart. */
 export function loadAccountCooldowns(): Promise<void> {
@@ -353,27 +365,32 @@ export function loadAccountCooldowns(): Promise<void> {
   if (limitsRead?.path !== path) {
     limitsRead = {
       path,
-      done: readFile(path, "utf8").then((text) => {
-        const saved: unknown = JSON.parse(text);
-        if (typeof saved !== "object" || saved === null) return;
-        for (const [key, until] of Object.entries(saved)) {
-          if (typeof until === "number" && until > Date.now() && !cooldowns.has(key)) cooldowns.set(key, until);
-        }
-      }).catch(() => undefined),
+      done: readLimits(path).then((saved) => {
+        for (const [key, until] of Object.entries(saved)) if (!cooldowns.has(key)) cooldowns.set(key, until);
+      }),
     };
   }
   return limitsRead.done;
 }
 export const accountCooldown = (provider: ProviderId, id: string): number => cooldowns.get(`${provider}:${id}`) ?? 0;
+/** When each used-up account of a provider can be used again. Read anew: its agents may run in another process. */
+export async function accountLimits(provider: ProviderId): Promise<Map<string, number>> {
+  const limits = new Map<string, number>();
+  for (const [key, until] of [...Object.entries(await readLimits()), ...cooldowns]) {
+    if (key.startsWith(`${provider}:`) && until > Date.now()) limits.set(key.slice(provider.length + 1), until);
+  }
+  return limits;
+}
 export function coolDownAccount(provider: ProviderId, id: string, until = Date.now() + 60_000): void {
-  cooldowns.set(`${provider}:${id}`, until);
-  const left = Object.fromEntries([...cooldowns].filter(([, at]) => at > Date.now()));
+  const key = `${provider}:${id}`;
+  cooldowns.set(key, until);
   const path = limitsFile();
   const temporary = `${path}.${randomUUID()}.tmp`;
-  void mkdir(root(), { recursive: true, mode: 0o700 })
-    .then(() => writeFile(temporary, JSON.stringify(left), { mode: 0o600 }))
-    .then(() => rename(temporary, path))
-    .catch(() => undefined);
+  limitsWriting = limitsWriting.then(async () => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(temporary, JSON.stringify({ ...await readLimits(path), [key]: until }), { mode: 0o600 });
+    await rename(temporary, path);
+  }).catch(() => undefined);
 }
 
 /** Explicit profiles must not inherit credentials for a different account. */

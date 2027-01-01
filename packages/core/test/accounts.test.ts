@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountSession, accountSession, isAccountLimit, saidResetsAt } from "../src/account-session.js";
-import { accountCooldown, accountEnvironment, addProviderAccount, coolDownAccount, prepareCodexHistory, providerAccounts, refreshAccountProfile, listProviderAccounts, removeProviderAccount, updateProviderAccount, type StoredProviderAccount } from "../src/accounts.js";
+import { accountCooldown, accountEnvironment, accountLimits, addProviderAccount, coolDownAccount, prepareCodexHistory, providerAccounts, refreshAccountProfile, listProviderAccounts, removeProviderAccount, updateProviderAccount, type StoredProviderAccount } from "../src/accounts.js";
 import { BaseSession } from "../src/internal/base-session.js";
 import { CLAUDE_CAPABILITIES } from "../src/providers/claude.js";
 import type { ProviderAdapter } from "../src/adapter.js";
@@ -328,6 +328,16 @@ describe("provider accounts", () => {
     expect(saidResetsAt("Limit reached, resets in 1 day and 2 hours", 0)).toBe(26 * 60 * minute);
     expect(saidResetsAt("Too many requests, retry after 40 seconds", 0)).toBe(40_000);
     expect(saidResetsAt("usage limit reached", 0)).toBeUndefined();
+  });
+  it("keeps the limits another process wrote, and drops the ones that are over", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "klein-limits-")); folders.push(directory);
+    process.env["KLEIN_ACCOUNTS_DIR"] = directory;
+    const later = Date.now() + 3_600_000;
+    await writeFile(join(directory, "limits.json"), JSON.stringify({ "pi:elsewhere": later, "pi:over": Date.now() - 1 }));
+    coolDownAccount("pi", "here", later + 1);
+    await vi.waitFor(async () => expect(JSON.parse(await readFile(join(directory, "limits.json"), "utf8")))
+      .toEqual({ "pi:elsewhere": later, "pi:here": later + 1 }));
+    expect([...await accountLimits("pi")].sort()).toEqual([["elsewhere", later], ["here", later + 1]]);
   });
   it("labels accounts, the CLI's own included, and falls back to the address", async () => {
     const directory = await mkdtemp(join(tmpdir(), "klein-labels-")); folders.push(directory);
