@@ -18,6 +18,18 @@ The 0.3 packages still use protocol version 1. This document covers the original
 - [Screen control](../../packages/protocol/src/remote.ts) uses a separate media socket on hosts that enable it.
 - [Pairing codes](../../packages/protocol/src/pair-code.ts) let a client exchange a short-lived code for credentials.
 
+### Opening a saved chat again
+
+`session.history` returns a desktop's saved conversation. With `history-changes` a client can name the one it has: `{ sessionId, ifNoneMatch }`, `""` for none. The answer then has an `etag`, and if the server still knows which rows that history had, `changes` in place of the rows:
+
+```json
+{ "seq": 812, "messages": [], "etag": "…", "changes": { "base": "…",
+  "messages": [{ "keep": [0, 300] }, { "add": [{ "role": "user", "text": "…" }] }],
+  "timeline": { "userOffset": 0, "items": [{ "keep": [0, 40] }, { "keep": [44, 1306] }, { "add": [{ }] }] } } }
+```
+
+Each list is put together from front to back: `keep` takes so many rows from an index of the client's list, `add` brings new ones. The server remembers hashes of the rows, not the rows, for 50,000 rows over all chats.
+
 ### What changed in the session list
 
 With `push-sync` the server pushes the whole session list whenever something in it changes. A client that also activates `session-list-changes` gets `{ "t": "sessions.changed", "changes", "etag" }` instead, as long as the server knows which list the client has: the last one pushed, or the one named by `ifNoneMatch` in `session.list` with `stopped: true`. `changes.base` is that list's etag. A client that holds another list drops the frame and asks for `session.list`. The server remembers the last eight lists; for an older one, or when the order changed, it sends everything.

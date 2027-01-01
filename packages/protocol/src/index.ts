@@ -150,6 +150,8 @@ export type WireCapability =
   | "etag"
   | "delta-attach"
   | "session-history"
+  /** `session.history` takes `ifNoneMatch`. */
+  | "history-changes"
   | "http-blobs"
   /** {@link BLOB_LINKED_PATH}. */
   | "linked-files"
@@ -655,6 +657,21 @@ export interface ServerSettingsPatch {
   desktop?: Partial<DesktopRemoteSettings>;
 }
 
+/** A desktop's saved conversation. */
+export interface SessionHistory {
+  /** Attach after this point for output not yet represented in the history. */
+  seq: number;
+  messages: Array<{ role: "user" | "assistant"; text: string; turnId?: string }>;
+  /** Optional desktop display rows. Older clients can use messages alone. */
+  timeline?: { items: unknown[]; userOffset: number };
+}
+
+/**
+ * A list put together from one the client has, from front to back: `keep`
+ * takes so many rows of that list from an index on, `add` is rows it lacks.
+ */
+export type ListChanges<T> = Array<{ keep: [from: number, count: number] } | { add: T[] }>;
+
 // ---- operations -------------------------------------------------------------
 
 /**
@@ -765,13 +782,19 @@ export interface Ops extends PairedComputerOps, MachineOps, RemoteOps {
   };
   /** Read a desktop's persisted conversation without starting or subscribing to its agent. */
   "session.history": {
-    params: { sessionId: string };
-    result: {
-      /** Attach after this point for output not yet represented in the history. */
-      seq: number;
-      messages: Array<{ role: "user" | "assistant"; text: string; turnId?: string }>;
-      /** Optional desktop display rows. Older clients can use messages alone. */
-      timeline?: { items: unknown[]; userOffset: number };
+    /**
+     * `ifNoneMatch`, with the `history-changes` capability: the etag of the history the client has, or "" for none.
+     * Then the answer has an etag too. With `changes`, `messages` is empty and there is no `timeline`.
+     */
+    params: { sessionId: string; ifNoneMatch?: string };
+    result: SessionHistory & {
+      etag?: string;
+      changes?: {
+        /** The etag of the history these are changes to. */
+        base: string;
+        messages: ListChanges<SessionHistory["messages"][number]>;
+        timeline?: { items: ListChanges<unknown>; userOffset: number };
+      };
     };
   };
   "session.attach": {
