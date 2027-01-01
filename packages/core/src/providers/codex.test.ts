@@ -368,7 +368,7 @@ describe("Codex App Server adapter", () => {
     expect(connection.requests[0]).toEqual({
       method: "initialize",
       params: {
-        clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.2.0" },
+        clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.3.0" },
         capabilities: { experimentalApi: true, requestAttestation: false },
       },
     });

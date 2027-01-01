@@ -284,7 +284,7 @@ export async function codexPlan(binary: string, context: Context): Promise<PlanU
     });
     const ask = (method: string, params?: unknown) =>
       Promise.race([client!.request(method, params, context.timeoutMs), exited]);
-    await ask("initialize", { clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.2.0" } });
+    await ask("initialize", { clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.3.0" } });
     client.notify("initialized");
     const account = record(await ask("account/read", {}));
     const kind = str(record(account["account"])["type"]);
