@@ -3,7 +3,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AccountSession, accountSession, isAccountLimit, saidResetsAt } from "../src/account-session.js";
-import { accountCooldown, accountEnvironment, accountLimits, addProviderAccount, coolDownAccount, prepareCodexHistory, providerAccounts, refreshAccountProfile, listProviderAccounts, removeProviderAccount, updateProviderAccount, type StoredProviderAccount } from "../src/accounts.js";
+import { accountCooldown, accountEnvironment, accountLimits, accountPreferences, addProviderAccount, preferProviderAccount, setAccountSwitching, coolDownAccount, prepareCodexHistory, providerAccounts, refreshAccountProfile, listProviderAccounts, removeProviderAccount, updateProviderAccount, type StoredProviderAccount } from "../src/accounts.js";
 import { BaseSession } from "../src/internal/base-session.js";
 import { CLAUDE_CAPABILITIES } from "../src/providers/claude.js";
 import type { ProviderAdapter } from "../src/adapter.js";
@@ -15,7 +15,9 @@ const sessions: AccountSession[] = [];
 const folders: string[] = [];
 const previous = process.env["KLEIN_ACCOUNTS_DIR"];
 // A limit nobody gave a reset for is looked up in the plan: never the real one here.
-beforeEach(() => {
+beforeEach(async () => {
+  const directory = await mkdtemp(join(tmpdir(), "klein-accounts-")); folders.push(directory);
+  process.env["KLEIN_ACCOUNTS_DIR"] = directory;
   vi.stubEnv("CLAUDE_CONFIG_DIR", "/nonexistent/claude");
   vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "");
   vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("no network in tests"); }));
@@ -338,6 +340,97 @@ describe("provider accounts", () => {
     expect(saidResetsAt("Limit reached, resets in 1 day and 2 hours", 0)).toBe(26 * 60 * minute);
     expect(saidResetsAt("Too many requests, retry after 40 seconds", 0)).toBe(40_000);
     expect(saidResetsAt("usage limit reached", 0)).toBeUndefined();
+  });
+  it("stops at the limit when switching is manual, and goes on with the account chosen then", async () => {
+    await setAccountSwitching("manual");
+    const { session, children, options, accounts } = await harness([(child) => { child.progress(); child.fail(); }, (child) => child.succeed()]);
+    const switches: unknown[] = [];
+    session.on("notice", (event) => { if (event.accountSwitch) switches.push([event.accountSwitch.to.name, event.accountSwitch.reason]); });
+    await expect(session.prompt("task")).rejects.toThrow("usage limit");
+    expect(children).toHaveLength(1);
+    expect((await accountLimits("claude")).has(accounts[0]!.id)).toBe(true);
+    expect(session.account).toBe(accounts[0]!.id);
+
+    await session.useAccount(accounts[1]!.id);
+    expect(session.account).toBe(accounts[1]!.id);
+    expect(await session.prompt("go on")).toMatchObject({ text: "done" });
+    expect(options[1]?.resume).toBe("native-history");
+    expect(children[1]?.inputs).toEqual(["go on"]);
+    expect(switches).toEqual([["Account 2", "limit"]]);
+  });
+  it("keeps queued messages for when the turn has gone on", async () => {
+    await setAccountSwitching("manual");
+    const { session, children, accounts } = await harness([(child) => child.fail(), (child) => child.succeed()]);
+    const first = session.prompt("first");
+    const second = session.prompt("second");
+    await expect(first).rejects.toThrow("usage limit");
+    expect(session.queuedTurns).toMatchObject([{ input: "second", held: true }]);
+    await session.useAccount(accounts[1]!.id);
+    await session.prompt("go on");
+    expect(await second).toMatchObject({ text: "done" });
+    expect(children[1]?.inputs).toEqual(["go on", "second"]);
+  });
+  it("leaves a used-up account alone only when switching is automatic", async () => {
+    await setAccountSwitching("manual");
+    const { session, children, accounts } = await harness([(child) => child.succeed(), (child) => child.succeed()]);
+    coolDownAccount("claude", accounts[0]!.id, Date.now() + 3_600_000);
+    await session.prompt("mine to try");
+    expect(children).toHaveLength(1);
+  });
+  it("stays with the account in use when going over to manual", async () => {
+    const work = await addProviderAccount({ provider: "claude", name: "Work", env: { ACCOUNT: "work" } });
+    await addProviderAccount({ provider: "codex", name: "Spare", env: { ACCOUNT: "spare" } });
+    await writeFile(join(process.env["KLEIN_ACCOUNTS_DIR"]!, "limits.json"), JSON.stringify({ "claude:default": Date.now() + 3_600_000 }));
+    await setAccountSwitching("manual");
+    expect(await accountPreferences()).toEqual({ switching: "manual", use: { claude: work.id } });
+    // Chosen again, it changes nothing.
+    await preferProviderAccount("claude", "default");
+    await setAccountSwitching("manual");
+    expect((await accountPreferences()).use).toEqual({ claude: "default" });
+  });
+  it("says that an account was chosen, and changes nothing until the next turn", async () => {
+    const { session, children, accounts } = await harness([(child) => child.succeed(), (child) => child.succeed()]);
+    const switches: unknown[] = [];
+    session.on("notice", (event) => switches.push([event.message, event.accountSwitch?.reason]));
+    await session.useAccount(accounts[1]!.id);
+    await session.useAccount(accounts[0]!.id);
+    await session.prompt("one");
+    expect(children).toHaveLength(1);
+    await session.useAccount(accounts[1]!.id);
+    await session.prompt("two");
+    expect(children[1]?.inputs).toEqual(["two"]);
+    expect(switches).toEqual([["Using Account 2.", "chosen"]]);
+    await expect(session.useAccount("gone")).rejects.toThrow("Account not found");
+  });
+  it("starts on the account it is given, else the preferred one", async () => {
+    const work = await addProviderAccount({ provider: "claude", name: "Work", env: { ACCOUNT: "work" } });
+    const spare = await addProviderAccount({ provider: "claude", name: "Spare", env: { ACCOUNT: "spare" } });
+    const { adapter, children, options } = await harness([(child) => child.succeed()]);
+    const start = async (account?: string) => {
+      const session = await accountSession({ ...adapter, async createSession(next) {
+        options.push(next);
+        const child = new FakeSession(next, (one) => one.succeed());
+        children.push(child);
+        return child;
+      } }, account !== undefined ? { account } : {}) as AccountSession;
+      sessions.push(session);
+      return session;
+    };
+    const open = await start();
+    const given = await start(spare.id);
+    expect([open.account, given.account]).toEqual(["default", spare.id]);
+    expect(options.at(-1)).not.toHaveProperty("account");
+
+    await preferProviderAccount("claude", work.id);
+    await open.prompt("hi");
+    expect(open.account).toBe("default");
+    expect((await start()).account).toBe(work.id);
+
+    // One that was turned off can't be the preferred one.
+    await updateProviderAccount(work.id, { enabled: false });
+    expect((await start()).account).toBe("default");
+    await expect(preferProviderAccount("claude", work.id)).rejects.toThrow("Account not found");
+    expect(await accountPreferences()).toEqual({ switching: "automatic", use: { claude: work.id } });
   });
   it("remembers that the only account is used up, for when a second one is added", async () => {
     const context = await harness([(child) => { child.limits(Date.now() + 3_600_000); child.fail(); }]);

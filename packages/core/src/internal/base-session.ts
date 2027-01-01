@@ -422,6 +422,11 @@ export abstract class BaseSession implements AgentSession {
     }));
   }
 
+  /** What is queued waits for the next prompt: it would only run into what stopped this turn. */
+  protected leaveQueueWaiting(): void {
+    this.#holdQueue();
+  }
+
   /** Leave everything queued waiting, steers the agent may still hand back included. Returns what wasn't held before. */
   #holdQueue(): PendingTurn[] {
     const held = [...this.#steering, ...this.#queue].filter((turn) => !turn.held);

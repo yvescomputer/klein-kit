@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { accountEnvironment, accountLimits, GEMINI_DIR, providerAccounts, updateProviderAccount, type ProviderAccount, type StoredProviderAccount } from "./accounts.js";
+import { accountEnvironment, accountLimits, accountPreferences, GEMINI_DIR, providerAccounts, updateProviderAccount, type ProviderAccount, type StoredProviderAccount } from "./accounts.js";
 import { detectProviders } from "./create.js";
 import { currentPlatform, mergeEnvironment, userHome } from "./internal/platform.js";
 import { runCommand } from "./internal/process.js";
@@ -94,19 +94,27 @@ export interface ProviderAccountStatus extends ProviderAccount {
   signedIn?: boolean;
   /** Its usage limit is reached: when Klein tries it again, in ms. */
   limitedUntil?: number;
+  /** Sessions start on this one unless they are given another. */
+  preferred?: true;
 }
 
-/** Every account of a provider, the CLI's own sign-in first, with who each is signed in as. */
-export async function describeProviderAccounts(provider: ProviderId): Promise<ProviderAccountStatus[]> {
-  const [accounts, limits] = await Promise.all([providerAccounts(provider), accountLimits(provider)]);
+/**
+ * Every account of a provider, the CLI's own sign-in first, with who each is
+ * signed in as. With `ask: false` no CLI is started for that: it answers at
+ * once, from what was last seen.
+ */
+export async function describeProviderAccounts(provider: ProviderId, { ask = true }: { ask?: boolean } = {}): Promise<ProviderAccountStatus[]> {
+  const [accounts, limits, { use }] = await Promise.all([providerAccounts(provider), accountLimits(provider), accountPreferences()]);
+  const preferred = accounts.find((account) => account.enabled && account.id === use[provider]) ?? accounts[0];
   return Promise.all(accounts.map(async ({ env: _env, ...account }) => {
-    const { signedIn, email } = await accountIdentity(provider, account.id);
+    const { signedIn, email }: AccountIdentity = ask ? await accountIdentity(provider, account.id) : {};
     const limitedUntil = limits.get(account.id);
     return {
       ...account,
       ...(email !== undefined ? { email, name: account.label ?? email } : {}),
       ...(signedIn !== undefined ? { signedIn } : {}),
       ...(limitedUntil !== undefined ? { limitedUntil } : {}),
+      ...(account.id === preferred?.id ? { preferred: true as const } : {}),
     };
   }));
 }

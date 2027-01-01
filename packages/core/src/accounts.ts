@@ -92,9 +92,17 @@ async function readAccounts(bypassTtl = false): Promise<StoredProviderAccount[]>
   if (!bypassTtl) accountsInFlight = { path: target, promise };
   return promise;
 }
-function mutate<T>(fn: (accounts: StoredProviderAccount[]) => Promise<T>): Promise<T> {
+/** One write in this folder at a time. */
+function inTurn<T>(fn: () => Promise<T>): Promise<T> {
   const work = writing.then(async () => {
     await mkdir(root(), { recursive: true, mode: 0o700 });
+    return fn();
+  });
+  writing = work.catch(() => undefined);
+  return work;
+}
+function mutate<T>(fn: (accounts: StoredProviderAccount[]) => Promise<T>): Promise<T> {
+  return inTurn(async () => {
     const target = file();
     // Clone so callers mutating `accounts` never corrupt any previously cached snapshot on error.
     const accounts = (await readAccounts(true)).map((entry) => ({ ...entry, env: { ...entry.env } }));
@@ -112,8 +120,6 @@ function mutate<T>(fn: (accounts: StoredProviderAccount[]) => Promise<T>): Promi
     };
     return result;
   });
-  writing = work.catch(() => undefined);
-  return work;
 }
 const called = (account: StoredProviderAccount): StoredProviderAccount =>
   ({ ...account, name: account.label ?? account.email ?? account.name });
@@ -132,6 +138,55 @@ async function readOwn(): Promise<OwnAccounts> {
   } catch {
     return {};
   }
+}
+/** What happens once an account is used up: the next one takes over, or the turn stops and the user says with which to go on. */
+export type AccountSwitching = "automatic" | "manual";
+export interface AccountPreferences {
+  switching: AccountSwitching;
+  /** The account a session starts on unless it is given one. Left out, the CLI's own. */
+  use: Partial<Record<ProviderId, string>>;
+}
+const preferencesFile = () => join(root(), "preferences.json");
+/** Read anew each time: a session asks when it matters, and may run in another process than the settings. */
+export async function accountPreferences(): Promise<AccountPreferences> {
+  let saved: Partial<AccountPreferences> | undefined;
+  try { saved = JSON.parse(await readFile(preferencesFile(), "utf8")) as Partial<AccountPreferences>; } catch { /* None yet. */ }
+  const use = typeof saved?.use === "object" && saved.use !== null ? saved.use : {};
+  return {
+    switching: saved?.switching === "manual" ? "manual" : "automatic",
+    use: Object.fromEntries(Object.entries(use).filter(([, id]) => typeof id === "string")),
+  };
+}
+function prefer(change: (preferences: AccountPreferences) => void | Promise<void>): Promise<void> {
+  return inTurn(async () => {
+    const preferences = await accountPreferences();
+    await change(preferences);
+    const temporary = `${preferencesFile()}.${randomUUID()}.tmp`;
+    await writeFile(temporary, JSON.stringify(preferences, null, 2), { mode: 0o600 });
+    await rename(temporary, preferencesFile());
+  });
+}
+/** Going over to manual stays with the accounts in use then, not with ones that are used up. */
+export async function setAccountSwitching(switching: AccountSwitching): Promise<void> {
+  if (switching !== "automatic" && switching !== "manual") throw new Error("Choose automatic or manual.");
+  await prefer(async (preferences) => {
+    if (switching === "manual" && preferences.switching !== "manual") {
+      for (const provider of new Set((await readAccounts()).map((account) => account.provider))) {
+        const accounts = (await providerAccounts(provider)).filter((account) => account.enabled);
+        const limits = await accountLimits(provider);
+        const isFree = ({ id }: StoredProviderAccount) => (limits.get(id) ?? 0) <= Date.now();
+        const preferred = accounts.find((account) => account.id === preferences.use[provider]) ?? accounts[0]!;
+        const inUse = isFree(preferred) ? preferred : accounts.find(isFree);
+        if (inUse !== undefined && inUse.id !== preferred.id) preferences.use[provider] = inUse.id;
+      }
+    }
+    preferences.switching = switching;
+  });
+}
+/** The account new sessions of this provider start on. Open ones stay where they are: see `session.useAccount()`. */
+export async function preferProviderAccount(provider: ProviderId, id: string): Promise<void> {
+  if (!(await providerAccounts(provider)).some((account) => account.id === id && account.enabled)) throw new Error("Account not found");
+  await prefer((preferences) => { preferences.use[provider] = id; });
 }
 export async function listProviderAccounts(): Promise<ProviderAccount[]> {
   return (await readAccounts()).map(publicAccount);

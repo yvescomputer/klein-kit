@@ -234,11 +234,11 @@ export type AgentEvent =
   | (EventBase & { type: "mcp.connected"; server: string; account?: McpAccount })
   | (EventBase & { type: "unknown"; nativeType?: string });
 
-/** The session now runs on `to`, because `from` is used up or signed out. */
+/** The session now runs on `to`, because `from` is used up or signed out, or because the user chose it. */
 export interface AccountSwitch {
   from: { id: string; name: string };
   to: { id: string; name: string };
-  reason: "limit" | "signed-out";
+  reason: "limit" | "signed-out" | "chosen";
   /** When `from` can be used again, in epoch milliseconds, where the provider says. */
   resetsAt?: number;
 }

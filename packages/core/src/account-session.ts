@@ -5,7 +5,7 @@ import type { ProviderAdapter } from "./adapter.js";
 import type { AgentSession, SessionOptions, TurnOptions, UserInput } from "./types/session.js";
 import type { PermissionMode, PermissionRequest, PermissionResponse } from "./types/permissions.js";
 import type { AccountSwitch } from "./types/events.js";
-import { accountCooldown, accountEnvironment, coolDownAccount, loadAccountCooldowns, prepareCodexHistory, providerAccounts, refreshAccountProfile, type StoredProviderAccount } from "./accounts.js";
+import { accountCooldown, accountEnvironment, accountPreferences, coolDownAccount, loadAccountCooldowns, prepareCodexHistory, providerAccounts, refreshAccountProfile, type StoredProviderAccount } from "./accounts.js";
 import { planResetsAt } from "./usage/plans.js";
 
 /** Only account/request quotas qualify. Context, output, budget and tool limits never do. */
@@ -19,6 +19,12 @@ function isAccountAuthError(code: string | undefined, message: string): boolean 
   return /^(?:authentication_failed|not_authenticated|unauthorized|invalid_api_key|401|403)$/i.test(code ?? "")
     || /not (?:signed|logged) in|not authenticated|authentication (?:required|failed)|invalid (?:api[ _-]key|credentials)|please (?:log|sign) in|no (?:api[ _-]key|credentials)/i.test(message);
 }
+
+/**
+ * What to send a session whose turn stopped at a limit halfway, once it runs
+ * on another account: the history is there, so nothing is done twice.
+ */
+export const CONTINUE_AFTER_LIMIT = "Continue the previous request from where it stopped. The account reached its usage limit. Check the existing conversation and tool results; do not repeat completed actions.";
 
 /** A plan that is used up, not a moment's "too many requests". */
 const isPlanLimit = (code: string | undefined, message: string): boolean =>
@@ -74,14 +80,19 @@ export async function accountSession(
   preloadedAccounts?: StoredProviderAccount[],
 ): Promise<AgentSession> {
   await loadAccountCooldowns();
-  const accounts = (preloadedAccounts ?? await providerAccounts(adapter.id)).filter((account) => account.enabled);
+  const { switching, use } = await accountPreferences();
+  const { account: asked, ...rest } = options;
+  const enabled = (preloadedAccounts ?? await providerAccounts(adapter.id)).filter((account) => account.enabled);
+  const preferred = enabled.find((account) => account.id === asked) ?? enabled.find((account) => account.id === use[adapter.id]);
+  // The preferred one is tried first, then the others in their order.
+  const accounts = preferred === undefined ? enabled : [preferred, ...enabled.filter((account) => account !== preferred)];
   // Preserve the native API (including steering) when no additional accounts exist.
   if (accounts.length === 1) {
-    const session = await adapter.createSession(options);
-    noteLimits(session, adapter, options, accounts[0]!);
+    const session = await adapter.createSession(rest);
+    noteLimits(session, adapter, rest, accounts[0]!);
     return session;
   }
-  const first = accounts.findIndex((account) => accountCooldown(adapter.id, account.id) <= Date.now());
+  const first = switching === "manual" ? 0 : accounts.findIndex((account) => accountCooldown(adapter.id, account.id) <= Date.now());
   const session = new AccountSession(adapter, options, accounts, Math.max(0, first));
   try { await session.initialize(); return session; }
   catch (error) { await session.close(); throw error; }
@@ -105,11 +116,27 @@ export class AccountSession extends BaseSession {
   /** Started on another account than the first: said with the first message, once someone listens. */
   #announce = false;
   #drained: (() => void) | undefined;
+  /** Chosen for the next turn. */
+  #chosen: string | undefined;
   constructor(private adapter: ProviderAdapter, private initial: NativeOptions, private accounts: StoredProviderAccount[], index: number) {
     super(adapter.id, { ...adapter.capabilities, steering: "emulated" }, initial);
     this.#index = index;
     this.#announce = index > 0;
     this.#model = initial.model;
+  }
+  get account(): string { return this.#chosen ?? this.accounts[this.#index]!.id; }
+  async useAccount(id: string): Promise<void> {
+    await this.#readAccounts();
+    if (!this.accounts.some((account) => account.id === id)) throw new Error("Account not found");
+    this.#chosen = id;
+  }
+  /** Go over to the account chosen since the last turn. */
+  async #goToChosen(): Promise<void> {
+    const chosen = this.accounts.findIndex((account) => account.id === this.#chosen);
+    this.#chosen = undefined;
+    if (chosen < 0 || chosen === this.#index) return;
+    this.#announce = false;
+    await this.#switchTo(chosen, accountCooldown(this.provider, this.accounts[this.#index]!.id) > Date.now() ? "limit" : "chosen");
   }
   async initialize(resume = this.initial.resume, fork = this.initial.fork, source?: StoredProviderAccount): Promise<void> {
     const tried = new Set<number>();
@@ -118,7 +145,7 @@ export class AccountSession extends BaseSession {
       try { await this.#start(resume, fork, source); return; }
       catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (!isAccountAuthError(undefined, message)) throw error;
+        if (!isAccountAuthError(undefined, message) || (await accountPreferences()).switching === "manual") throw error;
         coolDownAccount(this.provider, this.accounts[this.#index]!.id);
         const next = this.accounts.findIndex((account, index) => !tried.has(index) && accountCooldown(this.provider, account.id) <= Date.now());
         if (next < 0) throw error;
@@ -133,7 +160,8 @@ export class AccountSession extends BaseSession {
     this.emit({
       type: "notice",
       level: "info",
-      message: `Using ${to.name}. ${from.name} ${reason === "limit" ? "reached its usage limit" : "is signed out"}.`,
+      message: reason === "chosen" ? `Using ${to.name}.`
+        : `Using ${to.name}. ${from.name} ${reason === "limit" ? "reached its usage limit" : "is signed out"}.`,
       accountSwitch: {
         from: { id: from.id, name: from.name },
         to: { id: to.id, name: to.name },
@@ -143,10 +171,16 @@ export class AccountSession extends BaseSession {
       },
     });
   }
-  /** An account may have been given a label since this began. */
-  async #readNames(): Promise<void> {
-    const names = new Map((await providerAccounts(this.provider).catch(() => [])).map(({ id, name }) => [id, name]));
-    this.accounts = this.accounts.map((account) => ({ ...account, name: names.get(account.id) ?? account.name }));
+  /** An account may have been added or given a label since this began. */
+  async #readAccounts(): Promise<void> {
+    const latest = await providerAccounts(this.provider).catch(() => []);
+    const names = new Map(latest.map(({ id, name }) => [id, name]));
+    const known = new Set(this.accounts.map(({ id }) => id));
+    this.accounts = [
+      ...this.accounts.map((account) => ({ ...account, name: names.get(account.id) ?? account.name })),
+      // The CLI's own is only missing where it was left out on purpose.
+      ...latest.filter((account) => account.enabled && account.id !== "default" && !known.has(account.id)),
+    ];
   }
   /** Accounts whose reset nobody said. */
   #guessed = new Set<string>();
@@ -181,7 +215,7 @@ export class AccountSession extends BaseSession {
     const providerOptions = this.provider === "claude" && account.id !== "default"
       ? { ...(this.initial.providerOptions as object ?? {}), subscriptionAuth: false, auth: undefined }
       : this.initial.providerOptions;
-    const { beforeTurn: _before, onPermissionRequest: _permission, resume: _resume, fork: _fork, ...initial } = this.initial;
+    const { beforeTurn: _before, onPermissionRequest: _permission, resume: _resume, fork: _fork, account: _account, ...initial } = this.initial;
     const child = await this.adapter.createSession({
       ...initial,
       ...(this.#model !== undefined ? { model: this.#model } : {}),
@@ -253,11 +287,18 @@ export class AccountSession extends BaseSession {
   }
   protected async sendNative(input: UserInput, options: TurnOptions, _turnId: string): Promise<void> {
     this.#interrupted = false;
-    await this.#readNames();
+    await this.#readAccounts();
+    const { switching } = await accountPreferences();
+    try {
+      await this.#goToChosen();
+    } catch (error) {
+      this.handleBackendExit(error instanceof Error ? error.message : String(error));
+      return;
+    }
     const tried = new Set<string>();
     let nextInput = input;
     // Another chat may have found out already that this account is used up.
-    if (accountCooldown(this.provider, this.accounts[this.#index]!.id) > Date.now()) {
+    if (switching === "automatic" && accountCooldown(this.provider, this.accounts[this.#index]!.id) > Date.now()) {
       const free = this.#free();
       if (free >= 0) await this.#switchTo(free, "limit");
     } else if (this.#announce) {
@@ -292,15 +333,17 @@ export class AccountSession extends BaseSession {
       const resetsAt = limited ? await limitLiftsAt(this.adapter, this.initial, account, this.#limits, message, planned) : undefined;
       if (planned && resetsAt === undefined) this.#guessed.add(account.id); else this.#guessed.delete(account.id);
       coolDownAccount(this.provider, account.id, resetsAt ?? (planned ? Date.now() + UNKNOWN_RESET_MS : undefined));
-      const next = this.#free(tried);
+      // Read again: the turn may have taken hours.
+      const next = (await accountPreferences()).switching === "manual" ? -1 : this.#free(tried);
       if (this.#interrupted || this.closed) { this.completeTurn({ stopReason: "interrupted" }); return; }
       if (next < 0 || (this.#progress && this.#child.nativeSessionId === undefined)) {
+        if (planned) this.leaveQueueWaiting();
         if (failure) this.failTurn(message, terminalFailure?.code);
         else if (result) this.completeTurn(result);
         if (this.#childEnded) this.handleBackendExit(failure ? message : undefined);
         return;
       }
-      if (this.#progress) nextInput = "Continue the previous request from where it stopped. The account reached its usage limit. Check the existing conversation and tool results; do not repeat completed actions.";
+      if (this.#progress) nextInput = CONTINUE_AFTER_LIMIT;
       try {
         await this.#switchTo(next, signedOut && !limited ? "signed-out" : "limit");
       } catch (error) {
