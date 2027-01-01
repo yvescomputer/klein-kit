@@ -59,7 +59,7 @@ import type {
   OpParams,
   OpResult,
   PairExchangeResult,
-  RequestFrame,
+  ClientFrame,
   ResponseFrame,
   ServerSettings,
   ServerSettingsPatch,
@@ -111,6 +111,7 @@ const SERVER_VERSION = "1.4.0";
 const SERVER_CAPABILITIES: readonly WireCapability[] = [
   "machines",
   "terminal",
+  "terminal-stream",
   "event-batch",
   "compact-events",
   "etag",
@@ -1331,7 +1332,12 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
     "command.list": () => machine.requireCompute().jobs.list(),
     "command.cancel": (_conn, params) => machine.requireCompute().jobs.cancel(params?.id),
     "command.artifact": (_conn, params) => machine.requireCompute().jobs.artifact(params?.id, params?.name),
-    "terminal.open": (conn, params) => machine.terminals.open(conn, params),
+    "terminal.open": async (conn, params, afterReply) => {
+      const opened = await machine.terminals.open(conn, params);
+      const { stream } = opened;
+      if (stream !== undefined) afterReply.push(() => machine.terminals.start(conn, stream, (frame) => sendFrame(conn, frame)));
+      return opened;
+    },
     "terminal.read": (conn, params) => machine.terminals.read(conn, params),
     "terminal.write": (conn, params) => machine.terminals.write(conn, params),
     "terminal.resize": (conn, params) => machine.terminals.resize(conn, params),
@@ -2029,11 +2035,15 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
   };
 
   const dispatch = async (conn: ClientConn, raw: string): Promise<void> => {
-    let frame: RequestFrame;
+    let frame: ClientFrame;
     try {
-      frame = JSON.parse(raw) as RequestFrame;
+      frame = JSON.parse(raw) as ClientFrame;
     } catch {
       return; // Not JSON; nothing to reply to.
+    }
+    if (frame?.t === "term") {
+      machine.terminals.heard(conn, frame);
+      return;
     }
     if (frame?.t !== "req" || typeof frame.id !== "number") return;
 

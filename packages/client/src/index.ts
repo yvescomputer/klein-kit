@@ -17,6 +17,7 @@ export type {
 export type { RemoteWorkflowRun, WorkflowRpc } from "./workflow.js";
 export { RemoteWorkflowMirror } from "./workflow.js";
 export type { RemoteScreen, RemoteScreenClose } from "./remote-screen.js";
+export type { RemoteTerminal, TerminalOutput } from "./terminal.js";
 export { RemoteAgentSession } from "./session.js";
 export type { SessionRpc } from "./session.js";
 export { RemoteError, reconstructError } from "./errors.js";

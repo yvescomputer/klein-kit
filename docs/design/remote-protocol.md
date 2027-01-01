@@ -18,6 +18,19 @@ The 0.3 packages still use protocol version 1. This document covers the original
 - [Screen control](../../packages/protocol/src/remote.ts) uses a separate media socket on hosts that enable it.
 - [Pairing codes](../../packages/protocol/src/pair-code.ts) let a client exchange a short-lived code for credentials.
 
+### Streamed terminals
+
+A server with `terminal-stream` takes `stream: true` in `terminal.open` and answers with a number, `stream`, that stands for the terminal on this socket. From then on neither side asks or confirms:
+
+```json
+{ "t": "term", "n": 3, "data": "ls\r" }                  client → server, what was typed
+{ "t": "term", "n": 3, "data": "ls\r\n" }               server → client, output
+{ "t": "term", "n": 3, "used": 9120 }                    client → server, how much output it used since it last said so
+{ "t": "term", "n": 3, "data": "", "exitCode": 0 }       server → client, the last one; or "error"
+```
+
+The server keeps at most 256 K characters on their way or unused, and stops reading from the shell when its own buffer is full too. A client says what it used at least every 8 K characters, and something at least every 15 seconds: the server closes a terminal it heard nothing of for 45. Resizing and closing are requests as before. Without `stream`, output is read with `terminal.read`.
+
 ### Opening a saved chat again
 
 `session.history` returns a desktop's saved conversation. With `history-changes` a client can name the one it has: `{ sessionId, ifNoneMatch }`, `""` for none. The answer then has an `etag`, and if the server still knows which rows that history had, `changes` in place of the rows:

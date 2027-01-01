@@ -43,6 +43,8 @@ import { HistoryCache } from "./history-cache.js";
 import { applyListChanges } from "./session-list.js";
 import { RemoteAgentSession } from "./session.js";
 import type { SessionRpc } from "./session.js";
+import { StreamedTerminal, polledTerminal } from "./terminal.js";
+import type { RemoteTerminal, TerminalLink } from "./terminal.js";
 import { normalizeServerUrl } from "./url.js";
 import { RemoteWorkflowMirror } from "./workflow.js";
 import type { RemoteWorkflowRun, WorkflowRpc } from "./workflow.js";
@@ -341,6 +343,10 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   #maxUploadBytes: number | undefined;
   #serverCapabilities = new Set<WireCapability>();
   #activeCapabilities = new Set<WireCapability>();
+  /** Streaming terminals of this connection, by their number on it. */
+  #terminals = new Map<number, StreamedTerminal>();
+  /** The same by the answer that opened it: one can end before whoever asked gets to run. */
+  #openedTerminals = new WeakMap<object, StreamedTerminal>();
   #histories = new HistoryCache();
   #etagCache = new Map<string, { etag: string; value: unknown }>();
 
@@ -855,9 +861,15 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     this.#stopPing();
     this.#orphanFrames.clear(); // Reattach re-syncs; stale frames are useless.
     if (this.#stableTimer) clearTimeout(this.#stableTimer);
+    this.#loseTerminals(reason);
     this.#rejectInFlight(connectionLost(reason));
     if (this.#closedByUser) return;
     this.#scheduleReconnect(connectionLost(reason));
+  }
+
+  #loseTerminals(reason: string): void {
+    for (const terminal of this.#terminals.values()) terminal.lost(connectionLost(reason));
+    this.#terminals.clear();
   }
 
   /** Reject non-prompt in-flight requests; park prompts for idempotent re-send. */
@@ -986,6 +998,8 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
       if (!pending) return;
       this.#pending.delete(frame.id);
       if (frame.ok) {
+        // Its first output can come in the same go as this answer.
+        if (pending.op === "terminal.open") this.#adoptTerminal(frame.result as OpResult<"terminal.open">);
         pending.resolve(frame.result as never);
       } else {
         pending.reject(
@@ -1005,6 +1019,10 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
         const event = hydrateEvent(item.event, frame.sessionId, frame.provider);
         this.#deliverEvent(frame.sessionId, item.seq, event, item.input);
       }
+      return;
+    }
+    if (frame.t === "term") {
+      if (this.#terminals.get(frame.n)?.receive(frame)) this.#terminals.delete(frame.n);
       return;
     }
     if (frame.t === "wfevt") {
@@ -1332,6 +1350,29 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
       await session.setPermissionMode(permissionMode).catch(() => undefined);
     }
     return session;
+  }
+
+  /** Open a shell on the server's computer. Fails rather than waits when not connected. */
+  async openTerminal(params: Omit<OpParams<"terminal.open">, "stream">): Promise<RemoteTerminal> {
+    const stream = this.#serverCapabilities.has("terminal-stream");
+    const opened = await this.request("terminal.open", { ...params, ...(stream ? { stream } : {}) }, { wait: false });
+    const streamed = this.#openedTerminals.get(opened);
+    if (streamed) return streamed;
+    return polledTerminal(opened, this.#terminalLink());
+  }
+
+  #adoptTerminal(opened: OpResult<"terminal.open">): void {
+    if (opened.stream === undefined) return;
+    const terminal = new StreamedTerminal(opened, opened.stream, this.#terminalLink());
+    this.#terminals.set(opened.stream, terminal);
+    this.#openedTerminals.set(opened, terminal);
+  }
+
+  #terminalLink(): TerminalLink {
+    return {
+      request: (op, params) => this.request(op, params, { wait: false }),
+      send: (frame) => { if (this.#state === "connected") this.#socket?.send(JSON.stringify(frame)); },
+    };
   }
 
   /** `stopped`: also the sessions whose agent stopped that attach can bring back (servers that don't know it ignore it). */
@@ -1749,6 +1790,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     this.#stopPing();
     this.#pinnedHttpsAgent?.destroy();
     this.#pinnedHttpsAgent = undefined;
+    this.#loseTerminals("client closed");
     this.#rejectInFlight(connectionLost("client closed"));
     for (const parked of this.#parkedPrompts.splice(0)) {
       parked.reject(connectionLost("client closed"));
