@@ -31,6 +31,7 @@ import type {
   RemoteHandoff,
   ServerFrame,
   ServerSettings,
+  SessionHistory,
   SessionInfo,
   WireAccounts,
   WireCapability,
@@ -38,6 +39,8 @@ import type {
 import { RemoteError, connectionLost, describeSocketFailure, reconstructError } from "./errors.js";
 import { connectRemoteScreen } from "./remote-screen.js";
 import type { RemoteScreen } from "./remote-screen.js";
+import { HistoryCache } from "./history-cache.js";
+import { applyListChanges } from "./session-list.js";
 import { RemoteAgentSession } from "./session.js";
 import type { SessionRpc } from "./session.js";
 import { StreamedTerminal, polledTerminal } from "./terminal.js";
@@ -250,10 +253,13 @@ const CLIENT_WIRE_CAPABILITIES: readonly WireCapability[] = [
   "delta-attach",
   "http-blobs",
   "push-sync",
+  "session-list-changes",
   "create-with-prompt",
   "warm-session",
   "remote-control",
 ];
+/** Where the list that pushes are about is cached. */
+const SESSION_LIST = "session.list:stopped";
 /** Trigger a fast liveness check if sending a prompt/create after this much inbound silence. */
 const IDLE_PROBE_THRESHOLD_MS = 5_000;
 
@@ -341,6 +347,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   #terminals = new Map<number, StreamedTerminal>();
   /** The same by the answer that opened it: one can end before whoever asked gets to run. */
   #openedTerminals = new WeakMap<object, StreamedTerminal>();
+  #histories = new HistoryCache();
   #etagCache = new Map<string, { etag: string; value: unknown }>();
 
   #nextId = 1;
@@ -734,6 +741,10 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     unref(this.#stableTimer);
     this.#startPing();
     this.#negotiateCapabilities();
+    // Says which list this client has, so that the next push needs only what changed.
+    if (this.#sessionsListeners.size > 0 && this.#etagCache.has(SESSION_LIST) && this.#serverCapabilities.has("session-list-changes")) {
+      void this.#syncSessions();
+    }
     void this.#reattachAndResend();
   }
 
@@ -1022,9 +1033,20 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     }
     if (frame.t === "sessions") {
       if (frame.etag !== undefined) {
-        this.#etagCache.set("session.list:stopped", { etag: frame.etag, value: frame.sessions });
+        this.#etagCache.set(SESSION_LIST, { etag: frame.etag, value: frame.sessions });
       }
       for (const listener of [...this.#sessionsListeners]) listener(frame.sessions);
+      return;
+    }
+    if (frame.t === "sessions.changed") {
+      const held = this.#etagCache.get(SESSION_LIST) as { etag: string; value: SessionInfo[] } | undefined;
+      if (held?.etag !== frame.changes.base) {
+        void this.#syncSessions();
+        return;
+      }
+      const sessions = applyListChanges(held.value, frame.changes);
+      this.#etagCache.set(SESSION_LIST, { etag: frame.etag, value: sessions });
+      for (const listener of [...this.#sessionsListeners]) listener(sessions);
       return;
     }
     if (frame.t === "projects") {
@@ -1356,7 +1378,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   /** `stopped`: also the sessions whose agent stopped that attach can bring back (servers that don't know it ignore it). */
   async listSessions(options: { stopped?: boolean } = {}): Promise<SessionInfo[]> {
     const stopped = options.stopped === true;
-    const key = stopped ? "session.list:stopped" : "session.list";
+    const key = stopped ? SESSION_LIST : "session.list";
     const cached = this.#etagCache.get(key) as { etag: string; value: SessionInfo[] } | undefined;
     const useEtag = this.#serverCapabilities.has("etag");
     const result = await this.request("session.list", {
@@ -1364,8 +1386,34 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
       ...(useEtag ? { ifNoneMatch: cached?.etag ?? "" } : {}),
     });
     if (result.notModified === true && cached !== undefined) return cached.value;
-    if (result.etag !== undefined) this.#etagCache.set(key, { etag: result.etag, value: result.sessions });
-    return result.sessions;
+    // To the list this asked about, which a push may have replaced meanwhile.
+    const sessions = result.changes !== undefined && cached !== undefined
+      ? applyListChanges(cached.value, result.changes)
+      : result.sessions;
+    if (result.etag !== undefined) this.#etagCache.set(key, { etag: result.etag, value: sessions });
+    return sessions;
+  }
+
+  /** Ask for the session list and tell who listens, if it isn't the one they know. */
+  async #syncSessions(): Promise<void> {
+    const before = this.#etagCache.get(SESSION_LIST)?.etag;
+    const sessions = await this.listSessions({ stopped: true }).catch(() => undefined);
+    if (sessions === undefined || this.#etagCache.get(SESSION_LIST)?.etag === before) return;
+    for (const listener of [...this.#sessionsListeners]) listener(sessions);
+  }
+
+  /**
+   * A desktop's saved conversation (servers with `session-history`). Chats
+   * opened lately are remembered, and then only what is new in them travels.
+   */
+  async sessionHistory(sessionId: string): Promise<SessionHistory> {
+    if (!this.#serverCapabilities.has("history-changes")) return this.request("session.history", { sessionId });
+    const ask = async (etag = ""): Promise<SessionHistory | undefined> =>
+      this.#histories.take(sessionId, await this.request("session.history", { sessionId, ifNoneMatch: etag }));
+    return (await ask(this.#histories.etag(sessionId)))
+      // Two asked at once, and the other's answer took the place of the one this builds on.
+      ?? (await ask(this.#histories.etag(sessionId)))
+      ?? (await ask())!;
   }
 
   /** ETag-cached wrapper around `projects.list`. */
@@ -1749,6 +1797,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     }
     this.#pendingCloses.clear();
     this.#etagCache.clear();
+    this.#histories.clear();
     for (const mirror of [...this.#sessions.values()]) {
       mirror.markDetached("client closed");
     }

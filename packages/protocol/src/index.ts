@@ -152,10 +152,14 @@ export type WireCapability =
   | "etag"
   | "delta-attach"
   | "session-history"
+  /** `session.history` takes `ifNoneMatch`. */
+  | "history-changes"
   | "http-blobs"
   /** {@link BLOB_LINKED_PATH}. */
   | "linked-files"
   | "push-sync"
+  /** {@link SessionsChangedFrame} instead of {@link SessionsFrame}, and `changes` in `session.list`'s result. */
+  | "session-list-changes"
   | "create-with-prompt"
   | "warm-session"
   /** `steer` takes `join`. */
@@ -302,6 +306,31 @@ export interface SessionsFrame {
 }
 
 /**
+ * What to change in a session list the client holds to get the current one.
+ * The sessions in both lists are in the same order.
+ */
+export interface SessionListChanges {
+  /** The etag of the list these are changes to. */
+  base: string;
+  /** Only the fields that differ; null for one the session no longer has. */
+  changed?: Array<{ sessionId: string } & { [K in Exclude<keyof SessionInfo, "sessionId">]?: SessionInfo[K] | null }>;
+  /** New ones, each with its place in the finished list, lowest first. */
+  added?: Array<[index: number, session: SessionInfo]>;
+  /** The ids of those that are gone. */
+  removed?: string[];
+}
+
+/**
+ * Takes the place of {@link SessionsFrame} under `"session-list-changes"` when
+ * the server knows which list the client has.
+ */
+export interface SessionsChangedFrame {
+  t: "sessions.changed";
+  changes: SessionListChanges;
+  etag: string;
+}
+
+/**
  * Server-pushed project list update delivered automatically when `"push-sync"`
  * is active.
  */
@@ -320,6 +349,7 @@ export type ServerFrame =
   | WorkflowEventFrame
   | TerminalOutputFrame
   | SessionsFrame
+  | SessionsChangedFrame
   | ProjectsFrame
   | RemoteHandoffsFrame;
 
@@ -630,6 +660,21 @@ export interface ServerSettingsPatch {
   desktop?: Partial<DesktopRemoteSettings>;
 }
 
+/** A desktop's saved conversation. */
+export interface SessionHistory {
+  /** Attach after this point for output not yet represented in the history. */
+  seq: number;
+  messages: Array<{ role: "user" | "assistant"; text: string; turnId?: string }>;
+  /** Optional desktop display rows. Older clients can use messages alone. */
+  timeline?: { items: unknown[]; userOffset: number };
+}
+
+/**
+ * A list put together from one the client has, from front to back: `keep`
+ * takes so many rows of that list from an index on, `add` is rows it lacks.
+ */
+export type ListChanges<T> = Array<{ keep: [from: number, count: number] } | { add: T[] }>;
+
 // ---- operations -------------------------------------------------------------
 
 /**
@@ -740,13 +785,19 @@ export interface Ops extends PairedComputerOps, MachineOps, RemoteOps {
   };
   /** Read a desktop's persisted conversation without starting or subscribing to its agent. */
   "session.history": {
-    params: { sessionId: string };
-    result: {
-      /** Attach after this point for output not yet represented in the history. */
-      seq: number;
-      messages: Array<{ role: "user" | "assistant"; text: string; turnId?: string }>;
-      /** Optional desktop display rows. Older clients can use messages alone. */
-      timeline?: { items: unknown[]; userOffset: number };
+    /**
+     * `ifNoneMatch`, with the `history-changes` capability: the etag of the history the client has, or "" for none.
+     * Then the answer has an etag too. With `changes`, `messages` is empty and there is no `timeline`.
+     */
+    params: { sessionId: string; ifNoneMatch?: string };
+    result: SessionHistory & {
+      etag?: string;
+      changes?: {
+        /** The etag of the history these are changes to. */
+        base: string;
+        messages: ListChanges<SessionHistory["messages"][number]>;
+        timeline?: { items: ListChanges<unknown>; userOffset: number };
+      };
     };
   };
   "session.attach": {
@@ -786,7 +837,8 @@ export interface Ops extends PairedComputerOps, MachineOps, RemoteOps {
   "session.list": {
     /** `stopped`: also the sessions whose agent stopped (idle, a restart) that session.attach can bring back. */
     params: { stopped?: boolean; ifNoneMatch?: string };
-    result: { sessions: SessionInfo[]; etag?: string; notModified?: boolean };
+    /** With `changes`, which are to the list `ifNoneMatch` names, `sessions` is empty. Only under `"session-list-changes"`. */
+    result: { sessions: SessionInfo[]; etag?: string; notModified?: boolean; changes?: SessionListChanges };
   };
   "session.close": {
     params: { sessionId: string };
