@@ -16,7 +16,7 @@ import { hostname, tmpdir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import {
-  createAgent, resumeSession, detectProviders, disposeWarmPools, getAdapter, listProviderAccounts, PROVIDER_IDS,
+  accountPreferences, createAgent, describeProviderAccounts, preferProviderAccount, resumeSession, detectProviders, disposeWarmPools, getAdapter, listProviderAccounts, PROVIDER_IDS,
   ProviderNotAuthenticatedError, ProviderNotInstalledError, warmSession,
 } from "@klein-kit/core";
 import type { AgentSession, ModelInfo, PermissionMode, ProviderId, ReasoningEffort, UserInput } from "@klein-kit/core";
@@ -104,7 +104,7 @@ import {
 } from "./policy.js";
 import type { SafeSessionOptions, SessionPolicy } from "./policy.js";
 
-const SERVER_VERSION = "1.4.0-next.1";
+const SERVER_VERSION = "1.4.0";
 /** Wire extensions advertised in HelloFrame.capabilities and activatable via client.hello or 0-RTT headers. */
 const SERVER_CAPABILITIES: readonly WireCapability[] = [
   "machines",
@@ -119,6 +119,7 @@ const SERVER_CAPABILITIES: readonly WireCapability[] = [
   "create-with-prompt",
   "warm-session",
   "steer-join",
+  "accounts",
 ];
 const SERVER_CAPABILITY_SET: ReadonlySet<string> = new Set<string>(SERVER_CAPABILITIES);
 /** How long a models.list probe may take before its CLI is given up on. */
@@ -152,6 +153,10 @@ export interface SessionSource {
   handoff?(host: SessionHost, params: OpParams<"session.handoff">): Promise<OpResult<"session.handoff">>;
   setModel?(host: SessionHost, model: string): Promise<void>;
   setPermissionMode?(host: SessionHost, mode: PermissionMode): Promise<void>;
+  /** Left out, the session itself goes over to the account. */
+  setAccount?(host: SessionHost, account: string): Promise<void>;
+  /** Left out, only sessions started from then on run on the account. */
+  preferAccount?(provider: ProviderId, account: string): Promise<void>;
   /**
    * Thread housekeeping the embedding app offers clients (advertised in the
    * hello frame). Each needs its method below: rename, pin and archive go
@@ -943,6 +948,11 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       seen.add(entry.path);
       return true;
     });
+  };
+
+  const accountProvider = (provider: unknown): ProviderId => {
+    if (!PROVIDER_IDS.includes(provider as ProviderId)) throw new OpError("BAD_REQUEST", "choose a known provider");
+    return provider as ProviderId;
   };
 
   /** A provider's models, from a throwaway session that never joins `hosts`. */
@@ -1747,6 +1757,41 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       const host = getHost(params.sessionId);
       if (options.sessionSource?.setModel !== undefined) await options.sessionSource.setModel(host, params.model);
       else await host.session.setModel(params.model);
+      return {};
+    },
+    "session.setAccount": async (_conn, params) => {
+      if (typeof params?.account !== "string") throw new OpError("BAD_REQUEST", "session.setAccount requires account");
+      const host = getHost(params.sessionId);
+      if (options.sessionSource?.setAccount !== undefined) await options.sessionSource.setAccount(host, params.account);
+      else if (host.session.useAccount === undefined) {
+        throw new OpError("BAD_REQUEST", "This session started before there was another account. Start a new one to use it.");
+      } else await host.session.useAccount(params.account);
+      return {};
+    },
+    "accounts.list": async (_conn, params) => {
+      const provider = accountProvider(params?.provider);
+      const [accounts, { switching }] = await Promise.all([
+        describeProviderAccounts(provider, { ask: false }),
+        accountPreferences(),
+      ]);
+      return {
+        accounts: accounts.filter((account) => account.enabled).map(({ id, name, signedIn, limitedUntil, preferred }) => ({
+          id,
+          name,
+          ...(signedIn !== undefined ? { signedIn } : {}),
+          ...(limitedUntil !== undefined ? { limitedUntil } : {}),
+          ...(preferred !== undefined ? { preferred } : {}),
+        })),
+        switching,
+      };
+    },
+    "accounts.prefer": async (_conn, params) => {
+      const provider = accountProvider(params?.provider);
+      if (typeof params.account !== "string") throw new OpError("BAD_REQUEST", "accounts.prefer requires account");
+      if (options.sessionSource?.preferAccount !== undefined) await options.sessionSource.preferAccount(provider, params.account);
+      else await preferProviderAccount(provider, params.account);
+      // Another plan can offer other models.
+      modelsCache.delete(provider);
       return {};
     },
     listModels: (_conn, params) => getHost(params?.sessionId).session.listModels(),

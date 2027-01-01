@@ -82,6 +82,7 @@ export class RemoteAgentSession implements AgentSession {
   #capabilities: ProviderCapabilities;
   #model: string | undefined;
   #permissionMode: PermissionMode | undefined;
+  #account: string | undefined;
   nativeSessionId: string | undefined;
   readonly taskState: TaskState;
   usage: Usage = {};
@@ -160,6 +161,10 @@ export class RemoteAgentSession implements AgentSession {
     return this.#permissionMode;
   }
 
+  get account(): string | undefined {
+    return this.#account;
+  }
+
   get queuedTurns(): readonly QueuedTurn[] {
     return this.#queued;
   }
@@ -214,6 +219,7 @@ export class RemoteAgentSession implements AgentSession {
     this.#capabilities = snapshot.capabilities;
     this.#model = snapshot.model;
     this.#permissionMode = snapshot.permissionMode;
+    this.#account = snapshot.account;
     if (from !== this.#provider) this.#history.clear();
     this.#snapshotSeq = snapshot.seq;
     this.nativeSessionId = snapshot.nativeSessionId;
@@ -341,11 +347,13 @@ export class RemoteAgentSession implements AgentSession {
           this.#capabilities = event.handoff.capabilities;
           this.#model = event.handoff.model;
           this.#permissionMode = event.handoff.permissionMode;
+          this.#account = undefined;
           this.nativeSessionId = undefined;
           this.#history.clear();
           this.usage = {};
           Object.assign(this.taskState, createTaskState(""));
         }
+        if (live && event.accountSwitch && event.subagentId === undefined) this.#account = event.accountSwitch.to.id;
         break;
       case "session.started":
         if (live && event.subagentId === undefined) {
@@ -629,6 +637,14 @@ export class RemoteAgentSession implements AgentSession {
 
   async setModel(model: string): Promise<void> {
     await this.#rpc.request("setModel", { sessionId: this.id, model });
+  }
+
+  async useAccount(id: string): Promise<void> {
+    if (this.#rpc.serverCapabilities?.has("accounts") !== true) {
+      throw new RemoteError("BAD_REQUEST", "This server runs an older version that can't switch accounts. Update it and try again.");
+    }
+    await this.#rpc.request("session.setAccount", { sessionId: this.id, account: id });
+    this.#account = id;
   }
 
   async listModels(): Promise<ModelInfo[]> {

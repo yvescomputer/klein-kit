@@ -16,11 +16,11 @@ const PERMISSION_MODES: readonly PermissionMode[] = ["read-only", "ask", "accept
  * options that spawn processes or shape their environment (binaryPath, env,
  * mcpServers, providerOptions) are deliberately absent.
  */
-const STRING_SESSION_KEYS = ["cwd", "model", "reasoningEffort", "systemPrompt"] as const;
+const STRING_SESSION_KEYS = ["cwd", "model", "reasoningEffort", "systemPrompt", "account"] as const;
 
 export type SafeSessionOptions = Pick<
   SessionOptions,
-  "cwd" | "additionalDirectories" | "model" | "reasoningEffort" | "permissionMode" | "systemPrompt"
+  "cwd" | "additionalDirectories" | "model" | "reasoningEffort" | "permissionMode" | "systemPrompt" | "account"
 >;
 
 /** What core picks when no mode is given and no permission callback exists. */

@@ -32,6 +32,7 @@ import type {
   ServerFrame,
   ServerSettings,
   SessionInfo,
+  WireAccounts,
   WireCapability,
 } from "@klein-kit/protocol";
 import { RemoteError, connectionLost, describeSocketFailure, reconstructError } from "./errors.js";
@@ -273,6 +274,9 @@ const QUICK_OPS: ReadonlySet<OpName> = new Set<OpName>([
   "setModel",
   "listModels",
   "setPermissionMode",
+  "session.setAccount",
+  "accounts.list",
+  "accounts.prefer",
   "remote.close",
   "remote.answer",
 ]);
@@ -1356,6 +1360,24 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     const { etag, notModified: _notModified, ...settings } = result;
     if (etag !== undefined) this.#etagCache.set(key, { etag, value: settings });
     return settings;
+  }
+
+  /**
+   * The accounts of a provider on the server's machine, or undefined when the
+   * server is too old to say. Starts no agent there and uses no quota.
+   */
+  async accounts(provider: ProviderId): Promise<WireAccounts | undefined> {
+    if (!this.#serverCapabilities.has("accounts")) return undefined;
+    return this.request("accounts.list", { provider });
+  }
+
+  /** The account that provider's sessions there run on, but for those with one of their own. */
+  async preferAccount(provider: ProviderId, account: string): Promise<void> {
+    if (!this.#serverCapabilities.has("accounts")) {
+      throw new RemoteError("BAD_REQUEST", "This server runs an older version that can't switch accounts. Update it and try again.");
+    }
+    await this.request("accounts.prefer", { provider, account });
+    this.#etagCache.delete(`models.catalog:${provider}`);
   }
 
   /** ETag-cached provider model listing (uses `models.catalog` when supported, else `models.list`). */

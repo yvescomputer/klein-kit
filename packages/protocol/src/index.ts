@@ -21,6 +21,7 @@ import type {
   WorkflowResult,
 } from "@klein-kit/orchestrate";
 import type {
+  AccountSwitching,
   AgentEvent,
   ErrorInfo,
   KleinErrorCode,
@@ -156,7 +157,9 @@ export type WireCapability =
   | "create-with-prompt"
   | "warm-session"
   /** `steer` takes `join`. */
-  | "steer-join";
+  | "steer-join"
+  /** `accounts.list`, `accounts.prefer`, `session.setAccount` and the `account` session option. */
+  | "accounts";
 
 /** First frame the server sends on every accepted socket. */
 export interface HelloFrame {
@@ -359,6 +362,8 @@ export interface Snapshot {
   model?: string;
   /** Latest known permission mode, from creation, session.started and mode.changed. */
   permissionMode?: PermissionMode;
+  /** The provider account it runs on, or will with its next turn. Absent where there is only one. */
+  account?: string;
   /** False once session.ended was emitted. */
   live: boolean;
   /** Last event seq at snapshot time. */
@@ -637,6 +642,28 @@ export interface ServerSettingsPatch {
 export type WireSessionOptions = Omit<SessionOptions, "onPermissionRequest">;
 
 /**
+ * One account of a provider on the server's machine: enough to choose it by.
+ * Its sign-in, environment and login command never leave that machine.
+ */
+export interface WireAccount {
+  /** "default" for the CLI's own sign-in. */
+  id: string;
+  /** Its label, else the address it is signed in with. */
+  name: string;
+  signedIn?: boolean;
+  /** Its usage limit is reached: when the server tries it again, in ms. */
+  limitedUntil?: number;
+  /** Sessions start on this one unless they are given another. */
+  preferred?: true;
+}
+
+export interface WireAccounts {
+  accounts: WireAccount[];
+  /** What happens there once an account is used up. */
+  switching: AccountSwitching;
+}
+
+/**
  * Initial prompt carried inside `session.create` or `session.resume` when the
  * server advertises `"create-with-prompt"`, eliminating a full network RTT
  * between session creation and first-turn dispatch.
@@ -817,6 +844,21 @@ export interface Ops extends PairedComputerOps, MachineOps, RemoteOps {
   };
   respond: {
     params: { sessionId: string; requestId: string; response: PermissionResponse };
+    result: Record<string, never>;
+  };
+  /** Run this session on another of the provider's accounts from its next turn on; see AgentSession.useAccount. */
+  "session.setAccount": {
+    params: { sessionId: string; account: string };
+    result: Record<string, never>;
+  };
+  /** The provider's accounts on the server's machine that sessions can run on. Starts no agent and uses no quota. */
+  "accounts.list": {
+    params: { provider: ProviderId };
+    result: WireAccounts;
+  };
+  /** The account the provider's sessions there run on, but for those with one of their own. */
+  "accounts.prefer": {
+    params: { provider: ProviderId; account: string };
     result: Record<string, never>;
   };
   setModel: {

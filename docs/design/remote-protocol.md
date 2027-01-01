@@ -87,6 +87,9 @@ capability name when the code is `CAPABILITY_UNSUPPORTED`.
 | `interrupt` | `{ sessionId }` | `{}` |
 | `respond` | `{ sessionId, requestId, response }` | `{}` |
 | `setModel` | `{ sessionId, model }` | `{}` |
+| `session.setAccount` | `{ sessionId, account }` | `{}`. From the next turn on. With the `accounts` capability, like the two below. |
+| `accounts.list` | `{ provider }` | `{ accounts, switching }`: id, name and standing of the accounts in use there, never their sign-in. |
+| `accounts.prefer` | `{ provider, account }` | `{}`. For sessions without an account of their own. |
 | `listModels` | `{ sessionId }` | `ModelInfo[]` |
 | `setPermissionMode` | `{ sessionId, mode }` | `{}` |
 
