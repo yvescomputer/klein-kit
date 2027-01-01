@@ -1,6 +1,6 @@
 {
   "name": "@klein-kit/orchestrate",
-  "version": "1.3.0",
+  "version": "1.4.0-next.1",
   "description": "Cross-agent orchestration for klein-kit: task handoffs, DAG dependencies, reviewer loops, retries, and subagents across local coding agents.",
   "license": "MIT",
   "author": "Yves Computer Company",

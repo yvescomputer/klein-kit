@@ -6,6 +6,7 @@ import { BaseSession } from "../../internal/base-session.js";
 import { LineSplitter, TailBuffer } from "../../internal/line-splitter.js";
 import { terminateProcessTree, type TerminableProcess } from "../../internal/process.js";
 import { ProtocolError } from "../../errors.js";
+import { ClaudeWorkflowTracker } from "./workflows.js";
 import type { ChecklistItem, FileChange, RateLimit, SubagentInfo, ToolKind } from "../../types/events.js";
 import type {
   PermissionKind,
@@ -75,6 +76,12 @@ export class ClaudeSession extends BaseSession {
   readonly #subagents = new Map<string, SubagentInfo>();
   /** task_started bridges the task id used by task events to the Agent tool_use id. */
   readonly #subagentToolByTaskId = new Map<string, string>();
+  /** The agents inside each running workflow script. */
+  readonly #workflows = new ClaudeWorkflowTracker({
+    emit: (event) => this.emit(event),
+    assistant: (line, agent) => this.#translateAssistant(line, agent),
+    toolResult: (line, agent) => this.#translateUser(line, agent),
+  });
   readonly #tasks = new Map<string, ChecklistItem>();
   /** Rate-limit windows by type; each event reports one, so they merge. */
   readonly #rateLimits = new Map<string, RateLimit>();
@@ -629,6 +636,7 @@ export class ClaudeSession extends BaseSession {
 
   protected async closeNative(): Promise<void> {
     this.#closing = true;
+    this.#workflows.stop();
     this.#rejectControls(new Error("Claude session closed"));
     if (!this.#child.stdin.destroyed) this.#child.stdin.end();
     // `killed` only means a signal was requested; it does not prove the child
@@ -657,6 +665,7 @@ export class ClaudeSession extends BaseSession {
       void this.#onCleanup?.();
     });
     this.#child.on("exit", (code, signal) => {
+      this.#workflows.stop();
       if (this.#closing || this.closed) return;
       const detail = signal
         ? `Claude Code process terminated by signal ${signal}`
@@ -823,6 +832,9 @@ export class ClaudeSession extends BaseSession {
       }
       case "task_started":
         this.#translateTaskStarted(message);
+        return;
+      case "task_progress":
+        this.#translateTaskProgress(message);
         return;
       case "task_notification":
         if (!this.turnActive) this.#wakeable = true;
@@ -1024,6 +1036,8 @@ export class ClaudeSession extends BaseSession {
       if (subagent && launched && !isError) {
         const taskId = isRecord(structuredResult) ? stringValue(structuredResult["agentId"]) : undefined;
         if (taskId) this.#subagentToolByTaskId.set(taskId, toolId);
+        const transcripts = isRecord(structuredResult) ? stringValue(structuredResult["transcriptDir"]) : undefined;
+        if (transcripts !== undefined) this.#workflows.transcripts(toolId, transcripts);
         if (!subagent.background) {
           const background = { ...subagent, background: true };
           this.#subagents.set(toolId, background);
@@ -1352,6 +1366,19 @@ export class ClaudeSession extends BaseSession {
       return;
     }
     this.#startSubagent(id, subagentInfoFrom(message), message);
+    if (this.#subagents.get(id)?.kind === "workflow") this.#workflows.start(id);
+  }
+
+  /** How far a background task is. Only a workflow's says more than that it is still running. */
+  #translateTaskProgress(message: Record<string, unknown>): void {
+    const taskId = stringValue(message["task_id"]);
+    const id = stringValue(message["tool_use_id"]) ?? (taskId ? this.#subagentToolByTaskId.get(taskId) : undefined);
+    const subagent = id !== undefined ? this.#subagents.get(id) : undefined;
+    if (subagent?.kind !== "workflow") {
+      this.emit({ type: "unknown", nativeType: "system/task_progress", raw: message });
+      return;
+    }
+    this.#subagents.set(subagent.id, this.#workflows.progress(subagent, message));
   }
 
   #translateTaskNotification(message: Record<string, unknown>): void {
@@ -1372,10 +1399,12 @@ export class ClaudeSession extends BaseSession {
     }
     const status = stringValue(message["status"]);
     const summary = stringValue(message["summary"]);
+    const outcome = status === "stopped" ? "canceled" : status === "failed" ? "error" : "success";
+    if (subagent.kind === "workflow") this.#workflows.finish(subagent, message, outcome);
     this.emit({
       type: "subagent.completed",
       subagent,
-      outcome: status === "stopped" ? "canceled" : status === "failed" ? "error" : "success",
+      outcome,
       ...(summary !== undefined ? { summary } : {}),
       raw: message,
     });
@@ -1653,7 +1682,7 @@ function unwrapToolError(text: string): string {
  * event. A task event also starts background shells and workflows; those say
  * so, and a shell always outlives its turn.
  */
-type SubagentDetails = Pick<SubagentInfo, "name" | "task" | "background" | "kind">;
+type SubagentDetails = Pick<SubagentInfo, "name" | "task" | "background" | "kind" | "workflow">;
 
 function subagentInfoFrom(source: Record<string, unknown>): SubagentDetails {
   const taskType = stringValue(source["task_type"]);
@@ -1665,6 +1694,7 @@ function subagentInfoFrom(source: Record<string, unknown>): SubagentDetails {
     ...(task !== undefined ? { task } : {}),
     ...(source["run_in_background"] === true || kind === "shell" ? { background: true } : {}),
     ...(kind !== undefined ? { kind } : {}),
+    ...(kind === "workflow" ? { workflow: { type: "workflow" as const } } : {}),
   };
 }
 

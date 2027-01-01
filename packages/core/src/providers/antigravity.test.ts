@@ -1,9 +1,11 @@
 import { EventEmitter } from "node:events";
-import { resolve } from "node:path";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { acpMcpServer, compareVersions, createAntigravityAdapter, type AntigravityRuntime } from "./antigravity.js";
 import { acpToolKind, acpToolName, agyMode, mcpCall, modelList, nearestEffort, promptUsage } from "./antigravity/protocol.js";
 import {
@@ -1179,5 +1181,126 @@ describe("Antigravity ACP helpers", () => {
     expect(compareVersions("1.5.13", "1.5.0")).toBeGreaterThan(0);
     expect(compareVersions("1.4.9", "1.5")).toBeLessThan(0);
     expect(acpMcpServer({ name: "s", url: "http://x" })).toEqual({ type: "http", name: "s", url: "http://x", headers: [] });
+  });
+});
+
+describe("Antigravity swarms", () => {
+  let brain: string;
+  beforeEach(() => {
+    brain = mkdtempSync(join(tmpdir(), "klein-swarm-"));
+    mkdirSync(join(brain, SESSION, ".system_generated", "swarm"), { recursive: true });
+  });
+  afterEach(() => rmSync(brain, { recursive: true, force: true }));
+
+  function swarmHarness(): Harness {
+    const harness = createHarness((agent) => agent.handlers.set("session/load", () => sessionState()));
+    const { transcriptReader: _fake, ...runtime } = harness.runtime;
+    return { ...harness, runtime: { ...runtime, brainDir: brain, swarmRestMs: 30 } };
+  }
+  const roster = (members: Json, title = "Port the parser") => writeFileSync(
+    join(brain, SESSION, ".system_generated", "swarm", "members.json"),
+    JSON.stringify({ title, members: { ...members, coordinator: { conversation_id: SESSION, role: "coordinator" } } }),
+  );
+  const worker = (id: string, extra: Json = {}) => ({ conversation_id: id, role: "worker", model: "gemini-4-neon-high", killed: false, ...extra });
+  const post = (agent: string, text: string, extra: Json = {}) => appendFileSync(
+    join(brain, SESSION, ".system_generated", "swarm", "board.jsonl"),
+    `${JSON.stringify({ seq: 1, agent, text, time: "2027-01-01 16:34:22", ...extra })}\n`,
+  );
+  const step = (id: string, entry: Json) => {
+    const path = transcriptPathFor(brain, id);
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, `${JSON.stringify({ status: "DONE", ...entry })}\n`);
+  };
+  const callSwarm = (agent: FakeAgent) => agent.update({
+    sessionUpdate: "tool_call", toolCallId: "swarm_1", name: "swarm", status: "in_progress", rawInput: { action: "add" },
+  });
+  const about = (events: AgentEvent[], id: string) => events.filter((event) => "subagent" in event && event.subagent.id === id);
+
+  it("follows the workers, their states and the board, and rests when everyone does", async () => {
+    const harness = swarmHarness();
+    const session = await startSession(harness);
+    const events = record(session);
+    const agent = harness.agent();
+    const turn = session.prompt("/swarm port the parser");
+    await until(() => agent.prompts.length === 1, "prompt");
+    callSwarm(agent);
+    post("coordinator", "@alpha Port the lexer.", { kind: "brief" });
+    roster({ alpha: worker("conv-a") });
+    step("conv-a", { type: "PLANNER_RESPONSE", step_index: 1, tool_calls: [{ name: "view_file", args: { Path: '"/work/lexer.ts"' } }] });
+    step("conv-a", { type: "GENERIC", step_index: 2, content: "file" });
+
+    const swarm = `swarm:${SESSION}`;
+    const alpha = `${swarm}:conv-a`;
+    await until(() => events.some((event) => event.type === "tool.completed" && event.subagentId === alpha), "alpha's step");
+    expect(about(events, swarm)[0]).toMatchObject({
+      type: "subagent.started", subagent: { name: "Port the parser", kind: "workflow", workflow: { type: "swarm" }, background: true },
+    });
+    expect(about(events, alpha)[0]).toMatchObject({
+      type: "subagent.started", subagentId: swarm, subagent: { name: "@alpha", task: "Port the lexer.", model: "gemini-4-neon-high" },
+    });
+
+    // Posting and waiting are the board's and the state's to show, not steps.
+    post("alpha", "Lexer is ported.");
+    step("conv-a", { type: "PLANNER_RESPONSE", step_index: 3, tool_calls: [{ name: "post_message", args: {} }, { name: "swarm_wait", args: {} }] });
+    step("conv-a", { type: "GENERIC", step_index: 4, content: "posted" });
+    step("conv-a", { type: "GENERIC", step_index: 5, content: "waiting" });
+    await until(() => about(events, alpha).some((event) => event.type === "subagent.updated" && event.state === "waiting"), "alpha waits");
+    await until(() => events.filter((event) => event.type === "workflow.message").length === 2, "posts");
+    expect(events.filter((event) => event.type === "workflow.message")).toMatchObject([
+      { author: "@coordinator", text: "Port the lexer.", brief: true, subagentId: swarm },
+      { author: "@alpha", text: "Lexer is ported.", at: Date.parse("2027-01-01T16:34:22"), subagentId: swarm },
+    ]);
+    expect(events.filter((event) => event.type === "tool.started" && event.subagentId === alpha)).toHaveLength(1);
+
+    // The coordinator is still at it, however long it takes.
+    await new Promise((done) => setTimeout(done, 60));
+    expect(events.some((event) => event.type === "subagent.completed")).toBe(false);
+    agent.answerPrompt();
+    await turn;
+    await until(() => about(events, swarm).at(-1)?.type === "subagent.completed", "swarm rests");
+    expect(about(events, alpha).at(-1)).toMatchObject({ type: "subagent.completed", outcome: "success", summary: "Lexer is ported." });
+
+    // The next turn wakes it.
+    const next = session.prompt("and the tests?");
+    await until(() => agent.prompts.length === 1, "second prompt");
+    post("coordinator", "@alpha Now the tests.");
+    step("conv-a", { type: "SYSTEM_MESSAGE", step_index: 6, content: "new message" });
+    await until(() => about(events, alpha).at(-1)?.type === "subagent.updated", "alpha wakes");
+    expect(about(events, swarm).at(-1)).toMatchObject({ type: "subagent.updated", state: "running" });
+    expect(about(events, alpha).at(-1)).toMatchObject({ state: "running" });
+
+    // Killed at work, rather than when it was done.
+    roster({ alpha: worker("conv-a", { killed: true }) });
+    await until(() => about(events, alpha).at(-1)?.type === "subagent.completed", "alpha is killed");
+    expect(about(events, alpha).at(-1)).toMatchObject({ outcome: "canceled" });
+    agent.answerPrompt();
+    await next;
+    await until(() => about(events, swarm).at(-1)?.type === "subagent.completed", "swarm rests again");
+    await session.close();
+  });
+
+  it("does not replay a resumed session's swarm, and picks it up when a worker wakes", async () => {
+    post("coordinator", "@alpha Port the lexer.", { kind: "brief" });
+    post("alpha", "Lexer is ported.");
+    roster({ alpha: worker("conv-a"), beta: worker("conv-b", { killed: true }) });
+    step("conv-a", { type: "PLANNER_RESPONSE", step_index: 1, content: "Done." });
+    const harness = swarmHarness();
+    const session = await startSession(harness, { resume: SESSION });
+    const events = record(session);
+    const agent = harness.agent();
+    const turn = session.prompt("go on");
+    await until(() => agent.prompts.length === 1, "prompt");
+    await new Promise((done) => setTimeout(done, 40));
+    expect(events.some((event) => "subagent" in event || event.type === "workflow.message")).toBe(false);
+
+    step("conv-a", { type: "SYSTEM_MESSAGE", step_index: 2, content: "new message" });
+    await until(() => events.some((event) => event.type === "subagent.started" && event.subagentId !== undefined), "alpha wakes");
+    expect(events.filter((event) => event.type === "subagent.started")).toMatchObject([
+      { subagent: { id: `swarm:${SESSION}`, name: "Port the parser" } },
+      { subagent: { name: "@alpha", task: "Port the lexer." } },
+    ]);
+    agent.answerPrompt();
+    await turn;
+    await session.close();
   });
 });

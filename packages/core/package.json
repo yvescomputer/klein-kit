@@ -1,6 +1,6 @@
 {
   "name": "@klein-kit/core",
-  "version": "1.3.0",
+  "version": "1.4.0-next.1",
   "description": "Protocol-native TypeScript clients for local coding agents: Codex App Server, Claude Agent SDK, OpenCode, Cursor, Pi, and Antigravity behind one unified session API.",
   "license": "MIT",
   "author": "Yves Computer Company",

@@ -13,9 +13,17 @@ import {
   type LaunchedSubagent,
   type TranslatedEmit,
 } from "./protocol.js";
+import { JsonLinesTail } from "../../internal/transcript.js";
+import { parsePost, SwarmRosterFile, swarmDir, WorkerRun, type SwarmMember, type SwarmPost } from "./swarm.js";
 
 /** Default cadence for tailing Antigravity parent/child transcripts while subagents run. */
 const DEFAULT_POLL_MS = 350;
+
+/**
+ * How long a swarm is still before it counts as done. A post wakes a worker a
+ * moment before the worker's transcript says so.
+ */
+const DEFAULT_SWARM_REST_MS = 3000;
 
 /** Tools that spawn a background Antigravity subagent with its own transcript. */
 const SUBAGENT_TOOLS = new Set(["invoke_subagent", "start_subagent"]);
@@ -230,6 +238,34 @@ interface TrackedSubagent {
   pendingCalls: PendingChildCall[];
   lastStepStatus?: string;
   settled: boolean;
+  /** Set for a swarm's worker, which sleeps and wakes rather than reporting back once. */
+  worker?: SwarmWorker;
+}
+
+interface SwarmWorker {
+  run: WorkerRun;
+  /** What the session last heard: not yet of it, or how it stands. */
+  told: "nothing" | "running" | "waiting" | "done";
+  /** The last thing it said, for a worker that never posted. */
+  reply?: string;
+}
+
+/** Calls that only move a swarm along: what they post is on its board, and waiting is a state. */
+const SWARM_TALK = new Set(["post_message", "swarm_wait"]);
+
+interface Swarm {
+  info: SubagentInfo;
+  roster: SwarmRosterFile;
+  board: JsonLinesTail;
+  /** By the worker's name: what it was asked, and what it posted last. */
+  briefs: Map<string, string>;
+  lastPosts: Map<string, string>;
+  /** By conversation: a name can be given again after its worker was killed. */
+  members: Map<string, TrackedSubagent>;
+  /** What the session last heard: not yet of it, at work, or done for now. */
+  told: "nothing" | "running" | "done";
+  /** When something last happened in it. */
+  movedAt: number;
 }
 
 interface ParentToolCall {
@@ -245,6 +281,9 @@ export interface AntigravitySubagentTrackerOptions {
   reader?: TranscriptReader;
   pollMs?: number;
   emit: TranslatedEmit;
+  /** Whether the session's own agent, a swarm's coordinator, is in a turn. */
+  turnActive?: () => boolean;
+  swarmRestMs?: number;
 }
 
 /**
@@ -280,6 +319,12 @@ export class AntigravitySubagentTracker {
   /** Conversation ids killed before their transcript binding arrived. */
   readonly #pendingKills = new Set<string>();
 
+  readonly #turnActive: () => boolean;
+  readonly #swarmRestMs: number;
+  /** Set once the coordinator called `swarm`, or for the one a resumed session has. */
+  #swarm: Swarm | undefined;
+  #swarmCalled = false;
+
   #timer: ReturnType<typeof setTimeout> | undefined;
   #polling = false;
   #stopped = false;
@@ -290,6 +335,20 @@ export class AntigravitySubagentTracker {
     this.#reader = options.reader ?? defaultTranscriptReader;
     this.#pollMs = options.pollMs ?? DEFAULT_POLL_MS;
     this.#emit = options.emit;
+    this.#turnActive = options.turnActive ?? (() => false);
+    this.#swarmRestMs = options.swarmRestMs ?? DEFAULT_SWARM_REST_MS;
+  }
+
+  /** The coordinator used its `swarm` tool. */
+  swarmCalled(): void {
+    this.#swarmCalled = true;
+    this.#openSwarm();
+    this.#ensurePolling();
+  }
+
+  /** A turn began: it may wake the swarm of an earlier one. */
+  turnStarted(): void {
+    if (this.#swarm !== undefined) this.#ensurePolling();
   }
 
   /** Bind this tracker to the parent ACP session id; skips pre-existing history on resume. */
@@ -298,7 +357,9 @@ export class AntigravitySubagentTracker {
     const path = transcriptPathFor(this.#brainDir, parentSessionId);
     const initialOffset = resume ? ((await this.#reader.size(path)) ?? 0) : 0;
     this.#parentTailer = new TranscriptTailer(path, initialOffset);
-    if (this.#active.size > 0) this.#ensurePolling();
+    if (resume) await this.#resumeSwarm(parentSessionId);
+    else if (this.#swarmCalled) this.#openSwarm();
+    if (this.#busy()) this.#ensurePolling();
   }
 
   /** Register a background subagent launched over ACP. */
@@ -325,7 +386,7 @@ export class AntigravitySubagentTracker {
       tracked.settled = true;
       this.#active.delete(subagentId);
     }
-    if (this.#active.size === 0) this.#clearTimer();
+    if (!this.#busy()) this.#clearTimer();
   }
 
   /** Mark killed subagents as canceled (called when `manage_subagents` kills them). */
@@ -372,9 +433,11 @@ export class AntigravitySubagentTracker {
           await this.#tailChild(tracked);
         }
       }
+      // After the workers' steps: who sleeps is read from those.
+      await this.#readSwarm();
     } finally {
       this.#polling = false;
-      if (this.#active.size === 0) this.#clearTimer();
+      if (!this.#busy()) this.#clearTimer();
     }
   }
 
@@ -391,10 +454,191 @@ export class AntigravitySubagentTracker {
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       void this.pollOnce().finally(() => {
-        if (!this.#stopped && this.#active.size > 0) this.#ensurePolling();
+        if (!this.#stopped && this.#busy()) this.#ensurePolling();
       });
     }, this.#pollMs);
     this.#timer.unref?.();
+  }
+
+  /** Whether there is anything left to read for. */
+  #busy(): boolean {
+    // A swarm's sleeping workers stay tracked, for when they wake.
+    for (const tracked of this.#active.values()) if (tracked.worker === undefined) return true;
+    return this.#swarm !== undefined && (this.#swarm.told === "running" || this.#turnActive());
+  }
+
+  #openSwarm(): Swarm | undefined {
+    if (this.#swarm !== undefined || this.#parentSessionId === undefined) return this.#swarm;
+    const dir = swarmDir(this.#brainDir, this.#parentSessionId);
+    this.#swarm = {
+      info: {
+        id: `swarm:${this.#parentSessionId}`,
+        native: true,
+        background: true,
+        kind: "workflow",
+        workflow: { type: "swarm" },
+      },
+      roster: new SwarmRosterFile(dir),
+      board: new JsonLinesTail(join(dir, "board.jsonl")),
+      briefs: new Map(),
+      lastPosts: new Map(),
+      members: new Map(),
+      told: "nothing",
+      movedAt: Date.now(),
+    };
+    return this.#swarm;
+  }
+
+  /** Picks up the swarm of a resumed session where it is: what happened in it before is history. */
+  async #resumeSwarm(parentSessionId: string): Promise<void> {
+    const found = new SwarmRosterFile(swarmDir(this.#brainDir, parentSessionId)).read();
+    if (found === undefined || found.roster.members.length === 0) return;
+    const swarm = this.#openSwarm();
+    if (swarm === undefined) return;
+    if (found.roster.title !== undefined) swarm.info = { ...swarm.info, name: found.roster.title };
+    this.#readPosts(swarm);
+    for (const member of found.roster.members) {
+      const path = transcriptPathFor(this.#brainDir, member.conversationId);
+      const tracked = this.#addMember(swarm, member, (await this.#reader.size(path)) ?? 0);
+      if (member.killed) {
+        tracked.settled = true;
+        this.#active.delete(tracked.subagentId);
+      }
+    }
+  }
+
+  async #readSwarm(): Promise<void> {
+    const swarm = this.#swarm;
+    if (swarm === undefined || this.#stopped) return;
+    // The posts first: a worker's brief is among them.
+    const posts = this.#readPosts(swarm);
+    const changed = swarm.roster.read();
+    if (changed !== undefined) {
+      const { title, members } = changed.roster;
+      if (title !== undefined && title !== swarm.info.name) {
+        swarm.info = { ...swarm.info, name: title };
+        if (swarm.told !== "nothing") this.#emit({ type: "subagent.updated", subagent: swarm.info, raw: changed.raw });
+      }
+      for (const member of members) await this.#readMember(swarm, member, changed.raw);
+    }
+    // Posts can be there a moment before the roster; they wait for a swarm to belong to.
+    if (posts.length > 0) this.#wakeSwarm(swarm, posts[0]!.line);
+    for (const { post, line } of posts) {
+      this.#emit({
+        type: "workflow.message",
+        author: `@${post.author}`,
+        text: post.text,
+        at: post.at,
+        ...(post.briefFor !== undefined ? { brief: true as const } : {}),
+        subagentId: swarm.info.id,
+        raw: line,
+      });
+    }
+    this.#restSwarm(swarm);
+  }
+
+  #readPosts(swarm: Swarm): { post: SwarmPost; line: AcpRecord }[] {
+    return swarm.board.read().flatMap((line) => {
+      const post = parsePost(line);
+      if (post === undefined) return [];
+      if (post.briefFor !== undefined) swarm.briefs.set(post.briefFor, post.text);
+      else swarm.lastPosts.set(post.author, post.text);
+      return [{ post, line }];
+    });
+  }
+
+  async #readMember(swarm: Swarm, member: SwarmMember, raw: AcpRecord): Promise<void> {
+    let tracked = swarm.members.get(member.conversationId);
+    if (tracked === undefined) {
+      tracked = this.#addMember(swarm, member, 0);
+      this.#wakeWorker(swarm, tracked, raw);
+      await this.#tailChild(tracked);
+    } else if (member.model !== undefined && member.model !== tracked.info.model) {
+      tracked.info = { ...tracked.info, model: member.model };
+      if (tracked.worker?.told !== "nothing") {
+        this.#emit({ type: "subagent.updated", subagent: tracked.info, subagentId: swarm.info.id, raw });
+      }
+    }
+    if (!member.killed || tracked.settled) return;
+    const { told, run } = tracked.worker ?? {};
+    if (told === "nothing" || told === "done") {
+      tracked.settled = true;
+      this.#active.delete(tracked.subagentId);
+      return;
+    }
+    // Workers are killed when their work is done as well as to stop them.
+    this.#settle(tracked, run?.waiting === true ? "success" : "canceled", workerSummary(swarm, tracked), raw);
+  }
+
+  #addMember(swarm: Swarm, member: SwarmMember, offset: number): TrackedSubagent {
+    const task = swarm.briefs.get(member.name);
+    const info: SubagentInfo = {
+      id: `${swarm.info.id}:${member.conversationId}`,
+      name: `@${member.name}`,
+      ...(task !== undefined ? { task } : {}),
+      native: true,
+      ...(member.model !== undefined ? { model: member.model } : {}),
+    };
+    const tracked: TrackedSubagent = {
+      subagentId: info.id,
+      info,
+      parentSubagentId: swarm.info.id,
+      conversationId: member.conversationId,
+      tailer: new TranscriptTailer(transcriptPathFor(this.#brainDir, member.conversationId), offset),
+      pendingCalls: [],
+      settled: false,
+      worker: { run: new WorkerRun(), told: "nothing" },
+    };
+    swarm.members.set(member.conversationId, tracked);
+    this.#active.set(info.id, tracked);
+    this.#byConversationId.set(member.conversationId, tracked);
+    return tracked;
+  }
+
+  #wakeSwarm(swarm: Swarm, raw: unknown): void {
+    swarm.movedAt = Date.now();
+    if (swarm.told === "nothing") this.#emit({ type: "subagent.started", subagent: swarm.info, raw });
+    else if (swarm.told === "done") this.#emit({ type: "subagent.updated", subagent: swarm.info, state: "running", raw });
+    swarm.told = "running";
+  }
+
+  #wakeWorker(swarm: Swarm, tracked: TrackedSubagent, raw: unknown): void {
+    this.#wakeSwarm(swarm, raw);
+    const { worker, info } = tracked;
+    if (worker === undefined) return;
+    if (worker.told === "nothing") {
+      this.#emit({ type: "subagent.started", subagent: info, subagentId: swarm.info.id, raw });
+    } else if (worker.told !== "running") {
+      this.#emit({ type: "subagent.updated", subagent: info, state: "running", subagentId: swarm.info.id, raw });
+    }
+    worker.told = "running";
+  }
+
+  /**
+   * The swarm is done for now once everyone sleeps and the coordinator's turn
+   * is over. Nobody says so: it can be woken again by the next turn.
+   */
+  #restSwarm(swarm: Swarm): void {
+    if (swarm.told !== "running" || this.#turnActive()) return;
+    if (Date.now() - swarm.movedAt < this.#swarmRestMs) return;
+    const awake = [...swarm.members.values()].filter((member) => !member.settled && member.worker?.told !== "done");
+    if (awake.some((member) => member.worker?.told === "running")) return;
+    const raw = { swarm: swarm.info.id, state: "resting" };
+    for (const member of awake) {
+      if (member.worker === undefined || member.worker.told === "nothing") continue;
+      member.worker.told = "done";
+      const summary = workerSummary(swarm, member);
+      this.#emit({
+        type: "subagent.completed",
+        subagent: member.info,
+        outcome: "success",
+        ...(summary !== undefined ? { summary } : {}),
+        subagentId: swarm.info.id,
+        raw,
+      });
+    }
+    swarm.told = "done";
+    this.#emit({ type: "subagent.completed", subagent: swarm.info, outcome: "success", raw });
   }
 
   #clearTimer(): void {
@@ -498,9 +742,22 @@ export class AntigravitySubagentTracker {
   async #tailChild(tracked: TrackedSubagent): Promise<void> {
     if (!tracked.tailer || tracked.settled) return;
     const lines = await tracked.tailer.readLines(this.#reader);
+    const { worker } = tracked;
+    if (worker !== undefined && this.#swarm !== undefined && lines.length > 0) this.#wakeWorker(this.#swarm, tracked, lines[0]);
     for (const entry of lines) {
       if (tracked.settled) break;
+      worker?.run.step(entry);
       await this.#processChildLine(tracked, entry);
+    }
+    if (worker?.told === "running" && worker.run.waiting) {
+      worker.told = "waiting";
+      this.#emit({
+        type: "subagent.updated",
+        subagent: tracked.info,
+        state: "waiting",
+        ...(tracked.parentSubagentId !== undefined ? { subagentId: tracked.parentSubagentId } : {}),
+        raw: lines.at(-1),
+      });
     }
   }
 
@@ -522,9 +779,14 @@ export class AntigravitySubagentTracker {
       if (content && calls.length > 0) {
         this.#emit({ type: "message.completed", text: content, subagentId: tracked.subagentId, raw: entry });
       }
+      if (content && calls.length === 0 && tracked.worker !== undefined) tracked.worker.reply = content;
       for (let i = 0; i < calls.length; i++) {
         const call = calls[i]!;
         const name = str(call, "name") ?? "tool";
+        if (tracked.worker !== undefined && SWARM_TALK.has(name)) {
+          tracked.pendingCalls.push({ kind: "skip" });
+          continue;
+        }
         const input = parseTranscriptArgs(call["args"]);
         const toolId = `${tracked.subagentId}:s${stepIndex}:c${i}`;
 
@@ -664,8 +926,12 @@ export class AntigravitySubagentTracker {
       raw,
     });
 
-    if (this.#active.size === 0) this.#clearTimer();
+    if (!this.#busy()) this.#clearTimer();
   }
+}
+
+function workerSummary(swarm: Swarm, { info, worker }: TrackedSubagent): string | undefined {
+  return swarm.lastPosts.get(info.name?.slice(1) ?? "") ?? worker?.reply;
 }
 
 function findLaunchMatch(unbound: readonly LaunchedSubagent[], call: ParentToolCall | undefined): number {

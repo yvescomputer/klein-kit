@@ -108,6 +108,8 @@ export interface AntigravityRuntime {
   transcriptReader?: TranscriptReader;
   /** Override subagent transcript poll cadence in ms (tests). */
   subagentPollMs?: number;
+  /** Override how long a still swarm takes to count as done, in ms (tests). */
+  swarmRestMs?: number;
 }
 
 const defaultRuntime: AntigravityRuntime = {
@@ -242,12 +244,15 @@ export class AntigravitySession extends BaseSession {
       servers: this.#servers,
       ...(runtime.transcriptReader ? { reader: runtime.transcriptReader } : {}),
       ...(runtime.subagentPollMs !== undefined ? { pollMs: runtime.subagentPollMs } : {}),
+      ...(runtime.swarmRestMs !== undefined ? { swarmRestMs: runtime.swarmRestMs } : {}),
       emit: (event) => this.#emit(event),
+      turnActive: () => this.turnActive,
     });
     this.#stream = new AcpUpdateStream(this.#servers, {
       onLaunched: (launch) => this.#subagents.registerLaunch(launch),
       onLaunchFailed: (subagentId) => this.#subagents.cancelLaunch(subagentId),
       onKilled: (ids) => this.#subagents.kill(ids),
+      onSwarm: () => this.#subagents.swarmCalled(),
     });
     this.#unsubscribe = [
       connection.onMessage((message) => this.#receive(message)),
@@ -280,7 +285,7 @@ export class AntigravitySession extends BaseSession {
       {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: "klein", title: "Klein", version: "1.3.0" },
+        clientInfo: { name: "klein", title: "Klein", version: "1.4.0-next.1" },
       },
       START_TIMEOUT_MS,
     );
@@ -386,6 +391,7 @@ export class AntigravitySession extends BaseSession {
   }
 
   protected async sendNative(input: UserInput, turnOptions: TurnOptions, turnId: string): Promise<void> {
+    this.#subagents.turnStarted();
     if (turnOptions.providerOptions !== undefined && !this.#noticedProviderOptions) {
       this.#noticedProviderOptions = true;
       this.emit({ type: "notice", level: "warning", message: "Antigravity defines no TurnOptions.providerOptions; ignoring them", turnId });

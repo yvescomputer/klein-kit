@@ -430,6 +430,13 @@ export class SessionHost {
         if (event.subagentId === undefined && event.subagent.background) this.#background.add(event.subagent.id);
         this.#refreshIdle();
         break;
+      case "subagent.updated":
+        // One that reported back was sent a follow-up, or a resting swarm woke.
+        if (event.state === "running" && event.subagentId === undefined && event.subagent.background) {
+          this.#background.add(event.subagent.id);
+          this.#refreshIdle();
+        }
+        break;
       case "subagent.completed":
         if (event.subagentId === undefined) this.#background.delete(event.subagent.id);
         this.#refreshIdle();

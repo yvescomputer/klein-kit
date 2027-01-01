@@ -368,7 +368,7 @@ describe("Codex App Server adapter", () => {
     expect(connection.requests[0]).toEqual({
       method: "initialize",
       params: {
-        clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.3.0" },
+        clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.4.0-next.1" },
         capabilities: { experimentalApi: true, requestAttestation: false },
       },
     });
@@ -1240,6 +1240,91 @@ describe("Codex App Server adapter", () => {
     connection.emit(completedTurn());
     await expect(turn).resolves.toMatchObject({ stopReason: "completed" });
     await session.close();
+  });
+
+  describe("Ultra", () => {
+    async function ultra(effort: "ultra" | "high") {
+      const connection = new FakeConnection();
+      const session = new CodexSession(createCodexAdapter().capabilities, { reasoningEffort: effort }, connection);
+      await session.initialize();
+      const events: AgentEvent[] = [];
+      for (const type of ["subagent.started", "subagent.updated", "subagent.completed", "turn.completed"] as const) {
+        session.on(type, (event) => events.push(event));
+      }
+      const activity = (kind: string, name: string) => {
+        for (const method of ["item/started", "item/completed"]) {
+          connection.emit(notification(method, {
+            threadId: "thread-native-1",
+            turnId: "turn-native-1",
+            item: { type: "subAgentActivity", id: `${kind}-${name}`, kind, agentThreadId: `t-${name}`, agentPath: `/root/${name}`, model: kind === "started" ? "gpt-6.3-astra" : null, reasoningEffort: null },
+          }));
+        }
+      };
+      const agentTurn = (method: "turn/started" | "turn/completed", name: string) => connection.emit(notification(method, {
+        threadId: `t-${name}`,
+        turn: { id: `${name}-turn`, status: method === "turn/started" ? "inProgress" : "completed", items: [], error: null },
+      }));
+      return { connection, session, events, activity, agentTurn };
+    }
+    const brief = (event: AgentEvent) => "subagent" in event
+      ? [event.type, event.subagent.id, event.subagentId, "state" in event ? event.state : undefined].filter((part) => part !== undefined).join(" ")
+      : event.type;
+
+    it("groups the agents a turn delegates to, and ends with the turn once they are done", async () => {
+      const { connection, session, events, activity, agentTurn } = await ultra("ultra");
+      const turn = session.prompt("work it out");
+      await requestMade(connection, "turn/start");
+      for (const name of ["alpha", "beta"]) {
+        activity("started", name);
+        agentTurn("turn/started", name);
+      }
+      for (const name of ["alpha", "beta"]) {
+        activity("completed", name);
+        agentTurn("turn/completed", name);
+      }
+      // The turn goes on, so more agents could come.
+      expect(events.filter((event) => event.type === "subagent.completed").map(brief)).toEqual([
+        "subagent.completed t-alpha ultra:t-alpha",
+        "subagent.completed t-beta ultra:t-alpha",
+      ]);
+      connection.emit(completedTurn());
+      await turn;
+      expect(events[0]).toMatchObject({ type: "subagent.started", subagent: { kind: "workflow", workflow: { type: "ultra" } } });
+      expect(events[1]).toMatchObject({ type: "subagent.started", subagent: { name: "alpha", model: "gpt-6.3-astra" }, subagentId: "ultra:t-alpha" });
+      expect(events.slice(-2).map(brief)).toEqual(["subagent.completed ultra:t-alpha", "turn.completed"]);
+      await session.close();
+    });
+
+    it("stays open for agents that outlive the turn, and opens again for a follow-up", async () => {
+      const { connection, session, events, activity, agentTurn } = await ultra("ultra");
+      const turn = session.prompt("work it out");
+      await requestMade(connection, "turn/start");
+      activity("started", "alpha");
+      agentTurn("turn/started", "alpha");
+      connection.emit(completedTurn());
+      await turn;
+      expect(events.some((event) => event.type === "subagent.completed")).toBe(false);
+      agentTurn("turn/completed", "alpha");
+      expect(events.slice(-2).map(brief)).toEqual(["subagent.completed t-alpha ultra:t-alpha", "subagent.completed ultra:t-alpha"]);
+      agentTurn("turn/started", "alpha");
+      expect(events.slice(-2).map(brief)).toEqual(["subagent.updated ultra:t-alpha running", "subagent.updated t-alpha ultra:t-alpha running"]);
+      agentTurn("turn/completed", "alpha");
+      expect(events.slice(-2).map(brief)).toEqual(["subagent.completed t-alpha ultra:t-alpha", "subagent.completed ultra:t-alpha"]);
+      await session.close();
+    });
+
+    it("leaves agents on their own at any other effort", async () => {
+      const { connection, session, events, activity } = await ultra("high");
+      const turn = session.prompt("work it out");
+      await requestMade(connection, "turn/start");
+      activity("started", "alpha");
+      activity("completed", "alpha");
+      connection.emit(completedTurn());
+      await turn;
+      expect(events.filter((event) => "subagent" in event).every((event) => event.subagentId === undefined)).toBe(true);
+      expect(events.some((event) => "subagent" in event && event.subagent.kind === "workflow")).toBe(false);
+      await session.close();
+    });
   });
 
   it("scopes a spawned subagent thread's activity instead of dropping it", async () => {
