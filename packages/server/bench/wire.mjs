@@ -470,6 +470,8 @@ function terminalHost(log = false) {
 
 // ---- the three processes -------------------------------------------------------
 
+// A run that is killed takes its server and client with it.
+if (process.send) process.on("disconnect", () => process.exit(1));
 const say = (message) => process.send(message);
 const hear = (type) => new Promise((done) => process.on("message", function on(message) {
   if (message.type !== type) return;
