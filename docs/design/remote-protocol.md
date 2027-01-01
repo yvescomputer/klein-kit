@@ -51,6 +51,18 @@ With `push-sync` the server pushes the whole session list whenever something in 
 
 The session socket carries JSON text frames.
 
+### Compressed texts
+
+`permessage-deflate` is on where both sides offer it, but it only refers back 32 KB. To clients that activated `zstd` the server sends texts of 512 bytes or more as binary messages instead:
+
+| Bytes | |
+| --- | --- |
+| 0 | 1: a new zstd stream begins. 2: the last one goes on. 0: nothing follows, and the stream is over |
+| 1 to 4 | Length of the text in UTF-8 bytes, big endian |
+| 5 and on | The stream's next piece, flushed. It unpacks to exactly this text |
+
+The text is a frame as if it had come by itself, in this place among the others. The stream's window is 2^22 bytes. Clients give up on the connection, and on `zstd`, when a piece unpacks to more than it said or the text is longer than 100 MB. The server ends the stream after a minute without use, so neither side holds its memory. Nothing a client sends is compressed this way.
+
 - Endpoint: `ws://host:port/ws`. Default port **12199** (`0x2FA7` — International
   Klein Blue, `#002FA7`).
 - `GET /healthz` answers `{ "name": "klein-kit-server", "protocol": 1 }`.
