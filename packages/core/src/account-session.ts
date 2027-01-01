@@ -39,6 +39,34 @@ export function saidResetsAt(message: string, now = Date.now()): number | undefi
 const UNKNOWN_RESET_MS = 15 * 60_000;
 const ASK_PLAN_MS = 4_000;
 
+interface ReportedLimit { usedPercent?: number; resetsAt?: number }
+
+/** When the account's limit lifts: what its events said, what the message said, else what its plan says. */
+async function limitLiftsAt(
+  adapter: ProviderAdapter, options: SessionOptions, account: StoredProviderAccount,
+  limits: readonly ReportedLimit[], message: string, planned: boolean,
+): Promise<number | undefined> {
+  const reported = limits.filter((limit) => (limit.usedPercent ?? 0) >= 100)
+    .map((limit) => limit.resetsAt).filter((at): at is number => at !== undefined)
+    .map((at) => at < 1e12 ? at * 1000 : at).filter((at) => at > Date.now());
+  if (reported.length > 0) return Math.max(...reported);
+  const said = saidResetsAt(message);
+  if (said !== undefined || !planned) return said;
+  const binary = (await adapter.detect().catch(() => undefined))?.path;
+  return planResetsAt(adapter.id, accountEnvironment(account, { ...process.env, ...options.env }), binary, ASK_PLAN_MS).catch(() => undefined);
+}
+
+/** The only account there is has nothing to switch to, but one added once it is used up should be the one in use. */
+function noteLimits(session: AgentSession, adapter: ProviderAdapter, options: SessionOptions, account: StoredProviderAccount): void {
+  let limits: readonly ReportedLimit[] = [];
+  session.on("limits.updated", (event) => { limits = event.limits; });
+  session.on("turn.failed", ({ error }) => {
+    if (!isAccountLimit(error.code, error.message) || !isPlanLimit(error.code, error.message)) return;
+    void limitLiftsAt(adapter, options, account, limits, error.message, true)
+      .then((at) => coolDownAccount(adapter.id, account.id, at ?? Date.now() + UNKNOWN_RESET_MS), () => undefined);
+  });
+}
+
 type NativeOptions = SessionOptions & { resume?: string; fork?: boolean };
 export async function accountSession(
   adapter: ProviderAdapter,
@@ -48,7 +76,11 @@ export async function accountSession(
   await loadAccountCooldowns();
   const accounts = (preloadedAccounts ?? await providerAccounts(adapter.id)).filter((account) => account.enabled);
   // Preserve the native API (including steering) when no additional accounts exist.
-  if (accounts.length === 1) return adapter.createSession(options);
+  if (accounts.length === 1) {
+    const session = await adapter.createSession(options);
+    noteLimits(session, adapter, options, accounts[0]!);
+    return session;
+  }
   const first = accounts.findIndex((account) => accountCooldown(adapter.id, account.id) <= Date.now());
   const session = new AccountSession(adapter, options, accounts, Math.max(0, first));
   try { await session.initialize(); return session; }
@@ -60,7 +92,7 @@ export class AccountSession extends BaseSession {
   #child!: AgentSession;
   #index: number;
   #failure: { code?: string; message: string } | undefined;
-  #limits: Array<{ usedPercent?: number; resetsAt?: number }> = [];
+  #limits: ReportedLimit[] = [];
   #interrupted = false;
   #generation = 0;
   #progress = false;
@@ -111,22 +143,16 @@ export class AccountSession extends BaseSession {
       },
     });
   }
+  /** An account may have been given a label since this began. */
+  async #readNames(): Promise<void> {
+    const names = new Map((await providerAccounts(this.provider).catch(() => [])).map(({ id, name }) => [id, name]));
+    this.accounts = this.accounts.map((account) => ({ ...account, name: names.get(account.id) ?? account.name }));
+  }
   /** Accounts whose reset nobody said. */
   #guessed = new Set<string>();
   /** The first account that isn't waiting for its limit, the preferred one first. */
   #free(tried: ReadonlySet<string> = new Set()): number {
     return this.accounts.findIndex((candidate) => !tried.has(candidate.id) && accountCooldown(this.provider, candidate.id) <= Date.now());
-  }
-  /** When the account's limit lifts: what its events said, what the message said, else what its plan says. */
-  async #resetsAt(account: StoredProviderAccount, message: string, planned: boolean): Promise<number | undefined> {
-    const reported = this.#limits.filter((limit) => (limit.usedPercent ?? 0) >= 100)
-      .map((limit) => limit.resetsAt).filter((at): at is number => at !== undefined)
-      .map((at) => at < 1e12 ? at * 1000 : at).filter((at) => at > Date.now());
-    if (reported.length > 0) return Math.max(...reported);
-    const said = saidResetsAt(message);
-    if (said !== undefined || !planned) return said;
-    const binary = (await this.adapter.detect().catch(() => undefined))?.path;
-    return planResetsAt(this.provider, accountEnvironment(account, { ...process.env, ...this.initial.env }), binary, ASK_PLAN_MS).catch(() => undefined);
   }
   /** Go on under another account, from the same history where there is one. */
   async #switchTo(next: number, reason: AccountSwitch["reason"]): Promise<void> {
@@ -227,6 +253,7 @@ export class AccountSession extends BaseSession {
   }
   protected async sendNative(input: UserInput, options: TurnOptions, _turnId: string): Promise<void> {
     this.#interrupted = false;
+    await this.#readNames();
     const tried = new Set<string>();
     let nextInput = input;
     // Another chat may have found out already that this account is used up.
@@ -262,7 +289,7 @@ export class AccountSession extends BaseSession {
         return;
       }
       const planned = limited && isPlanLimit(terminalFailure?.code, message);
-      const resetsAt = limited ? await this.#resetsAt(account, message, planned) : undefined;
+      const resetsAt = limited ? await limitLiftsAt(this.adapter, this.initial, account, this.#limits, message, planned) : undefined;
       if (planned && resetsAt === undefined) this.#guessed.add(account.id); else this.#guessed.delete(account.id);
       coolDownAccount(this.provider, account.id, resetsAt ?? (planned ? Date.now() + UNKNOWN_RESET_MS : undefined));
       const next = this.#free(tried);

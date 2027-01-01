@@ -125,6 +125,7 @@ export type {
 
 export { listProviderAccounts, addProviderAccount, updateProviderAccount, removeProviderAccount, providerAccounts, accountEnvironment, SIGN_IN_ACCOUNT_PROVIDERS } from "./accounts.js";
 export type { ProviderAccount, AddProviderAccount, ProviderAccountChange, StoredProviderAccount } from "./accounts.js";
+export { isAccountLimit } from "./account-session.js";
 export { accountIdentity, describeProviderAccounts } from "./account-identity.js";
 export type { AccountIdentity, ProviderAccountStatus } from "./account-identity.js";
 export { WAKE_TOOLS, mayWakeLater } from "./wakes.js";

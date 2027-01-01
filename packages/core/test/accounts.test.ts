@@ -25,7 +25,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   await Promise.all(sessions.splice(0).map((session) => session.close()));
-  await Promise.all(folders.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+  await Promise.all(folders.splice(0).map((directory) => rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })));
   if (previous === undefined) delete process.env["KLEIN_ACCOUNTS_DIR"]; else process.env["KLEIN_ACCOUNTS_DIR"] = previous;
 });
 class FakeSession extends BaseSession {
@@ -69,7 +69,7 @@ async function harness(runs: Array<(session: FakeSession) => void>, { failResume
   const session = new AccountSession(adapter, {}, accounts, 0);
   sessions.push(session);
   await session.initialize();
-  return { session, children, options, accounts };
+  return { session, children, options, accounts, adapter };
 }
 describe("provider accounts", () => {
   it("copies Codex native history and its fork ancestor without touching credentials", async () => {
@@ -270,6 +270,16 @@ describe("provider accounts", () => {
     await session.prompt("task");
     expect(switches).toEqual([expect.objectContaining({ from: expect.objectContaining({ name: "Account 1" }), to: expect.objectContaining({ name: "Account 2" }), reason: "limit", resetsAt: resetsAt * 1000 })]);
   });
+  it("names the accounts as they are called now", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "klein-names-")); folders.push(directory);
+    process.env["KLEIN_ACCOUNTS_DIR"] = directory;
+    const { session, accounts } = await harness([(child) => child.fail(), (child) => child.succeed()]);
+    await writeFile(join(directory, "accounts.json"), JSON.stringify([{ ...accounts[1]!, label: "Work" }]));
+    const seen: string[] = [];
+    session.on("notice", (event) => { if (event.accountSwitch) seen.push(event.accountSwitch.to.name); });
+    await session.prompt("hello");
+    expect(seen).toEqual(["Work"]);
+  });
   it("doesn't make up a reset nobody gave, nor try the account on the next message", async () => {
     const { session, children } = await harness([(child) => child.fail(), (child) => child.succeed()]);
     const switches: Array<{ from: { id: string }; resetsAt?: number } | undefined> = [];
@@ -328,6 +338,14 @@ describe("provider accounts", () => {
     expect(saidResetsAt("Limit reached, resets in 1 day and 2 hours", 0)).toBe(26 * 60 * minute);
     expect(saidResetsAt("Too many requests, retry after 40 seconds", 0)).toBe(40_000);
     expect(saidResetsAt("usage limit reached", 0)).toBeUndefined();
+  });
+  it("remembers that the only account is used up, for when a second one is added", async () => {
+    const context = await harness([(child) => { child.limits(Date.now() + 3_600_000); child.fail(); }]);
+    const adapter = context.adapter;
+    const session = await accountSession(adapter, { env: { ACCOUNT: "0" } }, context.accounts); sessions.push(session as AccountSession);
+    expect(session).not.toBeInstanceOf(AccountSession);
+    await session.prompt("hello").then(() => undefined, () => undefined);
+    await vi.waitFor(() => expect(accountCooldown("claude", context.accounts[0]!.id)).toBeGreaterThan(Date.now() + 3_000_000));
   });
   it("keeps the limits another process wrote, and drops the ones that are over", async () => {
     const directory = await mkdtemp(join(tmpdir(), "klein-limits-")); folders.push(directory);

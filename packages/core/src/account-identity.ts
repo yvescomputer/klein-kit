@@ -10,6 +10,8 @@ import type { ProviderId } from "./types/provider.js";
 export interface AccountIdentity {
   signedIn?: boolean;
   email?: string;
+  /** Claude's organization or ChatGPT's workspace: one address can have several, each with limits of its own. */
+  plan?: string;
 }
 
 const TIMEOUT_MS = 10_000;
@@ -23,9 +25,10 @@ function parse(text: string): Record<string, unknown> {
     return {};
   }
 }
-const found = (signedIn: unknown, email: unknown): AccountIdentity => ({
+const found = (signedIn: unknown, email: unknown, plan?: unknown): AccountIdentity => ({
   ...(typeof signedIn === "boolean" ? { signedIn } : {}),
   ...(signedIn !== false && typeof email === "string" && EMAIL_RE.test(email) ? { email: EMAIL_RE.exec(email)![0] } : {}),
+  ...(signedIn !== false && typeof plan === "string" && plan !== "" ? { plan } : {}),
 });
 
 /** The address in Codex's ID token: read, never checked, and only ever shown. */
@@ -41,13 +44,13 @@ async function readIdentity(account: StoredProviderAccount, binary: string, base
     case "claude": {
       // Leaves with 1 when signed out and still prints its answer.
       const answer = parse((await run(["auth", "status", "--json"]))?.stdout ?? "");
-      return found(answer["loggedIn"], answer["email"]);
+      return found(answer["loggedIn"], answer["email"], answer["orgId"]);
     }
     case "codex": {
       const home = env["CODEX_HOME"] || join(userHome({ platform: currentPlatform.platform, env, home: currentPlatform.home }), ".codex");
       const auth = parse(await readFile(join(home, "auth.json"), "utf8").catch(() => ""));
       const tokens = auth["tokens"] as Record<string, unknown> | null | undefined;
-      if (tokens || auth["OPENAI_API_KEY"]) return found(true, tokenEmail(tokens?.["id_token"]));
+      if (tokens || auth["OPENAI_API_KEY"]) return found(true, tokenEmail(tokens?.["id_token"]), tokens?.["account_id"]);
       // Codex can keep its sign-in in the system's keyring, which only it reads.
       const status = await run(["login", "status"]);
       return status === undefined ? {} : { signedIn: status.code === 0 };
