@@ -31,4 +31,4 @@ export {
   isTailscaleIpv4,
   parseRemoteComputer,
 } from "@klein-kit/protocol";
-export type { DecodedPairCode, HealthzInfo, InitialPrompt, PairExchangeResult, WireAccount, WireAccounts } from "@klein-kit/protocol";
+export type { DecodedPairCode, HealthzInfo, InitialPrompt, PairExchangeResult, SessionHistory, WireAccount, WireAccounts } from "@klein-kit/protocol";

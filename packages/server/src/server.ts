@@ -83,6 +83,7 @@ import type { MachineOptions } from "./machine-monitor.js";
 import { MachineHost } from "./machine-host.js";
 import { BackgroundWorkflows } from "./machine-workflows.js";
 import type { WorkflowSubscriber } from "./workflow-host.js";
+import { HistoryVersions } from "./history-versions.js";
 import { OpError, toWireError } from "./op-error.js";
 import { listDirectory, makeDirectory, MAX_REPO_PATHS, repoIdentities } from "./browse.js";
 import { handleMcpRequest } from "./mcp.js";
@@ -1201,6 +1202,8 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
     };
   };
 
+  const historyVersions = new HistoryVersions();
+
   const sendFrame = (conn: ClientConn, frame: unknown): void => {
     if (conn.socket.readyState === WebSocket.OPEN) conn.socket.send(JSON.stringify(frame));
   };
@@ -1498,11 +1501,12 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       }).catch(() => false);
       return { warmed: warmed === true };
     },
-    "session.history": (_conn, params) => {
+    "session.history": async (_conn, params) => {
       if (typeof params?.sessionId !== "string" || !options.sessionSource?.history) {
         throw new OpError("BAD_REQUEST", "session.history requires a desktop session id");
       }
-      return options.sessionSource.history(params.sessionId);
+      const history = await options.sessionSource.history(params.sessionId);
+      return typeof params.ifNoneMatch === "string" ? historyVersions.answer(params.sessionId, history, params.ifNoneMatch) : history;
     },
     "session.attach": (conn, params, afterReply) => {
       if (typeof params?.sessionId !== "string") throw new OpError("BAD_REQUEST", "session.attach requires sessionId");
@@ -2405,7 +2409,7 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
         ...SERVER_CAPABILITIES,
         ...(computerHost ? ["paired-computer" as const] : []),
         ...(remote ? ["remote-control" as const] : []),
-        ...(options.sessionSource?.history ? ["session-history" as const] : []),
+        ...(options.sessionSource?.history ? ["session-history" as const, "history-changes" as const] : []),
       ],
       ...(conn.capabilities.size > 0 ? { activeCapabilities: [...conn.capabilities] } : {}),
     };

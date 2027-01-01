@@ -31,6 +31,7 @@ import type {
   RemoteHandoff,
   ServerFrame,
   ServerSettings,
+  SessionHistory,
   SessionInfo,
   WireAccounts,
   WireCapability,
@@ -38,6 +39,7 @@ import type {
 import { RemoteError, connectionLost, describeSocketFailure, reconstructError } from "./errors.js";
 import { connectRemoteScreen } from "./remote-screen.js";
 import type { RemoteScreen } from "./remote-screen.js";
+import { HistoryCache } from "./history-cache.js";
 import { RemoteAgentSession } from "./session.js";
 import type { SessionRpc } from "./session.js";
 import { normalizeServerUrl } from "./url.js";
@@ -335,6 +337,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   #maxUploadBytes: number | undefined;
   #serverCapabilities = new Set<WireCapability>();
   #activeCapabilities = new Set<WireCapability>();
+  #histories = new HistoryCache();
   #etagCache = new Map<string, { etag: string; value: unknown }>();
 
   #nextId = 1;
@@ -1327,6 +1330,20 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     return result.sessions;
   }
 
+  /**
+   * A desktop's saved conversation (servers with `session-history`). Chats
+   * opened lately are remembered, and then only what is new in them travels.
+   */
+  async sessionHistory(sessionId: string): Promise<SessionHistory> {
+    if (!this.#serverCapabilities.has("history-changes")) return this.request("session.history", { sessionId });
+    const ask = async (etag = ""): Promise<SessionHistory | undefined> =>
+      this.#histories.take(sessionId, await this.request("session.history", { sessionId, ifNoneMatch: etag }));
+    return (await ask(this.#histories.etag(sessionId)))
+      // Two asked at once, and the other's answer took the place of the one this builds on.
+      ?? (await ask(this.#histories.etag(sessionId)))
+      ?? (await ask())!;
+  }
+
   /** ETag-cached wrapper around `projects.list`. */
   async listProjects(): Promise<ProjectInfo[]> {
     const key = "projects.list";
@@ -1707,6 +1724,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     }
     this.#pendingCloses.clear();
     this.#etagCache.clear();
+    this.#histories.clear();
     for (const mirror of [...this.#sessions.values()]) {
       mirror.markDetached("client closed");
     }
