@@ -580,6 +580,7 @@ export class SessionHost {
           : {}),
         ...(this.model !== undefined ? { model: this.model } : {}),
         ...(this.permissionMode !== undefined ? { permissionMode: this.permissionMode } : {}),
+        ...(this.session.account !== undefined ? { account: this.session.account } : {}),
         live: this.live,
         seq: this.#seq,
         taskState: {
@@ -619,6 +620,7 @@ export class SessionHost {
         : {}),
       ...(this.model !== undefined ? { model: this.model } : {}),
       ...(this.permissionMode !== undefined ? { permissionMode: this.permissionMode } : {}),
+      ...(this.session.account !== undefined ? { account: this.session.account } : {}),
       live: this.live,
       seq: this.#seq,
       taskState: this.session.taskState,
