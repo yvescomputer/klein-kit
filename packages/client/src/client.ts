@@ -223,6 +223,8 @@ interface PendingRequest {
   op: OpName;
   resolve: (value: never) => void;
   reject: (error: Error) => void;
+  /** Runs synchronously on frame receipt, before subsequent frames in the same TCP burst. */
+  onResult?: (value: never) => void;
 }
 
 interface ParkedPrompt {
@@ -235,6 +237,8 @@ const BACKOFF_BASE_MS = 150;
 const STABLE_RESET_MS = 20_000;
 /** Ping timeout for an on-demand link check: after sleep, waiting the full ping timeout is too slow. */
 const CHECK_TIMEOUT_MS = 2_000;
+/** Only abort an in-flight reconnect dial on checkNow() once it has been stuck this long, so focus bursts never starve a slow link. */
+const STUCK_DIAL_MS = 1_500;
 /** A ping's wait is counted in this many looks at the link, not by the clock: a computer that slept isn't fooled. */
 const PING_LOOKS = 4;
 const CLIENT_WIRE_CAPABILITIES: readonly WireCapability[] = [
@@ -332,6 +336,8 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   #nextId = 1;
   #pending = new Map<number, PendingRequest>();
   #parkedPrompts: ParkedPrompt[] = [];
+  /** Prompts currently on the wire awaiting server acknowledgment, per session. */
+  #inFlightPrompts = new Map<string, Set<string>>();
   /** Sessions closed while offline; the close is sent once the connection is back. */
   #pendingCloses = new Set<string>();
   #sessions = new Map<string, RemoteAgentSession>();
@@ -346,6 +352,8 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
 
   #attempt = 0;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  #cancelDial: (() => void) | undefined;
+  #dialStartedAt = 0;
   #stableTimer: ReturnType<typeof setTimeout> | undefined;
   #pingTimer: ReturnType<typeof setInterval> | undefined;
   #pingInFlight = false;
@@ -526,14 +534,30 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     };
 
     let socket: WebSocketLike | undefined;
+    const dialAbort = new AbortController();
+    const clearDial = (): void => {
+      if (this.#cancelDial === cancelDial) {
+        this.#cancelDial = undefined;
+        this.#dialStartedAt = 0;
+      }
+    };
+    const cancelDial = (): void => {
+      clearDial();
+      if (this.#generation !== generation) return;
+      this.#generation++;
+      clearTimeout(helloTimer);
+      dialAbort.abort();
+      if (socket?.terminate) socket.terminate();
+      else socket?.close();
+    };
+    this.#cancelDial = cancelDial;
+    this.#dialStartedAt = Date.now();
+
     const helloTimer = setTimeout(() => {
       if (!this.#helloSeen && this.#generation === generation) {
         // Retire this attempt first, so a hello (or a pinned TLS socket)
         // that turns up late is ignored rather than reviving it.
-        this.#generation++;
-        // The upgrade may be done with nobody answering a closing handshake.
-        if (socket?.terminate) socket.terminate();
-        else socket?.close();
+        cancelDial();
         fail(connectionLost("server did not say hello in time"));
       }
     }, this.#options.helloTimeoutMs ?? 6_000);
@@ -541,10 +565,11 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
 
     const fingerprint = this.#options.fingerprint;
     if (fingerprint === undefined) {
-      socket = this.#attachSocket(generation, this.#init(), helloTimer, ready, fail);
+      socket = this.#attachSocket(generation, this.#init(), helloTimer, clearDial, ready, fail);
       return;
     }
     if (this.#options.webSocket === undefined) {
+      clearDial();
       clearTimeout(helloTimer);
       fail(new RemoteError(
         "BAD_REQUEST",
@@ -554,10 +579,11 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     }
     // Pinned: verify the certificate on our own TLS socket before the
     // WebSocket handshake (and its token) goes anywhere near it.
-    void openPinnedSocket(this.#wsUrl, fingerprint).then(
+    void openPinnedSocket(this.#wsUrl, fingerprint, dialAbort.signal).then(
       (tlsSocket) => {
         if (this.#generation !== generation || this.#closedByUser) {
           tlsSocket.destroy();
+          clearDial();
           clearTimeout(helloTimer);
           return;
         }
@@ -569,13 +595,14 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
             return tlsSocket;
           },
         };
-        socket = this.#attachSocket(generation, init, helloTimer, ready, fail, () => {
+        socket = this.#attachSocket(generation, init, helloTimer, clearDial, ready, fail, () => {
           if (used) return true;
           tlsSocket.destroy();
           return false;
         });
       },
       (error: unknown) => {
+        clearDial();
         clearTimeout(helloTimer);
         if (this.#generation !== generation) return;
         const failure = error instanceof Error ? error : new Error(String(error));
@@ -593,6 +620,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     generation: number,
     init: WebSocketInit,
     helloTimer: ReturnType<typeof setTimeout>,
+    clearDial: () => void,
     ready: () => void,
     fail: (error: Error) => void,
     verifyPinned?: () => boolean,
@@ -601,6 +629,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     try {
       socket = this.#factory(this.#wsUrl, init);
     } catch (error) {
+      clearDial();
       clearTimeout(helloTimer);
       fail(error instanceof Error ? error : new Error(String(error)));
       return undefined;
@@ -636,6 +665,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
         return;
       }
       if (frame.t === "hello") {
+        clearDial();
         clearTimeout(helloTimer);
         if (frame.protocol !== PROTOCOL_VERSION) {
           this.#closedByUser = true; // No point retrying a protocol mismatch.
@@ -674,6 +704,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     });
     socket.addEventListener("close", (event) => {
       if (this.#generation !== generation) return;
+      clearDial();
       clearTimeout(helloTimer);
       if (event.code === CLOSE_UNAUTHORIZED) {
         const error = new RemoteError("UNAUTHORIZED", "server rejected the token");
@@ -712,15 +743,21 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   #onConnected(): void {
     this.#everConnected = true;
     this.#lastError = undefined;
-    this.#setState("connected");
     if (this.#stableTimer) clearTimeout(this.#stableTimer);
     this.#stableTimer = setTimeout(() => {
       this.#attempt = 0;
     }, STABLE_RESET_MS);
     unref(this.#stableTimer);
     this.#startPing();
+    // Mark connected before queuing client.hello and session.attach on the FIFO
+    // socket, then wake state listeners so queued requests always follow attach.
+    const changed = this.#state !== "connected";
+    this.#state = "connected";
     this.#negotiateCapabilities();
     void this.#reattachAndResend();
+    if (changed) {
+      for (const listener of [...this.#stateListeners]) listener("connected");
+    }
   }
 
   /**
@@ -773,10 +810,21 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
 
     const attachTasks = [
       ...[...this.#sessions.values()].map(async (mirror) => {
-        const attachPromise = this.request("session.attach", {
-          sessionId: mirror.id,
-          afterSeq: mirror.lastSeq,
-          ...(this.#serverCapabilities.has("delta-attach") ? { cursorOnly: true } : {}),
+        const attachPromise = new Promise<OpResult<"session.attach">>((resolve, reject) => {
+          this.#send(
+            "session.attach",
+            {
+              sessionId: mirror.id,
+              afterSeq: mirror.lastSeq,
+              ...(this.#serverCapabilities.has("delta-attach") ? { cursorOnly: true } : {}),
+            },
+            resolve as (value: never) => void,
+            reject,
+            (result) => {
+              const { snapshot, replay } = result as OpResult<"session.attach">;
+              if (replay === "snapshot") mirror.applySnapshot(snapshot, true);
+            },
+          );
         });
         // On modern servers, pipeline parked prompts immediately behind their
         // session.attach frame on the FIFO socket (0 extra RTT!).
@@ -784,12 +832,11 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
         if (sessionParked !== undefined) {
           parkedBySession.delete(mirror.id);
           for (const prompt of sessionParked) {
-            this.#send("prompt", prompt.params, prompt.resolve, prompt.reject);
+            this.#sendPrompt(prompt);
           }
         }
         try {
-          const { snapshot, replay } = await attachPromise;
-          if (replay === "snapshot") mirror.applySnapshot(snapshot, true);
+          await attachPromise;
         } catch (error) {
           if (error instanceof RemoteError && error.code === "NOT_FOUND") {
             mirror.markDead("hosted session no longer exists on the server");
@@ -802,11 +849,21 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
           return;
         }
         try {
-          const { snapshot, replay } = await this.request("workflow.attach", {
-            workflowId: mirror.workflowId,
-            afterSeq: mirror.lastSeq,
+          await new Promise<OpResult<"workflow.attach">>((resolve, reject) => {
+            this.#send(
+              "workflow.attach",
+              {
+                workflowId: mirror.workflowId,
+                afterSeq: mirror.lastSeq,
+              },
+              resolve as (value: never) => void,
+              reject,
+              (result) => {
+                const { snapshot, replay } = result as OpResult<"workflow.attach">;
+                mirror.applyAttach(snapshot, replay);
+              },
+            );
           });
-          mirror.applyAttach(snapshot, replay);
         } catch (error) {
           if (error instanceof RemoteError && error.code === "NOT_FOUND") {
             mirror.markDead("hosted workflow no longer exists on the server");
@@ -818,7 +875,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     // Parked prompts for sessions without a local mirror can go out immediately too.
     for (const list of parkedBySession.values()) {
       for (const prompt of list) {
-        this.#send("prompt", prompt.params, prompt.resolve, prompt.reject);
+        this.#sendPrompt(prompt);
       }
     }
 
@@ -826,7 +883,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     if (!canPipelineParked) {
       const remaining = this.#parkedPrompts.splice(0);
       for (const prompt of remaining) {
-        this.#send("prompt", prompt.params, prompt.resolve, prompt.reject);
+        this.#sendPrompt(prompt);
       }
     }
   }
@@ -944,11 +1001,17 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
       void this.#ping(CHECK_TIMEOUT_MS);
       return;
     }
-    if (this.#state === "reconnecting" && this.#reconnectTimer) {
-      clearTimeout(this.#reconnectTimer);
-      this.#reconnectTimer = undefined;
-      this.#attempt = 0;
-      this.#openSocket();
+    if (this.#state === "reconnecting") {
+      if (this.#reconnectTimer) {
+        clearTimeout(this.#reconnectTimer);
+        this.#reconnectTimer = undefined;
+        this.#attempt = 0;
+        this.#openSocket();
+      } else if (this.#cancelDial && Date.now() - this.#dialStartedAt >= STUCK_DIAL_MS) {
+        this.#cancelDial();
+        this.#attempt = 0;
+        this.#openSocket();
+      }
     }
   }
 
@@ -966,6 +1029,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
       if (!pending) return;
       this.#pending.delete(frame.id);
       if (frame.ok) {
+        pending.onResult?.(frame.result as never);
         pending.resolve(frame.result as never);
       } else {
         pending.reject(
@@ -1090,6 +1154,14 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     return undefined;
   }
 
+  /** True while `turnId` is parked offline or in flight awaiting server acknowledgment. */
+  hasPendingPrompt(sessionId: string, turnId: string): boolean {
+    if (this.#inFlightPrompts.get(sessionId)?.has(turnId) === true) return true;
+    return this.#parkedPrompts.some(
+      (parked) => parked.params.sessionId === sessionId && parked.params.turnId === turnId,
+    );
+  }
+
   /** Prompts survive reconnects: parked while offline, re-sent after reattach. */
   requestPrompt(params: OpParams<"prompt">): Promise<OpResult<"prompt">> {
     return new Promise<OpResult<"prompt">>((resolve, reject) => {
@@ -1098,19 +1170,46 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
         reject(unavailable);
         return;
       }
+      const parked: ParkedPrompt = { params, resolve, reject };
       if (this.#state !== "connected" || !this.#socket) {
-        this.#parkedPrompts.push({ params, resolve, reject });
+        this.#parkedPrompts.push(parked);
         return;
       }
-      this.#send("prompt", params, resolve as (value: never) => void, (error) => {
+      this.#sendPrompt(parked);
+    });
+  }
+
+  #sendPrompt(parked: ParkedPrompt): void {
+    const { sessionId, turnId } = parked.params;
+    let ids = this.#inFlightPrompts.get(sessionId);
+    if (ids === undefined) {
+      ids = new Set();
+      this.#inFlightPrompts.set(sessionId, ids);
+    }
+    ids.add(turnId);
+    const release = (): void => {
+      const set = this.#inFlightPrompts.get(sessionId);
+      if (set === undefined) return;
+      set.delete(turnId);
+      if (set.size === 0) this.#inFlightPrompts.delete(sessionId);
+    };
+    this.#send(
+      "prompt",
+      parked.params,
+      (result) => {
+        release();
+        parked.resolve(result as OpResult<"prompt">);
+      },
+      (error) => {
+        release();
         // A connection loss parks the prompt instead of failing the turn.
         if (error instanceof RemoteError && error.code === "CONNECTION_LOST" && !this.#unavailable()) {
-          this.#parkedPrompts.push({ params, resolve, reject });
+          this.#parkedPrompts.push(parked);
           return;
         }
-        reject(error);
-      });
-    });
+        parked.reject(error);
+      },
+    );
   }
 
   #send<O extends OpName>(
@@ -1118,6 +1217,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     params: OpParams<O>,
     resolve: (value: never) => void,
     reject: (error: Error) => void,
+    onResult?: (value: never) => void,
   ): void {
     const socket = this.#socket;
     if (!socket || this.#state !== "connected") {
@@ -1130,7 +1230,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
       clearTimeout(timer);
       then(value);
     };
-    this.#pending.set(id, { op, resolve: settle(resolve), reject: settle(reject) });
+    this.#pending.set(id, { op, resolve: settle(resolve), reject: settle(reject), ...(onResult ? { onResult } : {}) });
     if (QUICK_OPS.has(op)) {
       const late = (): void => {
         if (!this.#pending.delete(id)) return;
@@ -1669,6 +1769,8 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     this.#closedByUser = true;
     this.#setState("closed");
     if (this.#reconnectTimer) clearTimeout(this.#reconnectTimer);
+    this.#cancelDial?.();
+    this.#cancelDial = undefined;
     if (this.#stableTimer) clearTimeout(this.#stableTimer);
     this.#stopPing();
     this.#pinnedHttpsAgent?.destroy();
@@ -1677,6 +1779,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
     for (const parked of this.#parkedPrompts.splice(0)) {
       parked.reject(connectionLost("client closed"));
     }
+    this.#inFlightPrompts.clear();
     this.#pendingCloses.clear();
     this.#etagCache.clear();
     for (const mirror of [...this.#sessions.values()]) {
@@ -1800,13 +1903,14 @@ function rememberTlsSession(key: string, session: Buffer): void {
  * to the socket before the check passes. Reuses cached TLS session tickets for
  * fast 1-RTT resumption on reconnect.
  */
-async function openPinnedSocket(wsUrl: string, fingerprint: string): Promise<PinnedSocket> {
+async function openPinnedSocket(wsUrl: string, fingerprint: string, signal?: AbortSignal): Promise<PinnedSocket> {
   const parsed = new URL(wsUrl);
   if (parsed.protocol !== "wss:") {
     throw new RemoteError("BAD_REQUEST", "fingerprint pinning requires a wss:// URL");
   }
   const tls = await import("node:tls");
   const { isIP } = await import("node:net");
+  if (signal?.aborted) throw connectionLost("dial canceled");
   const host = parsed.hostname.replace(/^\[|\]$/g, "");
   const port = parsed.port === "" ? 443 : Number(parsed.port);
   const expected = normalizeFingerprint(fingerprint);
@@ -1821,12 +1925,19 @@ async function openPinnedSocket(wsUrl: string, fingerprint: string): Promise<Pin
       ...(cachedSession !== undefined ? { session: cachedSession } : {}),
       ...(isIP(host) === 0 ? { servername: host } : {}),
     });
+    const onAbort = (): void => {
+      socket.off("error", onError);
+      socket.off("secureConnect", onSecure);
+      socket.destroy();
+      reject(connectionLost("dial canceled"));
+    };
     const onError = (error: Error & { code?: string }): void => {
+      signal?.removeEventListener("abort", onAbort);
       if (cachedSession !== undefined) tlsSessionCache.delete(cacheKey);
       reject(describeSocketFailure(error, wsUrl, true));
     };
-    socket.once("error", onError);
-    socket.once("secureConnect", () => {
+    const onSecure = (): void => {
+      signal?.removeEventListener("abort", onAbort);
       socket.off("error", onError);
       socket.setNoDelay?.(true);
       socket.setKeepAlive?.(true, 10_000);
@@ -1849,7 +1960,10 @@ async function openPinnedSocket(wsUrl: string, fingerprint: string): Promise<Pin
       socket.on("session", (session: Buffer) => rememberTlsSession(cacheKey, session));
       socket.on("error", () => undefined); // The WebSocket layer reports failures from here on.
       resolve(socket);
-    });
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    socket.once("error", onError);
+    socket.once("secureConnect", onSecure);
   });
 }
 
