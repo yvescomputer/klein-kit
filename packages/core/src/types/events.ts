@@ -88,7 +88,36 @@ export interface SubagentInfo {
    * workflow script. Unset for an agent.
    */
   kind?: "shell" | "workflow";
+  /** The model it runs on, when the provider says. */
+  model?: string;
+  /** Set when `kind` is "workflow": what sort of run it is. Its agents are subagents scoped to it. */
+  workflow?: WorkflowInfo;
+  /** For an agent of a workflow with phases: which one it belongs to, as an index into `WorkflowInfo.phases`. */
+  phase?: number;
 }
+
+/**
+ * Several agents a provider runs as one piece of work. Every provider's own
+ * form of it arrives the same way: a subagent of kind "workflow", whose agents
+ * are subagents started with its id as their `subagentId`.
+ */
+export interface WorkflowInfo {
+  /** A Claude Code workflow script, an Antigravity swarm, or the agents Codex delegates to at Ultra effort. */
+  type: "workflow" | "swarm" | "ultra";
+  /** The phases it declared, in order. Absent where the provider has none (swarms and Ultra). */
+  phases?: WorkflowPhase[];
+}
+
+export interface WorkflowPhase {
+  title: string;
+  detail?: string;
+}
+
+/**
+ * Where a subagent that hasn't finished is: not started yet, at work, or
+ * asleep until another agent calls on it.
+ */
+export type SubagentState = "queued" | "running" | "waiting";
 
 export interface ErrorInfo {
   message: string;
@@ -192,7 +221,26 @@ export type AgentEvent =
     })
   /** Fold into what is known: an update may carry only the fields that changed. */
   | (EventBase & { type: "usage.updated"; usage: Usage })
-  | (EventBase & { type: "subagent.started"; subagent: SubagentInfo })
+  | (EventBase & {
+      type: "subagent.started";
+      subagent: SubagentInfo;
+      /** Unset means running. */
+      state?: SubagentState;
+    })
+  /**
+   * Something about a subagent changed. Fold it into what is known: only
+   * what changed needs to be there. A `state` on one that had completed means it is
+   * at work again.
+   */
+  | (EventBase & {
+      type: "subagent.updated";
+      subagent: SubagentInfo;
+      state?: SubagentState;
+      /** Totals so far, as the provider counts them. */
+      usage?: { tokens?: number; toolCalls?: number };
+    })
+  /** An agent wrote on the board its workflow shares (swarms); scoped to the workflow. */
+  | (EventBase & { type: "workflow.message"; author: string; text: string; at: number; brief?: true })
   | (EventBase & {
       type: "subagent.completed";
       subagent: SubagentInfo;

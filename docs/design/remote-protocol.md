@@ -78,7 +78,7 @@ capability name when the code is `CAPABILITY_UNSUPPORTED`.
 | `detect` | `{ providers? }` | `{ statuses: ProviderStatus[] }` |
 | `session.create` | `{ provider, options? }` | `Snapshot` (auto-attaches) |
 | `session.resume` | `{ provider, nativeSessionId, options? }` | `Snapshot` (native resume; auto-attaches) |
-| `session.attach` | `{ sessionId, afterSeq? }` | `{ snapshot, replay }` |
+| `session.attach` | `{ sessionId, afterSeq?, epoch? }` | `{ snapshot, replay }`. `epoch` is the snapshot's that `afterSeq` came with: a server that started over numbers its events anew and answers with a snapshot. |
 | `session.detach` | `{ sessionId }` | `{}` |
 | `session.list` | `{}` | `{ sessions: SessionInfo[] }` |
 | `session.close` | `{ sessionId }` | `{}` — closes the hosted session for everyone |

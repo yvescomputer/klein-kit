@@ -1,12 +1,13 @@
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { CapabilityUnsupportedError, SessionClosedError } from "@klein-kit/core";
 import type { AgentEvent } from "@klein-kit/core";
 import { KleinClient, RemoteError, connect } from "@klein-kit/client";
 import type { WebSocketLike } from "@klein-kit/client";
 import { workflow } from "@klein-kit/orchestrate";
-import { startServer } from "../src/index.js";
+import type { SettledTurn } from "@klein-kit/protocol";
+import { SessionHost, startServer } from "../src/index.js";
 import type { KleinServer, KleinServerOptions } from "../src/index.js";
-import { installFakeProvider } from "./fake-provider.js";
+import { FakeSession, installFakeProvider } from "./fake-provider.js";
 
 beforeAll(() => installFakeProvider());
 
@@ -437,6 +438,90 @@ describe("klein-remote/1 integration", () => {
     const result = await turn; // Settled from snapshot.settledTurns on reattach.
     expect(result.text).toBe("slept");
     expect(notices.some((m) => m.includes("replay window"))).toBe(true);
+  });
+
+  it("doesn't claim events were missed when the host started over and nothing ran meanwhile", async () => {
+    const agents: FakeSession[] = [];
+    let host: SessionHost | undefined;
+    // Like the desktop app after a restart: same thread, its saved turns, and events numbered from the start.
+    const start = (settledTurns: SettledTurn[]) => {
+      const agent = new FakeSession({});
+      agents.push(agent);
+      host?.dispose();
+      host = new SessionHost(agent, { maxBufferedEvents: 50, maxSettledTurns: 10, retainClosedMs: 0 },
+        { id: "thread", settledTurns, initialSeq: 1 }, () => undefined);
+    };
+    start([]);
+    const nowhere = () => Promise.reject(new Error("not here"));
+    const server = await makeServer({
+      sessionSource: { list: () => [], get: () => host, open: async () => host!, create: nowhere },
+    });
+    const sockets: WebSocketLike[] = [];
+    const client = await makeClient(server, {
+      webSocket: (url: string): WebSocketLike => {
+        const WS = (globalThis as { WebSocket: new (u: string) => WebSocketLike }).WebSocket;
+        const socket = new WS(url);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const session = await client.attach("thread");
+    const notices: string[] = [];
+    session.on("notice", (event) => notices.push(event.message));
+    await session.prompt("one");
+    await session.prompt("two");
+    const before = session.lastSeq;
+
+    const restart = async (settledTurns: SettledTurn[]) => {
+      start(settledTurns);
+      const count = sockets.length;
+      sockets.at(-1)?.close();
+      await vi.waitFor(() => expect(sockets.length).toBeGreaterThan(count));
+      await vi.waitFor(() => expect(session.settledTurnIds).toHaveLength(settledTurns.length), { timeout: 5_000 });
+    };
+    const saved = host!.snapshot().settledTurns;
+    expect(saved).toHaveLength(2);
+    await restart(saved);
+    expect(session.lastSeq).toBeLessThan(before);
+    expect(notices).toEqual([]);
+
+    // A turn someone else ran while this client was away is worth saying.
+    const result = { turnId: "elsewhere", text: "done", stopReason: "completed" as const, filesChanged: [] };
+    await restart([...saved, { turnId: "elsewhere", outcome: "completed", result }]);
+    expect(notices).toEqual([expect.stringContaining("some events were missed")]);
+    for (const agent of agents) await agent.close();
+  });
+
+  it("doesn't take a cursor from before a restart for one of its own", async () => {
+    const limits = { maxBufferedEvents: 50, maxSettledTurns: 10, retainClosedMs: 0 };
+    const make = () => {
+      const agent = new FakeSession({});
+      cleanups.push(() => agent.close());
+      return new SessionHost(agent, limits, { id: "thread" }, () => undefined);
+    };
+    const before = make();
+    before.session.prompt("one");
+    await vi.waitFor(() => expect(before.snapshot().settledTurns).toHaveLength(1));
+    const { seq, epoch } = before.snapshot();
+    const after = make();
+    after.session.prompt("two");
+    after.session.prompt("three");
+    await vi.waitFor(() => expect(after.lastSeq).toBeGreaterThan(seq));
+    // The number alone fits, and would skip what came first.
+    expect(after.attach(() => undefined, seq).replay).toBe("cursor");
+    expect(after.attach(() => undefined, seq, { epoch: epoch! }).replay).toBe("snapshot");
+    expect(after.attach(() => undefined, seq, { epoch: after.epoch }).replay).toBe("cursor");
+  });
+
+  it("knows the last turn when it attached with a cursor", async () => {
+    const server = await makeServer();
+    const client = await makeClient(server);
+    const session = await client.createAgent({ provider: "pi" });
+    const { turnId } = await session.prompt("one");
+    const { snapshot, replay } = await client.request("session.attach", { sessionId: session.id, afterSeq: session.lastSeq, cursorOnly: true });
+    expect(replay).toBe("cursor");
+    expect(snapshot.settledTurns).toEqual([]);
+    expect(snapshot.lastSettledTurnId).toBe(turnId);
   });
 
   it("expires ended sessions after the retention window", async () => {

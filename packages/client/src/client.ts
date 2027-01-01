@@ -168,6 +168,8 @@ export interface AttachOptions {
    * on the session says which happened.
    */
   afterSeq?: number;
+  /** That mirror's `epoch`, so a server that started over since doesn't take `afterSeq` for one of its own. */
+  epoch?: string;
   /**
    * Optional permission mode to apply atomically during `session.attach`
    * (eliminating a follow-up `setPermissionMode` RTT).
@@ -199,6 +201,8 @@ export interface RemoteSession extends AgentSession {
   readonly permissionMode?: PermissionMode | undefined;
   /** Reattach cursor — last event seq folded into this mirror. */
   readonly lastSeq: number;
+  /** Which of the server's numberings `lastSeq` is from; pass both to `attach`. Undefined on older servers. */
+  readonly epoch: string | undefined;
   readonly pendingPermissions: readonly import("@klein-kit/core").PermissionRequest[];
   /** The turn the hosted session is running, as last seen. */
   readonly activeTurnId: string | undefined;
@@ -780,6 +784,7 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
         const attachPromise = this.request("session.attach", {
           sessionId: mirror.id,
           afterSeq: mirror.lastSeq,
+          ...(mirror.epoch !== undefined ? { epoch: mirror.epoch } : {}),
           ...(this.#serverCapabilities.has("delta-attach") ? { cursorOnly: true } : {}),
         });
         // On modern servers, pipeline parked prompts immediately behind their
@@ -1281,10 +1286,11 @@ export class KleinClient implements SessionRpc, WorkflowRpc {
   async attach(sessionId: string, options: AttachOptions = {}): Promise<RemoteSession> {
     const existing = this.#sessions.get(sessionId);
     if (existing) return existing;
-    const { afterSeq, permissionMode, cursorOnly, maxSettledTurns } = options;
+    const { afterSeq, epoch, permissionMode, cursorOnly, maxSettledTurns } = options;
     const { snapshot, replay } = await this.request("session.attach", {
       sessionId,
       ...(afterSeq !== undefined ? { afterSeq } : {}),
+      ...(afterSeq !== undefined && epoch !== undefined ? { epoch } : {}),
       ...(permissionMode !== undefined ? { permissionMode } : {}),
       ...(cursorOnly === true && this.#serverCapabilities.has("delta-attach") ? { cursorOnly: true } : {}),
       ...(maxSettledTurns !== undefined && this.#serverCapabilities.has("delta-attach")

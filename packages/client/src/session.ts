@@ -52,6 +52,9 @@ type SynthesizedEvent = DistributedOmit<
   "provider" | "sessionId" | "timestamp"
 >;
 
+/** More events than an agent sends by starting up: past a gap this wide, something ran. */
+const QUIET_GAP = 1_000;
+
 /** The slice of the client the session mirror talks through. */
 export interface SessionRpc {
   /** What the server said it can do in its last hello. */
@@ -86,6 +89,8 @@ export class RemoteAgentSession implements AgentSession {
 
   /** Last event sequence number folded in; the reattach cursor. */
   lastSeq = 0;
+  /** The server's numbering that `lastSeq` is from, when it says: keep the two together. */
+  epoch: string | undefined;
   /** An initial cursor replay can cross several older agents on its way to this snapshot. */
   #snapshotSeq = 0;
   /** How an attach with a cursor caught up; see RemoteSession.replay. */
@@ -98,6 +103,8 @@ export class RemoteAgentSession implements AgentSession {
   #activeTurnId: string | undefined;
   #settledTurnIds: string[] = [];
   #steeredTurnIds: string[] = [];
+  /** Turns whose end this mirror knows of, bounded. */
+  #seenTurns = new Set<string>();
   #pendingPermissions = new Map<string, PermissionRequest>();
   /** Wire inputs carried on turn.started / turn.steered frames, bounded. */
   #eventInputs = new Map<string, UserInput>();
@@ -207,6 +214,7 @@ export class RemoteAgentSession implements AgentSession {
    */
   applySnapshot(snapshot: Snapshot, reset: boolean): void {
     const from = this.#provider;
+    const missed = reset && this.#missedEvents(snapshot);
     this.#provider = snapshot.provider;
     this.#capabilities = snapshot.capabilities;
     this.#model = snapshot.model;
@@ -217,10 +225,13 @@ export class RemoteAgentSession implements AgentSession {
     this.nativeSessionId = snapshot.nativeSessionId;
     this.usage = snapshot.usage;
     this.lastSeq = snapshot.seq;
+    this.epoch = snapshot.epoch;
     this.#activeTurnId = snapshot.activeTurnId;
     this.#queued = [...snapshot.queuedTurns];
     for (const turn of this.#queued) this.#history.hold(turn.turnId, turn.held === true);
     this.#settledTurnIds = snapshot.settledTurns.map((turn) => turn.turnId);
+    for (const turnId of this.#settledTurnIds) this.#see(turnId);
+    if (snapshot.lastSettledTurnId !== undefined) this.#see(snapshot.lastSettledTurnId);
     const activeSteers = snapshot.activeTurnSteers ?? [];
     const steeredIds = new Set<string>();
     for (const turn of snapshot.settledTurns) {
@@ -309,11 +320,13 @@ export class RemoteAgentSession implements AgentSession {
         });
       }
     }
-    this.#publish({
-      type: "notice",
-      level: "warning",
-      message: "reconnected past the server's replay window; some events were missed",
-    });
+    if (missed) {
+      this.#publish({
+        type: "notice",
+        level: "warning",
+        message: "reconnected past the server's replay window; some events were missed",
+      });
+    }
     if (!snapshot.live) this.#endLocally();
   }
 
@@ -383,9 +396,11 @@ export class RemoteAgentSession implements AgentSession {
         if (event.turnId !== undefined) this.#history.accepted(event.turnId);
         if (this.#activeTurnId === event.turnId) this.#activeTurnId = undefined;
         if (event.turnId !== undefined) this.#pendingTurns.delete(event.turnId);
+        this.#see(event.turnId);
         break;
       case "turn.steered":
         if (event.turnId !== undefined) this.#history.accepted(event.turnId);
+        this.#see(event.turnId);
         // Settled from here on by the turn it joined.
         this.#dropQueued(event.turnId);
         if (event.turnId !== undefined) {
@@ -401,6 +416,7 @@ export class RemoteAgentSession implements AgentSession {
         if (this.#activeTurnId === event.turnId) this.#activeTurnId = undefined;
         this.#dropQueued(event.turnId);
         if (event.turnId !== undefined) this.#pendingTurns.delete(event.turnId);
+        this.#see(event.turnId);
         break;
       case "permission.requested":
         this.#pendingPermissions.set(event.request.id, event.request);
@@ -696,6 +712,28 @@ export class RemoteAgentSession implements AgentSession {
       // Another client answered first, or the connection dropped; the
       // request either resolved elsewhere or will resurface on reattach.
     }
+  }
+
+  #see(turnId: string | undefined): void {
+    if (turnId === undefined) return;
+    this.#seenTurns.delete(turnId);
+    this.#seenTurns.add(turnId);
+    if (this.#seenTurns.size > 256) this.#seenTurns.delete(this.#seenTurns.values().next().value as string);
+  }
+
+  /**
+   * A server that restarted, or started the session's agent again, numbers its
+   * events anew and can't replay from an old cursor. That alone loses nothing:
+   * only a turn that ran meanwhile does.
+   */
+  #missedEvents(snapshot: Snapshot): boolean {
+    const last = snapshot.settledTurns.at(-1)?.turnId;
+    return (
+      this.#activeTurnId !== undefined ||
+      snapshot.activeTurnId !== undefined ||
+      (last !== undefined && !this.#seenTurns.has(last)) ||
+      snapshot.seq > this.lastSeq + QUIET_GAP
+    );
   }
 
   #rememberInput(turnId: string, input: UserInput): void {

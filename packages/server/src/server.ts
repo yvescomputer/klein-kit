@@ -1520,8 +1520,9 @@ export async function startServer(options: KleinServerOptions = {}): Promise<Kle
       const requestedMode = params.permissionMode !== undefined ? parsePermissionMode(params.permissionMode) : undefined;
       if (requestedMode !== undefined) checkPermissionMode(policy, requestedMode);
       const attachOptions: AttachHostOptions | undefined =
-        params.cursorOnly === true || maxSettledTurns !== undefined
+        params.cursorOnly === true || maxSettledTurns !== undefined || typeof params.epoch === "string"
           ? {
+              ...(typeof params.epoch === "string" ? { epoch: params.epoch } : {}),
               ...(params.cursorOnly === true ? { cursorOnly: true } : {}),
               ...(maxSettledTurns !== undefined ? { maxSettledTurns } : {}),
             }

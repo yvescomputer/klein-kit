@@ -24,7 +24,9 @@ export type TranslatedEvent =
   | Unstamped<"tool.output">
   | Unstamped<"tool.completed">
   | Unstamped<"subagent.started">
+  | Unstamped<"subagent.updated">
   | Unstamped<"subagent.completed">
+  | Unstamped<"workflow.message">
   | Unstamped<"file.changed">
   | Unstamped<"checklist.updated">
   | Unstamped<"usage.updated">
@@ -47,6 +49,8 @@ export interface AcpSubagentHooks {
   onLaunched?(launch: LaunchedSubagent): void;
   onLaunchFailed?(subagentId: string): void;
   onKilled?(ids: string[] | "all"): void;
+  /** The session's agent used its `swarm` tool: it has workers, in files of their own. */
+  onSwarm?(): void;
 }
 
 /** What a `config_option_update` or a session's start says about its settings. */
@@ -248,6 +252,7 @@ export class AcpUpdateStream {
     if (!tool.started && status !== "pending") {
       tool.started = true;
       emit({ type: "tool.started", tool: toolInvocation(id, tool, update, this.#servers), raw });
+      if (tool.name === "swarm") this.#hooks.onSwarm?.();
       if (SUBAGENT_LAUNCH_TOOLS.has(tool.name)) {
         const launch = launchedSubagent(id, tool.input, tool.name);
         emit({ type: "subagent.started", subagent: launch.info, raw });
