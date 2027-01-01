@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type {
   AgentEvent,
   AgentSession,
@@ -98,6 +99,8 @@ export interface AttachHostOptions {
   cursorOnly?: boolean;
   /** Cap recent settledTurns returned in a snapshot (newest N kept; 0 omits all). */
   maxSettledTurns?: number;
+  /** The numbering `afterSeq` is from; left out, it is taken for this host's. */
+  epoch?: string;
 }
 
 interface BufferedEvent {
@@ -126,6 +129,8 @@ export class SessionHost {
   /** Extra folders the session was given at start (what a resume needs again). */
   readonly additionalDirectories: string[] | undefined;
   live = true;
+  /** Another host for the same session numbers its events on its own. */
+  readonly epoch: string = randomUUID();
 
   #seq = 0;
   /** O(1) circular ring buffer for replay events (eliminates O(N) Array.shift()). */
@@ -582,6 +587,7 @@ export class SessionHost {
         ...(this.permissionMode !== undefined ? { permissionMode: this.permissionMode } : {}),
         live: this.live,
         seq: this.#seq,
+        epoch: this.epoch,
         taskState: {
           goal: this.session.taskState.goal,
           status: this.session.taskState.status,
@@ -599,6 +605,7 @@ export class SessionHost {
         queuedTurns: [],
         pendingPermissions: [],
         settledTurns: [],
+        ...(this.#settledTurns.length > 0 ? { lastSettledTurnId: this.#settledTurns.at(-1)!.turnId } : {}),
       };
     }
     const activeInput =
@@ -621,6 +628,7 @@ export class SessionHost {
       ...(this.permissionMode !== undefined ? { permissionMode: this.permissionMode } : {}),
       live: this.live,
       seq: this.#seq,
+      epoch: this.epoch,
       taskState: this.session.taskState,
       usage: this.session.usage,
       ...(this.#activeTurnId !== undefined ? { activeTurnId: this.#activeTurnId } : {}),
@@ -700,6 +708,7 @@ export class SessionHost {
     const first = this.#ringSize > 0 ? this.#ringAt(0) : undefined;
     const covered =
       afterSeq !== undefined &&
+      (options?.epoch === undefined || options.epoch === this.epoch) &&
       afterSeq <= this.#seq &&
       (afterSeq >= this.#seq || (first !== undefined && first.seq <= afterSeq + 1));
 
