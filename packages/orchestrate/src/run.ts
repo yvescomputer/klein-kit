@@ -26,6 +26,9 @@ const VERIFY_REPAIR_PROMPT =
 
 /** A verify command running longer than this is stopped and counts as failing. */
 const VERIFY_TIMEOUT_MS = 30 * 60_000;
+/** How long workflow abort waits on graceful session.interrupt() before closing the agent. */
+const ABORT_INTERRUPT_TIMEOUT_MS = 2_000;
+
 /** The tail of a verify command's output that is kept; failures print last. */
 const VERIFY_OUTPUT_CHARS = 8_000;
 /** How much of each dependency's final text `{{dependencies}}` carries. */
@@ -830,10 +833,21 @@ class Runner {
       fn();
     }
     for (const child of this.#activeCommands) stopCommand(child);
-    // In parallel: one slow interrupt shouldn't hold up closing the rest.
+    // In parallel: one slow or hung interrupt shouldn't hold up closing the rest.
     await Promise.allSettled(
       [...this.#activeSessions].map(async (session) => {
-        await session.interrupt().catch(() => {});
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            session.interrupt().catch(() => {}),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, ABORT_INTERRUPT_TIMEOUT_MS);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
         await session.close().catch(() => {});
       }),
     );

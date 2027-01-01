@@ -1,7 +1,7 @@
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { loadWorkflow, workflow } from "../src/builder.js";
 import { parseVerdict, renderPrompt } from "../src/prompts.js";
 import { runWorkflow } from "../src/run.js";
@@ -663,6 +663,54 @@ describe("runWorkflow abort", () => {
     await runWorkflow(def, { signal: controller.signal });
 
     expect(created).toBe(false);
+  });
+
+  it("still closes an agent and finishes abort when interrupt() hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      let closed = false;
+      let started!: () => void;
+      const turnStarted = new Promise<void>((resolve) => (started = resolve));
+      class HungInterruptSession extends BaseSession {
+        protected async sendNative(): Promise<void> {
+          started();
+        }
+        protected async respondNative(): Promise<void> {}
+        protected async interruptNative(): Promise<void> {
+          return new Promise(() => {});
+        }
+        protected async closeNative(): Promise<void> {
+          closed = true;
+        }
+        raw<T>(): T {
+          return undefined as T;
+        }
+      }
+      const adapter: ProviderAdapter = {
+        id: "cursor",
+        capabilities: { interrupt: "native" } as ProviderCapabilities,
+        async detect() {
+          return { provider: "cursor", installed: true, version: "fake", authenticated: true };
+        },
+        async createSession(options: SessionOptions) {
+          return new HungInterruptSession("cursor", adapter.capabilities, options);
+        },
+      };
+      registerAdapter("cursor", async () => adapter);
+      const controller = new AbortController();
+      const def = workflow("demo", "x").implement("impl", { agent: { provider: "cursor" }, retries: 0 }).build();
+
+      const run = runWorkflow(def, { signal: controller.signal });
+      await turnStarted;
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(3_000);
+      const result = await run;
+
+      expect(result.status).toBe("canceled");
+      expect(closed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
