@@ -18,6 +18,10 @@ The 0.3 packages still use protocol version 1. This document covers the original
 - [Screen control](../../packages/protocol/src/remote.ts) uses a separate media socket on hosts that enable it.
 - [Pairing codes](../../packages/protocol/src/pair-code.ts) let a client exchange a short-lived code for credentials.
 
+### What changed in the session list
+
+With `push-sync` the server pushes the whole session list whenever something in it changes. A client that also activates `session-list-changes` gets `{ "t": "sessions.changed", "changes", "etag" }` instead, as long as the server knows which list the client has: the last one pushed, or the one named by `ifNoneMatch` in `session.list` with `stopped: true`. `changes.base` is that list's etag. A client that holds another list drops the frame and asks for `session.list`. The server remembers the last eight lists; for an older one, or when the order changed, it sends everything.
+
 ## Transport
 
 The session socket carries JSON text frames.
