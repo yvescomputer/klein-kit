@@ -10,8 +10,8 @@
 
 import type { PairedComputerOps } from "./computer.js";
 export type { PairedComputerOps } from "./computer.js";
-import type { MachineOps } from "./machines.js";
-export type * from "./machines.js";
+import type { MachineOps, TerminalInputFrame, TerminalOutputFrame } from "./machines.js";
+export * from "./machines.js";
 import type { RemoteHandoffsFrame, RemoteOps } from "./remote.js";
 export * from "./remote.js";
 
@@ -145,6 +145,8 @@ export type WireCapability =
   | "remote-control"
   | "machines"
   | "terminal"
+  /** `terminal.open` takes `stream`. */
+  | "terminal-stream"
   | "event-batch"
   | "compact-events"
   | "etag"
@@ -309,13 +311,14 @@ export interface ProjectsFrame {
   etag?: string;
 }
 
-export type ClientFrame = RequestFrame;
+export type ClientFrame = RequestFrame | TerminalInputFrame;
 export type ServerFrame =
   | HelloFrame
   | ResponseFrame
   | EventFrame
   | EventBatchFrame
   | WorkflowEventFrame
+  | TerminalOutputFrame
   | SessionsFrame
   | ProjectsFrame
   | RemoteHandoffsFrame;
