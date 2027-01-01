@@ -363,6 +363,8 @@ export interface Snapshot {
   live: boolean;
   /** Last event seq at snapshot time. */
   seq: number;
+  /** Which run of numbers `seq` is from: a host that starts over, such as after a restart, counts anew. */
+  epoch?: string;
   taskState: TaskState;
   usage: Usage;
   /** Turn currently running, if any. Not included in queuedTurns. */
@@ -377,6 +379,8 @@ export interface Snapshot {
   pendingPermissions: PermissionRequest[];
   /** Recent settled turns, newest last, for snapshot-mode reattach. */
   settledTurns: SettledTurn[];
+  /** The newest of them, where `settledTurns` was left out. */
+  lastSettledTurnId?: string;
 }
 
 /**
@@ -719,6 +723,8 @@ export interface Ops extends PairedComputerOps, MachineOps, RemoteOps {
     params: {
       sessionId: string;
       afterSeq?: number;
+      /** The {@link Snapshot.epoch} `afterSeq` belongs to: in another one it means nothing, and the snapshot is sent. */
+      epoch?: string;
       /**
        * Optional permission mode to apply as part of attach, eliminating a
        * follow-up `setPermissionMode` RTT on reconnect/reopen.
