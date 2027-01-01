@@ -16,6 +16,7 @@ import {
 import { CLAUDE_CAPABILITIES, createClaudeAdapter } from "../src/providers/claude.js";
 import { activeConversation } from "../src/history/claude.js";
 import { claudeActivity, codexActivity, _test as activityTest } from "../src/usage/activity.js";
+import { probe } from "../src/internal/which.js";
 
 const tempDirs: string[] = [];
 const prevAccountsDir = process.env["KLEIN_ACCOUNTS_DIR"];
@@ -86,6 +87,62 @@ describe("detectProviders caching & single-flight deduplication", () => {
     const [afterRegister] = await detectProviders(["claude"]);
     expect(calls).toBe(3);
     expect(afterRegister?.version).toBe("3.0.0");
+  });
+
+  it("caches --version probes by binary stat, invalidates on update/clear, and never caches other args or failures", async () => {
+    if (process.platform === "win32") return;
+    const dir = makeTemp("klein-version-probe-");
+    const log = join(dir, "spawns.log");
+    const bin = join(dir, "fake-cli");
+    const writeScript = (version: string, exitCode = 0) => {
+      writeFileSync(
+        bin,
+        `#!/bin/sh\necho "$1" >> "${log}"\necho "${version}"\nexit ${exitCode}\n`,
+        { mode: 0o755 },
+      );
+    };
+    const { readFileSync } = await import("node:fs");
+    const spawns = () => {
+      try {
+        return readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
+      } catch {
+        return [];
+      }
+    };
+
+    // Failed probe is never cached.
+    writeScript("broken", 1);
+    expect(await probe(bin, ["--version"])).toBeUndefined();
+    expect(await probe(bin, ["--version"])).toBeUndefined();
+    expect(spawns()).toHaveLength(2);
+
+    // Working binary: concurrent + repeated --version calls spawn only once.
+    writeScript("1.0.0", 0);
+    const burst = await Promise.all([
+      probe(bin, ["--version"]),
+      probe(bin, ["--version"]),
+      probe(bin, ["--version"]),
+    ]);
+    expect(burst).toEqual(["1.0.0", "1.0.0", "1.0.0"]);
+    expect(await probe(bin, ["--version"])).toBe("1.0.0");
+    expect(spawns()).toHaveLength(3);
+
+    // Non-version probes (e.g. auth status) always run fresh.
+    expect(await probe(bin, ["status"])).toBe("1.0.0");
+    expect(await probe(bin, ["status"])).toBe("1.0.0");
+    expect(spawns()).toHaveLength(5);
+
+    // Updating the binary on disk (size/mtime change) invalidates immediately.
+    writeScript("2.1.0-new", 0);
+    const future = new Date(Date.now() + 5_000);
+    utimesSync(bin, future, future);
+    expect(await probe(bin, ["--version"])).toBe("2.1.0-new");
+    expect(spawns()).toHaveLength(6);
+
+    // Clearing provider detection cache clears the version probe cache too.
+    clearProviderDetectionCache();
+    expect(await probe(bin, ["--version"])).toBe("2.1.0-new");
+    expect(spawns()).toHaveLength(7);
   });
 });
 
