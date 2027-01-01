@@ -47,6 +47,18 @@ describe("closing a session nobody watches", () => {
     expect(session.close).toHaveBeenCalledOnce();
   });
 
+  it("keeps it again once a swarm that rested wakes", async () => {
+    const swarm = { id: "swarm-1", native: true, background: true };
+    receive({ type: "subagent.started", subagent: swarm } as never);
+    receive({ type: "subagent.completed", subagent: swarm } as never);
+    receive({ type: "subagent.updated", subagent: swarm, state: "running" } as never);
+    await idle();
+    expect(session.close).not.toHaveBeenCalled();
+    receive({ type: "subagent.completed", subagent: swarm } as never);
+    await idle();
+    expect(session.close).toHaveBeenCalledOnce();
+  });
+
   it("keeps it while a question waits for its answer", async () => {
     receive({ type: "permission.requested", request: { id: "p", kind: "shell", title: "rm" } });
     receive({ type: "turn.completed", result: { turnId: "t-1", text: "", stopReason: "completed" } } as never);

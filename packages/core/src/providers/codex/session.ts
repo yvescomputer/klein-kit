@@ -3,7 +3,7 @@ import { plainReply } from "./directives.js";
 import { additionalDirectories, promptWithDirectories } from "../../internal/directories.js";
 import type { UnstampedEvent } from "../../internal/base-session.js";
 import { ProtocolError } from "../../errors.js";
-import type { ChecklistItem, FileChange, McpServerProblem, RateLimit, ToolInvocation } from "../../types/events.js";
+import type { ChecklistItem, FileChange, McpServerProblem, RateLimit, SubagentInfo, ToolInvocation } from "../../types/events.js";
 import type {
   PermissionMode,
   PermissionQuestion,
@@ -65,6 +65,18 @@ export class CodexSession extends BaseSession {
   /** Each subagent's latest reply, the summary when its own turn ends. */
   readonly #subagentReplies = new Map<string, string>();
   #scopedSubagentId: string | undefined;
+  /** The effort turns run at now, as far as this session set or was told it. */
+  #effort: string | undefined;
+  /**
+   * The agents an Ultra turn delegated to, as one workflow. It is open while
+   * the turn runs or any of them works, so a turn that follows while they
+   * still do adds to it.
+   */
+  #ultra: { info: SubagentInfo; working: Set<string> } | undefined;
+  /** Which Ultra run each of its agents belongs to, for what is said of one after that run ended. */
+  readonly #ultraAgents = new Map<string, SubagentInfo>();
+  /** Subagents that reported back, so a later turn of theirs is known for a new start. */
+  readonly #doneSubagents = new Set<string>();
   /** A named permission profile excludes `sandbox`/`sandboxPolicy` on every call. */
   readonly #permissionProfile: boolean;
   #nativeTurnId: string | undefined;
@@ -187,6 +199,7 @@ export class CodexSession extends BaseSession {
     if (!nativeSessionId) throw new Error("codex thread response did not include a thread id");
     this.#model = this.#startModel = stringValue(response["model"]);
     this.#startEffort = stringValue(response["reasoningEffort"]);
+    this.#effort = this.#startEffort ?? this.options.reasoningEffort;
     this.#emitSessionStarted(nativeSessionId, response, stringValue(response["model"]));
   }
 
@@ -384,7 +397,10 @@ export class CodexSession extends BaseSession {
       // Omission preserves the thread's tier, whereas null explicitly clears it.
       ...(options.fastMode !== undefined ? { serviceTier: options.fastMode ? "priority" : null } : {}),
     });
-    if (effort !== undefined) this.#effortApplied = options.reasoningEffort !== null;
+    if (effort !== undefined) {
+      this.#effortApplied = options.reasoningEffort !== null;
+      this.#effort = effort;
+    }
     this.#turnStart = started;
     try {
       const turn = objectOrEmpty(objectOrEmpty(await started)["turn"]);
@@ -708,6 +724,7 @@ export class CodexSession extends BaseSession {
         const active = this.#sdkTurnId !== undefined;
         this.#nativeTurnId = undefined;
         this.#sdkTurnId = undefined;
+        if (active) this.#endUltra(message);
         if (status === "failed") {
           this.#failTurn(objectOrEmpty(turn["error"]), message, "Codex turn failed");
         } else if (!active) {
@@ -830,6 +847,7 @@ export class CodexSession extends BaseSession {
         if (nativeId !== undefined) this.#settledNativeTurns.add(nativeId);
         this.#nativeTurnId = undefined;
         this.#sdkTurnId = undefined;
+        this.#endUltra(message);
         this.#failTurn(error, message, "Codex reported an error");
         return;
       }
@@ -913,6 +931,10 @@ export class CodexSession extends BaseSession {
           this.#itemCompleted({ ...item, id: scopedId(item["id"]) }, message);
           return;
         }
+        case "turn/started":
+          this.#scopedSubagentId = undefined;
+          this.#subagentTurnStarted(threadId, message);
+          return;
         case "turn/completed":
           // The card itself is the parent's, not scoped to the agent it reports on.
           this.#scopedSubagentId = undefined;
@@ -985,12 +1007,74 @@ export class CodexSession extends BaseSession {
     this.#subagentThreads.add(id);
     // Agents started through the agent tools are known by their path, e.g. /root/review_storage.
     const name = stringValue(item["agentPath"])?.split("/").filter(Boolean).pop()?.replace(/_/g, " ");
+    const model = stringValue(item["model"]);
+    const workflow = this.#scopedSubagentId === undefined ? this.#joinUltra(id, raw) : undefined;
     this.emit({
       type: "subagent.started",
       // A spawned agent outlives the turn that spawned it unless something waits on it.
-      subagent: compact({ id, name, task: stringValue(item["prompt"]) ?? undefined, native: true, background: true }),
+      subagent: compact({ id, name, task: stringValue(item["prompt"]) ?? undefined, native: true, background: true, model }),
+      ...(workflow !== undefined ? { subagentId: workflow } : {}),
       raw,
     });
+  }
+
+  /** At Ultra the agents a turn starts are one workflow, opened by the first. Returns its id. */
+  #joinUltra(agent: string, raw: CodexRpcMessage): string | undefined {
+    if (this.#ultra === undefined) {
+      if (this.#effort !== "ultra") return undefined;
+      const info: SubagentInfo = { id: `ultra:${agent}`, native: true, background: true, kind: "workflow", workflow: { type: "ultra" } };
+      this.#ultra = { info, working: new Set() };
+      this.emit({ type: "subagent.started", subagent: info, raw });
+    }
+    this.#ultra.working.add(agent);
+    this.#ultraAgents.set(agent, this.#ultra.info);
+    return this.#ultra.info.id;
+  }
+
+  /** One agent's outcome, and the Ultra run's own when it was the last one at work. */
+  #subagentDone(id: string, outcome: "success" | "error" | "canceled", summary: string | undefined, raw: CodexRpcMessage): void {
+    const workflow = this.#ultraAgents.get(id)?.id;
+    this.#doneSubagents.add(id);
+    this.emit({
+      type: "subagent.completed",
+      subagent: compact({ id, native: true }),
+      outcome,
+      ...(summary ? { summary } : {}),
+      ...(workflow !== undefined ? { subagentId: workflow } : {}),
+      raw,
+    });
+    this.#ultra?.working.delete(id);
+    // While the turn runs it may still delegate more.
+    if (!this.turnActive) this.#endUltra(raw);
+  }
+
+  /** An agent's first turn is its start, which is known. One after it reported back is the follow-up it was sent. */
+  #subagentTurnStarted(id: string, raw: CodexRpcMessage): void {
+    if (!this.#doneSubagents.delete(id)) {
+      this.#unknown(raw, "turn/started");
+      return;
+    }
+    this.#settledSubagents.delete(id);
+    const workflow = this.#ultraAgents.get(id);
+    if (workflow !== undefined && this.#ultra === undefined) {
+      this.#ultra = { info: workflow, working: new Set() };
+      this.emit({ type: "subagent.updated", subagent: workflow, state: "running", raw });
+    }
+    if (workflow !== undefined && this.#ultra?.info === workflow) this.#ultra.working.add(id);
+    this.emit({
+      type: "subagent.updated",
+      subagent: { id, native: true, background: true },
+      state: "running",
+      ...(workflow !== undefined ? { subagentId: workflow.id } : {}),
+      raw,
+    });
+  }
+
+  #endUltra(raw: unknown): void {
+    const ultra = this.#ultra;
+    if (ultra === undefined || ultra.working.size > 0) return;
+    this.#ultra = undefined;
+    this.emit({ type: "subagent.completed", subagent: ultra.info, outcome: "success", raw });
   }
 
   /**
@@ -1011,7 +1095,7 @@ export class CodexSession extends BaseSession {
       this.#startSubagent(id, item, raw);
     } else if (kind === "interrupted" && this.#subagentThreads.has(id) && !this.#settledSubagents.has(id)) {
       this.#settledSubagents.add(id);
-      this.emit({ type: "subagent.completed", subagent: compact({ id, native: true }), outcome: "canceled", raw });
+      this.#subagentDone(id, "canceled", undefined, raw);
     } else {
       this.#unknown(raw, "item/completed:subAgentActivity");
     }
@@ -1033,14 +1117,7 @@ export class CodexSession extends BaseSession {
           ? "canceled"
           : undefined;
     if (outcome === undefined) return;
-    const summary = this.#subagentReplies.get(threadId);
-    this.emit({
-      type: "subagent.completed",
-      subagent: compact({ id: threadId, native: true }),
-      outcome,
-      ...(summary ? { summary } : {}),
-      raw,
-    });
+    this.#subagentDone(threadId, outcome, this.#subagentReplies.get(threadId), raw);
   }
 
   /**
@@ -1060,14 +1137,7 @@ export class CodexSession extends BaseSession {
         ?? (item["tool"] === "closeAgent" ? "canceled" : undefined);
       if (outcome === undefined) continue;
       this.#settledSubagents.add(id);
-      const summary = stringValue(state["message"]);
-      this.emit({
-        type: "subagent.completed",
-        subagent: compact({ id, native: true }),
-        outcome,
-        ...(summary ? { summary } : {}),
-        raw,
-      });
+      this.#subagentDone(id, outcome, stringValue(state["message"]), raw);
     }
   }
 

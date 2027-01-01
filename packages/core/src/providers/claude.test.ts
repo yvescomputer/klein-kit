@@ -842,6 +842,74 @@ describe("Claude stream-json translation", () => {
     await session.close();
   });
 
+  it("follows a workflow's phases and agents, reading what they do from their transcripts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "klein-workflow-"));
+    try {
+      const { child, session, events } = await startSession();
+      const turn = session.prompt("run the workflow");
+      const task = { task_id: "w1", tool_use_id: "launch-1" };
+      const phases = [{ type: "workflow_phase", index: 1, title: "Scan" }, { type: "workflow_phase", index: 2, title: "Report" }];
+      const scan = { type: "workflow_agent", index: 1, label: "scan", phaseIndex: 1, agentId: "a1", model: "claude-haiku-5-5", state: "start", queuedAt: 1, startedAt: 2, promptPreview: "Look for…" };
+      const report = { type: "workflow_agent", index: 2, label: "report", phaseIndex: 2, state: "start", queuedAt: 1, promptPreview: "Write it up" };
+      const progress = (body: object) => child.send({ type: "system", subtype: "task_progress", ...task, ...body });
+
+      child.send({
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: { content: [{ type: "tool_use", id: "launch-1", name: "Workflow", input: { script: "export const meta = {}" } }] },
+      });
+      child.send({ type: "system", subtype: "task_started", ...task, task_type: "local_workflow", workflow_name: "audit", description: "Audit it", prompt: "export const meta = {}" });
+      progress({ workflow_progress: [...phases, scan, report], usage: { total_tokens: 0, tool_uses: 0 } });
+      child.send({
+        type: "user",
+        parent_tool_use_id: null,
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "launch-1", content: "Workflow launched in background." }] },
+        tool_use_result: { status: "async_launched", taskId: "w1", taskType: "local_workflow", workflowName: "audit", transcriptDir: dir },
+      });
+      const line = (value: unknown) => `${JSON.stringify(value)}\n`;
+      writeFileSync(join(dir, "agent-a1.jsonl"), [
+        line({ type: "user", message: { role: "user", content: "[Workflow harness: computed.] The computed task text follows:\n  Look for gaps\n  in the tests" } }),
+        line({ type: "assistant", message: { content: [{ type: "text", text: "Searching." }] } }),
+        line({ type: "assistant", message: { content: [{ type: "tool_use", id: "grep-1", name: "Grep", input: { pattern: "TODO" } }] } }),
+        line({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "grep-1", content: "a.ts:1" }] } }),
+        line({ type: "assistant", message: { content: [{ type: "text", text: "Three gaps, all in a.ts." }] } }),
+      ].join(""));
+      progress({ workflow_agent_tool_calls: [{ index: 1, toolCalls: 1 }], usage: { total_tokens: 900, tool_uses: 1 } });
+      progress({ workflow_progress: [...phases, { ...scan, state: "done", tokens: 900, toolCalls: 1, resultPreview: "Three gaps" }, { ...report, agentId: "a2", startedAt: 3 }] });
+      child.send({ type: "system", subtype: "task_notification", ...task, status: "stopped", summary: "Stopped" });
+      child.send({ type: "result", subtype: "success", is_error: false, result: "" });
+      await turn;
+      await nextTick();
+
+      const of = (id: string) => events.filter((event) => "subagent" in event && event.subagent.id === id);
+      expect(of("launch-1").filter((event) => event.type === "subagent.updated").at(-1)).toMatchObject({
+        subagent: { kind: "workflow", workflow: { type: "workflow", phases: [{ title: "Scan" }, { title: "Report" }] } },
+      });
+      expect(of("launch-1").at(-1)).toMatchObject({ type: "subagent.completed", outcome: "canceled" });
+      expect(of("launch-1:1")[0]).toMatchObject({
+        type: "subagent.started", state: "running", subagentId: "launch-1",
+        subagent: { name: "scan", task: "Look for…", model: "claude-haiku-5-5", phase: 0 },
+      });
+      expect(of("launch-1:1").some((event) => event.type === "subagent.updated" && event.usage?.toolCalls === 1)).toBe(true);
+      // The whole prompt and the whole answer, not the previews.
+      expect(of("launch-1:1").at(-1)).toMatchObject({
+        type: "subagent.completed", outcome: "success", summary: "Three gaps, all in a.ts.",
+        subagent: { task: "Look for gaps\nin the tests" },
+      });
+      expect(of("launch-1:2")[0]).toMatchObject({ type: "subagent.started", state: "queued", subagent: { phase: 1 } });
+      expect(of("launch-1:2")).toContainEqual(expect.objectContaining({ type: "subagent.updated", state: "running" }));
+      // Stopped with the workflow, never having reported.
+      expect(of("launch-1:2").at(-1)).toMatchObject({ type: "subagent.completed", outcome: "canceled" });
+
+      const steps = events.filter((event) => event.subagentId === "launch-1:1" && !("subagent" in event));
+      expect(steps.filter((event) => event.type === "message.completed").map((event) => event.text)).toEqual(["Searching."]);
+      expect(steps.map((event) => event.type)).toEqual(expect.arrayContaining(["tool.started", "tool.completed"]));
+      await session.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("correlates subagent lifecycle across tool ids and task ids", async () => {
     const { child, session, events } = await startSession();
 
