@@ -107,7 +107,7 @@ import {
 import type { SafeSessionOptions, SessionPolicy } from "./policy.js";
 import { SessionLists } from "./session-list.js";
 
-const SERVER_VERSION = "1.4.0";
+const SERVER_VERSION = "1.5.0-next.0";
 /** Wire extensions advertised in HelloFrame.capabilities and activatable via client.hello or 0-RTT headers. */
 const SERVER_CAPABILITIES: readonly WireCapability[] = [
   "machines",

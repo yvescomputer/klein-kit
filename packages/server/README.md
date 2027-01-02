@@ -52,7 +52,7 @@ Interactive terminals, background commands and worktrees for a chat or command r
 opt-in (`klein serve --compute` or `machine.allowCompute` on an embedded
 server) and full-auto availability. They allow paired clients to run shell
 commands under the server account. See the [remote compute guide](https://github.com/yvescomputer/klein/blob/081170ddfdcf6841edabb0c5f396d09f275adc2d/docs/remote-compute.md)
-and [machine operations](https://github.com/yvescomputer/klein-kit/blob/v1.4.0/packages/protocol/src/machines.ts).
+and [machine operations](https://github.com/yvescomputer/klein-kit/blob/v1.5.0-next.0/packages/protocol/src/machines.ts).
 
 Check for the separate `terminal` capability before calling `terminal.open`
 with `cols`, `rows` and an optional absolute `cwd`. Keep one `terminal.read`
@@ -72,8 +72,8 @@ who may open them; the server advertises `remote-control`, hands out tickets
 and carries video and input on a second WebSocket at `/remote`. A ticket opens
 one connection within 15 seconds and dies with the control socket that asked
 for it. View-only sessions can't send input. Messages are never logged.
-See the [wire format](https://github.com/yvescomputer/klein-kit/blob/v1.4.0/packages/protocol/src/remote.ts), the
-[host interface](https://github.com/yvescomputer/klein-kit/blob/v1.4.0/packages/server/src/remote-control.ts) and the
+See the [wire format](https://github.com/yvescomputer/klein-kit/blob/v1.5.0-next.0/packages/protocol/src/remote.ts), the
+[host interface](https://github.com/yvescomputer/klein-kit/blob/v1.5.0-next.0/packages/server/src/remote-control.ts) and the
 [internals](https://github.com/yvescomputer/klein/blob/081170ddfdcf6841edabb0c5f396d09f275adc2d/docs/remote-control-internals.md).
 
 Full docs: [github.com/yvescomputer/klein-kit](https://github.com/yvescomputer/klein-kit#readme) · MIT © Yves Computer Company

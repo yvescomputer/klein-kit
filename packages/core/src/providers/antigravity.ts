@@ -285,7 +285,7 @@ export class AntigravitySession extends BaseSession {
       {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: "klein", title: "Klein", version: "1.4.0" },
+        clientInfo: { name: "klein", title: "Klein", version: "1.5.0-next.0" },
       },
       START_TIMEOUT_MS,
     );

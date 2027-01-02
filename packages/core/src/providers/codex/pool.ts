@@ -162,7 +162,7 @@ class SharedCodexServer {
     }
     if (this.#initPromise !== undefined) return this.#initPromise;
     const initParams = params ?? {
-      clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.4.0" },
+      clientInfo: { name: "klein-kit", title: "Klein Kit", version: "1.5.0-next.0" },
       capabilities: { experimentalApi: true, requestAttestation: false },
     };
     const promise = this.client.request("initialize", initParams, timeoutMs).then(
