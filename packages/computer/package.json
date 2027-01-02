@@ -1,6 +1,6 @@
 {
   "name": "@klein-kit/computer",
-  "version": "1.4.0",
+  "version": "1.5.0-next.0",
   "description": "Klein Computer: background computer use for coding agents, with private agent desktops on Linux/Hyprland and the user's own apps on macOS, without ever touching the user's cursor, focus, workspace or clipboard.",
   "license": "MIT",
   "author": "Yves Computer Company",
